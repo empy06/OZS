@@ -3,6 +3,7 @@
 //! 1 world unit = 1 sprite pixel. 1 tile = 4×4 units (one sprite). Districts are 64×64 tiles.
 //! All city road lines sit on a shared global lattice (48 + 16k) so highways meet roads cleanly.
 
+use crate::buildings::Building;
 use crate::rng::Rng;
 
 pub const TILE: f32 = 4.0;
@@ -21,12 +22,24 @@ pub mod tile {
     pub const HIGHWAY_H: u8 = 8;
     pub const HIGHWAY_V: u8 = 9;
     pub const GATE: u8 = 10;
+    /// Tiled floor of civic / commercial buildings (police, hospital, offices, mall).
+    pub const FLOOR_CIVIC: u8 = 11;
+    pub const PARK: u8 = 12;
+    pub const TREE: u8 = 13;
+    /// Shelves, beds, desks, pews, crates, cars: solid clutter.
+    pub const FURNITURE: u8 = 14;
+    pub const PARKING: u8 = 15;
+    /// A door barricaded by holdout survivors. Solid until broken.
+    pub const FORT: u8 = 16;
 }
 
 /// Walkable for an agent *inside* a city (land and highways are outside every city rect).
 #[inline]
 pub fn walkable(t: u8) -> bool {
-    !matches!(t, tile::LAND | tile::WALL | tile::BARRICADE | tile::HIGHWAY_H | tile::HIGHWAY_V)
+    !matches!(
+        t,
+        tile::LAND | tile::WALL | tile::BARRICADE | tile::HIGHWAY_H | tile::HIGHWAY_V | tile::TREE | tile::FURNITURE | tile::FORT
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -84,6 +97,9 @@ pub struct World {
     pub tiles: Vec<u8>,
     pub cities: Vec<City>,
     pub edges: Vec<Edge>,
+    pub buildings: Vec<Building>,
+    /// Building index + 1 per tile (0 = street / none).
+    pub bld: Vec<u16>,
 }
 
 impl World {
@@ -91,12 +107,18 @@ impl World {
     pub fn tile(&self, tx: i32, ty: i32) -> u8 {
         if tx < 0 || ty < 0 || tx >= self.w || ty >= self.h { tile::LAND } else { self.tiles[(ty * self.w + tx) as usize] }
     }
-    fn set(&mut self, tx: i32, ty: i32, t: u8) {
+    pub(crate) fn set(&mut self, tx: i32, ty: i32, t: u8) {
         if tx >= 0 && ty >= 0 && tx < self.w && ty < self.h { self.tiles[(ty * self.w + tx) as usize] = t; }
     }
-    fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, t: u8) {
+    pub(crate) fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, t: u8) {
         for ty in y..y + h { for tx in x..x + w { self.set(tx, ty, t); } }
     }
+    /// Building at a tile, if any.
+    pub fn building_at(&self, tx: i32, ty: i32) -> Option<&Building> {
+        if tx < 0 || ty < 0 || tx >= self.w || ty >= self.h { return None; }
+        match self.bld[(ty * self.w + tx) as usize] { 0 => None, b => Some(&self.buildings[b as usize - 1]) }
+    }
+
     pub fn city_at_unit(&self, ux: f32, uy: f32) -> Option<usize> {
         self.cities.iter().position(|c| c.contains_unit(ux, uy))
     }
@@ -110,99 +132,32 @@ impl World {
             ("RIDGE", 112, 704, 384, 28_000),
             ("PINE", 768, 768, 320, 20_000),
         ];
-        let mut w = World { w: 1136, h: 1136, tiles: vec![tile::LAND; 1136 * 1136], cities: Vec::new(), edges: Vec::new() };
+        let mut w = World {
+            w: 1136,
+            h: 1136,
+            tiles: vec![tile::LAND; 1136 * 1136],
+            cities: Vec::new(),
+            edges: Vec::new(),
+            buildings: Vec::new(),
+            bld: vec![0; 1136 * 1136],
+        };
         let mut rng = Rng::new(seed);
-        for (name, x, y, s, pop) in specs {
-            w.cities.push(City { name, x, y, s, pop, gates: Vec::new() });
-            w.build_city(x, y, s, &mut rng);
-        }
         // (a, b, horizontal?, global road line)
         let links = [(0usize, 1usize, true, 304), (0, 2, false, 304), (1, 3, false, 944), (2, 3, true, 944)];
+        for (ci, (name, x, y, s, pop)) in specs.into_iter().enumerate() {
+            w.cities.push(City { name, x, y, s, pop, gates: Vec::new() });
+            // Keep the avenues that carry a highway intact: (horizontal line?, block line k).
+            let protect: Vec<(bool, i32)> = links
+                .iter()
+                .filter(|l| l.0 == ci || l.1 == ci)
+                .map(|&(_, _, h, l)| (h, (l - if h { y } else { x }) / BLOCK))
+                .collect();
+            w.build_city(ci, &protect, &mut rng);
+        }
         for (a, b, horiz, l) in links {
             w.build_highway(a, b, horiz, l);
         }
         w
-    }
-
-    fn build_city(&mut self, ox: i32, oy: i32, s: i32, rng: &mut Rng) {
-        self.rect(ox, oy, s, s, tile::SIDEWALK);
-        let lines = s / BLOCK;
-        // Roads: 3 tiles wide centred on each lattice line, clipped to the city.
-        for k in 0..=lines {
-            let l = k * BLOCK;
-            for d in -1..=1 {
-                let r = l + d;
-                if r < 0 || r >= s { continue; }
-                for t in 0..s {
-                    self.set(ox + t, oy + r, tile::ROAD);
-                    self.set(ox + r, oy + t, tile::ROAD);
-                }
-            }
-        }
-        // Centre dashes on interior roads, skipping intersections.
-        for k in 1..lines {
-            let l = k * BLOCK;
-            for t in 0..s {
-                let m = t.rem_euclid(BLOCK);
-                if m <= 1 || m >= BLOCK - 1 { continue; }
-                self.set(ox + t, oy + l, tile::DASH_H);
-                self.set(ox + l, oy + t, tile::DASH_V);
-            }
-        }
-        // Lots: 11×11 inside each block (sidewalk ring already in place).
-        for by in 0..lines {
-            for bx in 0..lines {
-                let lx = ox + bx * BLOCK + 3;
-                let ly = oy + by * BLOCK + 3;
-                if rng.f32() < 0.18 {
-                    for _ in 0..3 {
-                        let px = lx + 1 + rng.below(9) as i32;
-                        let py = ly + 1 + rng.below(9) as i32;
-                        self.set(px, py, tile::BARRICADE);
-                    }
-                } else {
-                    self.build_house(lx, ly, rng);
-                }
-            }
-        }
-        // Barricades across lanes.
-        let count = (lines * lines / 5).max(4);
-        for _ in 0..count {
-            let k = 1 + rng.below((lines - 1) as u32) as i32;
-            let j = rng.below(lines as u32) as i32;
-            let along = j * BLOCK + 4 + rng.below(8) as i32;
-            let off = if rng.f32() < 0.5 { -1 } else { 0 };
-            let l = k * BLOCK;
-            if rng.f32() < 0.5 {
-                self.set(ox + along, oy + l + off, tile::BARRICADE);
-                self.set(ox + along, oy + l + off + 1, tile::BARRICADE);
-            } else {
-                self.set(ox + l + off, oy + along, tile::BARRICADE);
-                self.set(ox + l + off + 1, oy + along, tile::BARRICADE);
-            }
-        }
-    }
-
-    fn build_house(&mut self, x: i32, y: i32, rng: &mut Rng) {
-        let s = 11;
-        self.rect(x, y, s, s, tile::WALL);
-        self.rect(x + 1, y + 1, s - 2, s - 2, tile::FLOOR);
-        let doors = 1 + rng.below(2);
-        let mut side = rng.below(4);
-        for _ in 0..doors {
-            let o = 3 + rng.below(5) as i32;
-            match side {
-                0 => self.rect(x + o, y, 2, 1, tile::FLOOR),
-                1 => self.rect(x + s - 1, y + o, 1, 2, tile::FLOOR),
-                2 => self.rect(x + o, y + s - 1, 2, 1, tile::FLOOR),
-                _ => self.rect(x, y + o, 1, 2, tile::FLOOR),
-            }
-            side = (side + 2) % 4;
-        }
-        if rng.f32() < 0.5 {
-            let py = y + 5;
-            if rng.f32() < 0.5 { self.rect(x + 1, py, 5, 1, tile::WALL); } else { self.rect(x + 5, py, 5, 1, tile::WALL); }
-        }
     }
 
     fn build_highway(&mut self, a: usize, b: usize, horiz: bool, l: i32) {

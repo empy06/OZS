@@ -1,6 +1,6 @@
 # Open Zombie Sandbox (OZS)
 
-![The four zoom levels: street-level sprites, 2-bit palette, whole-city tiles, regional heatmap](docs/zoom-levels.png)
+![Police HQ up close, a breached holdout under siege, the Metro city plan, and the regional view](docs/zoom-levels.png)
 
 A top-down zombie outbreak sim in Rust: four cities with about 140,000 people, 62,000 of them simulated as live agents, plus 4×4 indexed sprites, semantic zoom and highway migration between cities.
 
@@ -11,6 +11,8 @@ cargo run --release --bin bench -- --ticks 10800 --states
 cargo run --release --bin bench -- --shots out/      # PNG at every zoom level
 cargo run --release --bin bench -- --video ozs.mp4   # scripted fly-through (needs ffmpeg)
 cargo run --release --bin bench -- --clip front.mp4   # 20 s street-level clip of the outbreak front
+cargo run --release --bin bench -- --clip siege.mp4 --siege   # ...or of the busiest holdout siege
+cargo run --release --bin bench -- --fps [--res 1920x1080]   # frame-time benchmark
 cargo run --release --example tune                    # A/B outbreak pace across seeds
 cargo test --release
 ```
@@ -29,6 +31,17 @@ cargo test --release
 | L | LOD on / off |
 
 If a `sprites.txt` exists in the working directory, the viewer loads it in place of the built-in table (`assets/sprites.txt`). Invalid tables are reported line by line, and the viewer falls back to the defaults.
+
+## Procedural cities
+
+`citygen.rs` lays the shared road lattice, then plans lots by zone. Landmarks come first, as 2×2 or 2×1 superblocks that merge away the roads between them (never the avenues that carry a highway). The rest fills in by distance from the centre: a downtown core of offices, apartments and shops; a mixed middle ring; residential outskirts with houses and parks; and one industrial side of warehouses.
+
+There are 16 building kinds: house, apartments, shops, offices, supermarket, mall, police HQ, hospital, school, church, fire station, gas station, warehouse, parking, park and plaza. Each has its own generator:
+
+- **Interiors** are partitioned into rooms (BSP) with two-tile doorways. Hospitals get a corridor cross with wards; schools get a gym and classrooms; fire stations get garage bays with a truck.
+- **Furniture** (beds, desks, shelves, pews, crates, cars, pumps) always stays one tile clear of a doorway. A test flood-fills every city from its highway gate and requires over 98.5% of walkable tiles to be reachable.
+- **Civic buildings** have their own tiled floor colour. Landmarks are labelled on the map.
+- **Police HQs** spawn mostly armed officers with double ammo; fire stations have a few armed crew.
 
 ## Architecture (spec steps → modules)
 
@@ -75,6 +88,22 @@ zombies:  WANDER ⇄ HUNT (hunt field has a direction)     LURED (flare within 2
 
 **Screamers** are 4% of new zombies. They have their own sprite (taller body, arms thrown wide) and flash while screaming.
 
+**Holdouts** are police HQs, hospitals, malls, schools, churches, fire stations and supermarkets. Panicked survivors follow a rally flow field to the nearest one:
+
+```
+humans:   ALERT ──► RALLY (rally field) ──inside──► HOLD (stay in, shoot through the door)
+                                         └─35%──► FORTIFY (path to a door, hammer, seal it: FORT tile)
+          ALERT ──armed──► LEAD (recruits up to 6) ──► holdout or highway gate
+          civilians near a leader ──► FOLLOW (formation; scatter if a zombie gets within 8 units)
+zombies:  INVESTIGATE ──blocked at a holdout wall──► SIEGE (pound, damage fortified doors)
+          Brute (3%, 3 hits, slower): blocked by a barricade / fortified door ──► BASH (smash it)
+```
+
+- **Capacity.** Each holdout takes up to a quarter of its floor tiles in holders, then drops out of the rally field ("FIRE STATION IS FULL").
+- **Doors and barricades.** Fortified doors have 400 HP and street barricades 240. Zombies pounding a door do 1 damage per tick and Brutes do 6. When a door breaks, the log reads "BREACH: POLICE HQ DOOR SMASHED". Barricading is loud: hammering makes noise that draws the sieges.
+- **Tile changes persist.** They're written back to the world when a city goes dormant.
+- **Squad links survive compaction.** Removing agents compacts the arrays and shifts indices, so the compaction pass remaps every `leader` index.
+
 **How a tick runs:**
 1. A dispatch pass applies the LOD stride and timers and steps the life cycle.
 2. It sorts the agents due this tick into one list per state.
@@ -83,6 +112,18 @@ zombies:  WANDER ⇄ HUNT (hunt field has a direction)     LURED (flare within 2
 Transitions are Mealy-style: the new state acts in the same tick, so nobody is processed twice. Each state's guard reads one byte of a flow field before running a grid query. A human queries only if the threat field puts a zombie within 8 tiles; a zombie queries only if the hunt field puts a healthy human within 10 tiles.
 
 ## Benchmarks
+
+**Frame rate** (`bench --fps`). This mimics the viewer's 60 Hz loop: simulation steps that fall due, plus a full render and HUD, 150 s into the outbreak with about 60k live agents. Measured on the 2-core 2.1 GHz test machine (fps from the slowest 1% of frames):
+
+| View | 1× | 2× | 4× (720p) | 1× / 4× at 1080p |
+|---|---|---|---|---|
+| Street (sprites) | 128 fps | 119 | 62 | 93 / 53 |
+| City (tiles) | 87 | 86 | 57 | 69 / 48 |
+| Regional | 104 | 107 | 67 | 85 / 62 |
+
+The target is 60 fps, with 30 as the floor. 1× and 2× hold 60 everywhere; 4× stays above 48.
+
+**Phase 2** (cities, holdouts, squads, Brutes) costs about 15% more per tick (5.9 ms vs 5.1), mostly from the third flow field (rally). Separation now reads only the cells within its radius and stops after 6 contacts, and sense queries stop after 96 agents. Without those caps, one packed holdout pushed a single tick to about 19 ms.
 
 **Phase 1** (noise, Screamers, Feeding) costs about 13% more per tick over a full outbreak (5.1 ms vs 4.5). That's because far more zombies are on the move: 12–25k are investigating noises at any time. The worst 1% of ticks stays around 7 ms. Survivors' hit chance dropped from 0.55 to 0.35 to keep the old outbreak pace, because noise pulls zombies straight into their range. `examples/tune.rs` is the A/B harness for tuning these.
 

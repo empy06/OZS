@@ -16,7 +16,11 @@ pub mod slot {
     pub const BLOOD: u8 = 11;
     pub const FLARE: u8 = 12;
     pub const FLASH: u8 = 13;
-    pub const COUNT: usize = 14;
+    /// Tiled civic floor (police, hospital, offices, mall).
+    pub const CIVIC: u8 = 14;
+    /// Grass: parks and yards.
+    pub const PARK: u8 = 15;
+    pub const COUNT: usize = 16;
 }
 
 pub struct Palette {
@@ -42,6 +46,8 @@ pub const URBAN_TRIAGE: Palette = Palette {
         0xdc2626, // blood / bite
         0xfacc15, // flare / gunfire
         0xffffff, // flash
+        0xc4cad0, // civic floor
+        0xb3b08c, // park / yard
     ],
 };
 
@@ -50,7 +56,7 @@ const T: [u32; 4] = [0xf2efe6, 0xa8a395, 0x5a5750, 0x1c1b19]; // lightest → da
 /// 2-bit: ground light, structure dark, humans lightest, zombies darkest.
 pub const TWO_BIT: Palette = Palette {
     name: "2-BIT",
-    rgb: [T[1], T[1], T[1], T[1], T[1], T[2], T[2], T[0], T[0], T[3], T[3], T[3], T[0], T[0]],
+    rgb: [T[1], T[1], T[1], T[1], T[1], T[2], T[2], T[0], T[0], T[3], T[3], T[3], T[0], T[0], T[1], T[1]],
 };
 
 pub const PALETTES: [&Palette; 2] = [&URBAN_TRIAGE, &TWO_BIT];

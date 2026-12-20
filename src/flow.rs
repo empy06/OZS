@@ -12,6 +12,7 @@ pub const DIR_VEC: [(f32, f32); 8] = [(0.0, -1.0), (R, -R), (1.0, 0.0), (R, R), 
 
 /// A flow field with a front buffer (read by agents) and a back buffer that is rebuilt
 /// incrementally, a node budget per tick, so a 260k-tile city never causes a frame spike.
+#[derive(Clone)]
 pub struct FlowField {
     pub w: usize,
     pub h: usize,

@@ -71,4 +71,20 @@ impl Grid {
             }
         }
     }
+
+    /// Visit indices in the cells overlapping the circle (x, y, r) until `f` returns
+    /// false. For short-range work (separation) this reads 1–4 cells instead of 9, and
+    /// the early exit bounds the cost inside dense crowds.
+    #[inline]
+    pub fn for_within(&self, x: f32, y: f32, r: f32, mut f: impl FnMut(u32) -> bool) {
+        let (x0, y0) = self.cell_xy(x - r, y - r);
+        let (x1, y1) = self.cell_xy(x + r, y + r);
+        for gy in y0..=y1 {
+            for gx in x0..=x1 {
+                for &j in self.cell(gx, gy) {
+                    if !f(j) { return; }
+                }
+            }
+        }
+    }
 }

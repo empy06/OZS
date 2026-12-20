@@ -1,13 +1,15 @@
 //! The simulation: one hydrated ("live") city of SoA agents, aggregated buckets for every
 //! other city, and the macro graph between them. Deterministic fixed timestep.
 
-use crate::agents::{flag, state, variant, Agents, HUMAN, INFECTED, POOL, ZOMBIE};
+use crate::agents::{flag, state, variant, Agents, HUMAN, INFECTED, NO_AGENT, POOL, ZOMBIE};
+use crate::buildings::{Door, Kind};
+use std::collections::HashMap;
 use crate::flow::{FlowField, DIR_VEC, NONE, UNREACHED};
 use crate::grid::Grid;
 use crate::lod::{Buckets, DormantParams};
 use crate::macro_graph::MacroGraph;
 use crate::rng::Rng;
-use crate::world::{walkable, World, DISTRICT, TILE};
+use crate::world::{tile, walkable, World, DISTRICT, TILE};
 use std::time::Instant;
 
 pub const HZ: f64 = 30.0;
@@ -27,6 +29,12 @@ pub const THREAT_GATE: u16 = 8;
 /// Zombies only run the local human query when the hunt field says a healthy human was
 /// within this many tiles (the field is up to ~30 ticks stale, hence the margin).
 pub const HUNT_GATE: u16 = 10;
+/// The rally field expands this far (tiles) from holdout interiors.
+pub const RALLY_CAP: u16 = 200;
+/// Contacts considered per agent per tick in separation, and agents examined per sense
+/// query. Bounds the cost inside packed holdouts and hordes.
+pub const SEP_CONTACTS: u32 = 6;
+pub const SENSE_BUDGET: u32 = 96;
 
 /// Per-tick (30 Hz) speeds in world units, and behaviour odds.
 pub struct Params {
@@ -61,6 +69,24 @@ pub struct Params {
     /// How long a zombie keeps walking to a noise before giving up.
     pub investigate_ticks: u8,
     pub investigate_speed: f32,
+    /// Share of new zombies that are Brutes, and how many hits a Brute takes.
+    pub brute_frac: f32,
+    pub brute_hp: u8,
+    /// Per-tick odds, while ALERT, of heading for a holdout / of an armed human taking charge.
+    pub rally_chance: f32,
+    pub lead_chance: f32,
+    /// Holdouts further than this (tiles of walking) are ignored.
+    pub rally_reach: u16,
+    /// Odds that a new holder goes to barricade an open door.
+    pub fortify_chance: f32,
+    pub squad_size: u8,
+    /// Hit points of a fortified door / a street barricade, and damage per tick.
+    pub fort_hp: i32,
+    pub barricade_hp: i32,
+    pub bash_damage: i32,
+    pub siege_damage: i32,
+    /// Hammering and bashing noise radius.
+    pub hammer_noise: f32,
 }
 
 impl Default for Params {
@@ -92,8 +118,40 @@ impl Default for Params {
             feed_span: 30,
             investigate_ticks: 150,
             investigate_speed: 0.6,
+            brute_frac: 0.03,
+            brute_hp: 3,
+            rally_chance: 0.012,
+            lead_chance: 0.02,
+            rally_reach: 160,
+            fortify_chance: 0.35,
+            squad_size: 6,
+            fort_hp: 400,
+            barricade_hp: 240,
+            bash_damage: 6,
+            siege_damage: 1,
+            hammer_noise: 45.0,
         }
     }
+}
+
+/// A holdout building in the live city.
+pub struct Holdout {
+    /// Building id (world index + 1).
+    pub bld: u16,
+    pub kind: Kind,
+    pub doors: Vec<Door>,
+    pub fortified: Vec<bool>,
+    pub holders: u32,
+    pub breached: bool,
+    /// Building rect in world tiles (x, y, w, h).
+    pub rect: (i32, i32, i32, i32),
+    /// Holders it takes before the doors close to newcomers.
+    pub capacity: u32,
+    /// Its interior tiles (rally-field sources while it has room).
+    sources: Vec<u32>,
+    /// Per door: a small flow field over the building leading to that doorway,
+    /// built the first time a fortifier needs it.
+    paths: Vec<Option<FlowField>>,
 }
 
 /// The hydrated city: tile walkability, flow fields, decals and the spatial grid.
@@ -114,6 +172,19 @@ pub struct Live {
     pub grid: Grid,
     /// Per district: full-rate (visible) or LOD stride.
     pub full_rate: Vec<bool>,
+    /// The city's tiles, local copy: fortified doors and smashed barricades change it,
+    /// and it is written back to the world on dehydrate.
+    pub tiles: Vec<u8>,
+    /// Building id per local tile (world index + 1, 0 = none).
+    pub bld: Vec<u16>,
+    pub holdouts: Vec<Holdout>,
+    pub holdout_of: HashMap<u16, usize>,
+    /// Rally field: descend toward the nearest reachable holdout interior.
+    pub rally: FlowField,
+    pub(crate) rally_sources: Vec<u32>,
+    pub rally_dirty: bool,
+    /// Damaged barricades / fortified doors: local tile → (hit points left, tile underneath).
+    pub damage: HashMap<u32, (i32, u8)>,
 }
 
 impl Live {
@@ -121,11 +192,48 @@ impl Live {
         let c = &world.cities[ci];
         let s = c.s as usize;
         let mut walk = vec![0u8; s * s];
+        let mut tiles = vec![0u8; s * s];
+        let mut bld = vec![0u16; s * s];
         for ly in 0..s {
             for lx in 0..s {
-                walk[ly * s + lx] = walkable(world.tile(c.x + lx as i32, c.y + ly as i32)) as u8;
+                let (tx, ty) = (c.x + lx as i32, c.y + ly as i32);
+                let t = world.tile(tx, ty);
+                tiles[ly * s + lx] = t;
+                walk[ly * s + lx] = walkable(t) as u8;
+                bld[ly * s + lx] = world.bld[(ty * world.w + tx) as usize];
             }
         }
+        let mut holdouts = Vec::new();
+        let mut holdout_of = HashMap::new();
+        let mut rally_sources = Vec::new();
+        for (bi, b) in world.buildings.iter().enumerate() {
+            if b.city != ci || !b.kind.holdout() { continue; }
+            let id = bi as u16 + 1;
+            holdout_of.insert(id, holdouts.len());
+            let mut sources = Vec::new();
+            for ty in b.y..b.y + b.h {
+                for tx in b.x..b.x + b.w {
+                    let li = ((ty - c.y) as usize) * s + (tx - c.x) as usize;
+                    if walk[li] != 0 { sources.push(li as u32); }
+                }
+            }
+            rally_sources.extend_from_slice(&sources);
+            let fortified = b.doors.iter().map(|d| d.tiles.iter().all(|&(tx, ty)| world.tile(tx, ty) == tile::FORT)).collect();
+            holdouts.push(Holdout {
+                bld: id,
+                kind: b.kind,
+                doors: b.doors.clone(),
+                fortified,
+                holders: 0,
+                breached: false,
+                rect: (b.x, b.y, b.w, b.h),
+                paths: vec![None; b.doors.len()],
+                capacity: (sources.len() as u32 / 4).max(8),
+                sources,
+            });
+        }
+        let mut rally = FlowField::new(s, s);
+        rally.build(&walk, rally_sources.iter().copied(), RALLY_CAP, false);
         let mut gate_of = vec![255u8; s * s];
         let mut gate_tiles = Vec::new();
         for (gi, g) in c.gates.iter().enumerate() {
@@ -152,6 +260,14 @@ impl Live {
             decals: vec![0; (s * 4) * (s * 4)],
             grid: Grid::new(c.x as f32 * TILE, c.y as f32 * TILE, units, units, SENSE),
             full_rate: vec![false; c.districts()],
+            tiles,
+            bld,
+            holdouts,
+            holdout_of,
+            rally,
+            rally_sources,
+            rally_dirty: false,
+            damage: HashMap::new(),
         }
     }
 
@@ -168,6 +284,24 @@ impl Live {
         let (tx, ty) = (t % self.s, t / self.s);
         (ty / DISTRICT as usize) * self.dn + tx / DISTRICT as usize
     }
+    /// Change a tile (fortify / smash) and keep walkability and the rally field in step.
+    pub fn set_tile(&mut self, li: usize, t: u8) {
+        self.tiles[li] = t;
+        self.walk[li] = walkable(t) as u8;
+        self.rally_dirty = true;
+    }
+
+    #[inline]
+    pub fn holdout_at(&self, li: usize) -> Option<usize> {
+        match self.bld[li] { 0 => None, b => self.holdout_of.get(&b).copied() }
+    }
+
+    #[inline]
+    pub fn local_index(&self, tx: i32, ty: i32) -> Option<usize> {
+        let (lx, ly) = (tx - self.ox, ty - self.oy);
+        (lx >= 0 && ly >= 0 && (lx as usize) < self.s && (ly as usize) < self.s).then(|| ly as usize * self.s + lx as usize)
+    }
+
     #[inline]
     fn solid(&self, x: f32, y: f32) -> bool {
         let tx = (x * 0.25).floor() as i32 - self.ox;
@@ -216,7 +350,7 @@ pub struct Tracer { pub x0: f32, pub y0: f32, pub x1: f32, pub y1: f32, pub t: u
 pub struct Marker { pub x: f32, pub y: f32, pub t: u16 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum NoiseKind { Gunshot, Scream, Cry }
+pub enum NoiseKind { Gunshot, Scream, Cry, Bash }
 
 /// A sound event. Queued during a tick and heard at the start of the next one, so state
 /// changes it causes are bucketed by the dispatch pass like any other transition.
@@ -257,7 +391,9 @@ pub struct Sim {
     pub ripples: Vec<Ripple>,
     pending_noise: Vec<Noise>,
     /// Noises heard so far, by kind (gunshot, scream, cry).
-    pub noise_count: [u64; 3],
+    pub noise_count: [u64; 4],
+    pending_events: Vec<String>,
+    compact_scratch: Vec<u32>,
     pub events: Vec<Event>,
     pub timing: Timing,
     /// When false every district runs at full rate (for comparison benchmarks).
@@ -310,7 +446,9 @@ impl Sim {
             flares: Vec::new(),
             ripples: Vec::new(),
             pending_noise: Vec::new(),
-            noise_count: [0; 3],
+            noise_count: [0; 4],
+            pending_events: Vec::new(),
+            compact_scratch: Vec::new(),
             events: Vec::new(),
             timing: Timing::default(),
             lod_enabled: true,
@@ -340,12 +478,20 @@ impl Sim {
                 if self.live.walk[(ly * s + lx) as usize] == 0 { continue; }
                 let x = (self.live.ox + lx) as f32 * TILE + 2.0 + (self.rng.f32() - 0.5) * 0.6;
                 let y = (self.live.oy + ly) as f32 * TILE + 2.0 + (self.rng.f32() - 0.5) * 0.6;
-                let armed = kind == HUMAN && self.rng.f32() < self.params.armed_frac;
+                // Police HQs start full of armed officers; fire stations have a few.
+                let site = self.world.building_at(self.live.ox + lx, self.live.oy + ly).map(|b| b.kind);
+                let armed_p = match site { Some(Kind::Police) => 0.75, Some(Kind::FireStation) => 0.3, _ => self.params.armed_frac };
+                let armed = kind == HUMAN && self.rng.f32() < armed_p;
                 let timer = if kind == INFECTED { self.params.turn_min + self.rng.below(self.params.turn_span as u32) as u16 } else { 0 };
                 let (h, ph) = (self.rng.angle(), self.rng.below(256) as u8);
                 if self.agents.len() < POOL {
                     let k = self.agents.push(x, y, kind, if armed { flag::ARMED } else { 0 }, timer, h, ph) as usize;
-                    if kind == ZOMBIE && self.rng.f32() < self.params.screamer_frac { self.agents.variant[k] = variant::SCREAMER; }
+                    if armed && site == Some(Kind::Police) { self.agents.ammo[k] = 12; }
+                    if kind == ZOMBIE {
+                        let v = pick_variant(self.rng.f32(), &self.params);
+                        self.agents.variant[k] = v;
+                        if v == variant::BRUTE { self.agents.ammo[k] = self.params.brute_hp; }
+                    }
                 }
                 break;
             }
@@ -377,10 +523,24 @@ impl Sim {
         self.live.grid.rebuild(&self.agents.x, &self.agents.y);
     }
 
-    /// Fold the live agents back into the city's buckets.
+    /// Fold the live agents back into the city's buckets, and persist tile changes
+    /// (barricaded doors, smashed barricades) into the world.
     pub fn dehydrate(&mut self) {
         self.recount_live();
         self.agents.clear();
+        let l = &self.live;
+        for ly in 0..l.s {
+            for lx in 0..l.s {
+                let (tx, ty) = (l.ox + lx as i32, l.oy + ly as i32);
+                self.world.tiles[(ty * self.world.w + tx) as usize] = l.tiles[ly * l.s + lx];
+            }
+        }
+    }
+
+    /// Tile at world tile coords, seeing the live city's changes.
+    #[inline]
+    pub fn tile_at(&self, tx: i32, ty: i32) -> u8 {
+        match self.live.local_index(tx, ty) { Some(li) => self.live.tiles[li], None => self.world.tile(tx, ty) }
     }
 
     /// Make `ci` the hydrated city (no-op if it already is).
@@ -479,7 +639,7 @@ impl Sim {
         self.timing.separation = ms(t);
 
         let mut exits = std::mem::take(&mut self.exits);
-        self.agents.compact(|g, k| exits.push((g, k)));
+        self.agents.compact(&mut self.compact_scratch, |g, k| exits.push((g, k)));
         let ci = self.live.city;
         for (g, k) in exits.drain(..) {
             let edge = self.world.cities[ci].gates[g as usize].edge;
@@ -525,9 +685,14 @@ impl Sim {
                 threat.begin(walk, self.scratch.iter().copied(), 12, true);
             }
         }
-        let Live { hunt, threat, walk, .. } = &mut self.live;
+        let Live { hunt, threat, rally, walk, rally_dirty, rally_sources, .. } = &mut self.live;
+        if *rally_dirty && rally.idle() {
+            rally.begin(walk, rally_sources.iter().copied(), RALLY_CAP, false);
+            *rally_dirty = false;
+        }
         hunt.work(walk, FIELD_BUDGET);
         threat.work(walk, FIELD_BUDGET);
+        rally.work(walk, FIELD_BUDGET);
     }
 
     /// FSM update. A dispatch pass applies the LOD stride, shared timers and the lifecycle
@@ -556,7 +721,9 @@ impl Sim {
                     a.flash[i] = 6;
                     a.flags[i] &= !flag::ARMED;
                     a.behavior[i] = state::Z_WANDER;
-                    a.variant[i] = if rng.f32() < params.screamer_frac { variant::SCREAMER } else { variant::NORMAL };
+                    a.variant[i] = pick_variant(rng.f32(), params);
+                    if a.variant[i] == variant::BRUTE { a.ammo[i] = params.brute_hp; }
+                    a.leader[i] = NO_AGENT;
                     continue;
                 }
                 a.timer[i] -= st as u16;
@@ -564,8 +731,8 @@ impl Sim {
             lists[a.behavior[i] as usize].push(i as u32 | if full { 0 } else { SLOW_BIT });
         }
 
-        let Sim { agents, live, rng, params, tracers, flares, lists, pending_noise, .. } = self;
-        let mut c = Ctx { a: agents, live, rng, p: params, tracers, flares: &flares[..], noise: pending_noise };
+        let Sim { agents, live, rng, params, tracers, flares, lists, pending_noise, pending_events, .. } = self;
+        let mut c = Ctx { a: agents, live, rng, p: params, tracers, flares: &flares[..], noise: pending_noise, events: pending_events, tick };
         let mut processed = 0;
         for (s, list) in lists.iter().enumerate() {
             processed += list.len();
@@ -584,9 +751,18 @@ impl Sim {
                 state::Z_INVESTIGATE => for &w in list { c.z_investigate(w) },
                 state::Z_SCREAM => for &w in list { c.z_scream(w) },
                 state::Z_FEED => for &w in list { c.z_feed(w) },
+                state::H_RALLY => for &w in list { c.h_rally(w) },
+                state::H_HOLD => for &w in list { c.h_hold(w) },
+                state::H_FORTIFY => for &w in list { c.h_fortify(w) },
+                state::H_LEAD => for &w in list { c.h_lead(w) },
+                state::H_FOLLOW => for &w in list { c.h_follow(w) },
+                state::Z_SIEGE => for &w in list { c.z_siege(w) },
+                state::Z_BASH => for &w in list { c.z_bash(w) },
                 _ => unreachable!("unknown behaviour state {s}"),
             }
         }
+        let events: Vec<String> = self.pending_events.drain(..).collect();
+        for e in events { self.log(e); }
         processed
     }
 
@@ -611,7 +787,7 @@ impl Sim {
                     for &j in g.cell(gx, gy) {
                         let j = j as usize;
                         if j >= a.len() || a.kind[j] != ZOMBIE || a.flags[j] & (flag::DEAD | flag::EXITED) != 0 { continue; }
-                        if !matches!(a.behavior[j], state::Z_WANDER | state::Z_HUNT | state::Z_LURED | state::Z_INVESTIGATE) { continue; }
+                        if !matches!(a.behavior[j], state::Z_WANDER | state::Z_HUNT | state::Z_LURED | state::Z_INVESTIGATE | state::Z_SIEGE) { continue; }
                         if (a.x[j] - n.x).powi(2) + (a.y[j] - n.y).powi(2) > r2 { continue; }
                         a.behavior[j] = state::Z_INVESTIGATE;
                         a.state_t[j] = p.investigate_ticks;
@@ -635,9 +811,10 @@ impl Sim {
             // A feeding zombie and its victim are pinned together.
             if matches!(a.behavior[i], state::H_GRABBED | state::Z_FEED) { continue; }
             let (mut px, mut py) = (0.0f32, 0.0f32);
-            live.grid.for_neighbors(x, y, |j| {
+            let mut contacts = 0;
+            live.grid.for_within(x, y, SEP_RADIUS, |j| {
                 let j = j as usize;
-                if j == i { return; }
+                if j == i { return true; }
                 let (dx, dy) = (x - a.x[j], y - a.y[j]);
                 let d2 = dx * dx + dy * dy;
                 if d2 < r2 && d2 > 1e-4 {
@@ -645,7 +822,9 @@ impl Sim {
                     let k = (SEP_RADIUS - d) * 0.15 / d;
                     px += dx * k;
                     py += dy * k;
+                    contacts += 1;
                 }
+                contacts < SEP_CONTACTS
             });
             if px != 0.0 || py != 0.0 {
                 live.try_move(&mut a.x[i], &mut a.y[i], px, py);
@@ -746,6 +925,12 @@ struct Ctx<'a> {
     tracers: &'a mut Vec<Tracer>,
     flares: &'a [Flare],
     noise: &'a mut Vec<Noise>,
+    events: &'a mut Vec<String>,
+    tick: u64,
+}
+
+fn pick_variant(r: f32, p: &Params) -> u8 {
+    if r < p.screamer_frac { variant::SCREAMER } else if r < p.screamer_frac + p.brute_frac { variant::BRUTE } else { variant::NORMAL }
 }
 
 impl Ctx<'_> {
@@ -770,12 +955,15 @@ impl Ctx<'_> {
         let (x, y) = (a.x[i], a.y[i]);
         let mut best = usize::MAX;
         let mut bd = SENSE * SENSE;
-        self.live.grid.for_neighbors(x, y, |j| {
+        let mut seen = 0;
+        self.live.grid.for_within(x, y, SENSE, |j| {
             let j = j as usize;
+            seen += 1;
             if a.kind[j] == want && a.flags[j] & (flag::DEAD | flag::EXITED) == 0 {
                 let d2 = (a.x[j] - x).powi(2) + (a.y[j] - y).powi(2);
                 if d2 < bd { bd = d2; best = j; }
             }
+            seen < SENSE_BUDGET
         });
         (best != usize::MAX && self.live.los(x, y, a.x[best], a.y[best])).then_some((best, bd))
     }
@@ -783,26 +971,73 @@ impl Ctx<'_> {
     #[inline]
     fn lt(&self, i: usize) -> usize { self.live.local_tile(self.a.x[i], self.a.y[i]) }
 
-    /// Move along the current heading; reflect off walls; set facing.
+    /// Move along the current heading; reflect off walls; set facing. Returns which axes
+    /// were blocked (0 none, 1 x, 2 y, 3 both). A Brute that walks into a barricade or a
+    /// fortified door switches to BASH.
     #[inline]
-    fn mv(&mut self, i: usize, speed: f32, step: f32, fast: bool, look: Option<(f32, f32)>) {
+    fn mv(&mut self, i: usize, speed: f32, step: f32, fast: bool, look: Option<(f32, f32)>) -> u8 {
         let a = &mut *self.a;
+        let brute = a.kind[i] == ZOMBIE && a.variant[i] == variant::BRUTE;
+        let speed = if brute { speed * 0.8 } else { speed };
+        let mut blocked = 0;
         if speed > 0.0 {
             let (dx, dy) = (a.heading[i].cos() * speed * step, a.heading[i].sin() * speed * step);
-            match self.live.try_move(&mut a.x[i], &mut a.y[i], dx, dy) {
+            blocked = self.live.try_move(&mut a.x[i], &mut a.y[i], dx, dy);
+            match blocked {
                 3 => a.heading[i] = self.rng.angle(),
-                blocked => {
+                b => {
                     a.flags[i] |= flag::MOVING;
                     if fast { a.flags[i] |= flag::FAST; }
-                    if blocked == 1 { a.heading[i] = std::f32::consts::PI - a.heading[i]; }
-                    if blocked == 2 { a.heading[i] = -a.heading[i]; }
+                    if b == 1 { a.heading[i] = std::f32::consts::PI - a.heading[i]; }
+                    if b == 2 { a.heading[i] = -a.heading[i]; }
                 }
             }
             let (lx, ly) = look.unwrap_or((dx, dy));
             a.facing[i] = facing_from(a.facing[i], lx, ly);
+            if brute && blocked != 0 && a.behavior[i] != state::Z_BASH {
+                let n = (dx * dx + dy * dy).sqrt().max(1e-4);
+                let (px, py) = (a.x[i] + dx / n * 3.5, a.y[i] + dy / n * 3.5);
+                if let Some(li) = self.live.local_index((px * 0.25).floor() as i32, (py * 0.25).floor() as i32) {
+                    if matches!(self.live.tiles[li], tile::BARRICADE | tile::FORT) {
+                        let (tx, ty) = ((li % self.live.s) as i32 + self.live.ox, (li / self.live.s) as i32 + self.live.oy);
+                        a.behavior[i] = state::Z_BASH;
+                        a.goal_x[i] = (tx as f32 + 0.5) * TILE;
+                        a.goal_y[i] = (ty as f32 + 0.5) * TILE;
+                    }
+                }
+            }
         } else if let Some((lx, ly)) = look {
             a.facing[i] = facing_from(a.facing[i], lx, ly);
         }
+        blocked
+    }
+
+    /// Fire at zombie `j`. Brutes soak up several hits.
+    fn shoot(&mut self, w: u32, j: usize) {
+        let (i, _, full) = unpack(w);
+        let a = &mut *self.a;
+        a.ammo[i] -= 1;
+        a.cool[i] = 36;
+        self.noise.push(Noise { x: a.x[i], y: a.y[i], r: self.p.gun_noise, kind: NoiseKind::Gunshot });
+        if full { self.tracers.push(Tracer { x0: a.x[i], y0: a.y[i], x1: a.x[j], y1: a.y[j], t: 3 }); }
+        if self.rng.f32() < self.p.hit_chance {
+            if a.variant[j] == variant::BRUTE && a.ammo[j] > 1 {
+                a.ammo[j] -= 1;
+                a.hit[j] = 6;
+            } else {
+                a.flags[j] |= flag::DEAD;
+                if full { let (zx, zy) = (a.x[j], a.y[j]); self.live.splat(self.rng, zx, zy, 3.0); }
+            }
+        }
+        let (dx, dy) = (a.x[j] - a.x[i], a.y[j] - a.y[i]);
+        a.facing[i] = facing_from(a.facing[i], dx, dy);
+    }
+
+    #[inline]
+    fn can_shoot(&self, i: usize, d2: f32) -> bool {
+        let a = &*self.a;
+        a.flags[i] & flag::ARMED != 0 && a.ammo[i] > 0 && a.cool[i] == 0 && a.kind[i] == HUMAN
+            && d2 > 16.0 && d2 < self.p.shoot_range * self.p.shoot_range
     }
 
     #[inline]
@@ -841,16 +1076,9 @@ impl Ctx<'_> {
         let d = d2.sqrt();
         self.a.heading[i] = ay.atan2(ax) + (self.rng.f32() - 0.5) * 0.6;
         let mut look = None;
-        let a = &mut *self.a;
-        if a.flags[i] & flag::ARMED != 0 && a.ammo[i] > 0 && a.cool[i] == 0 && !infected && d > 4.0 && d < self.p.shoot_range {
-            a.ammo[i] -= 1;
-            self.noise.push(Noise { x: a.x[i], y: a.y[i], r: self.p.gun_noise, kind: NoiseKind::Gunshot });
-            a.cool[i] = 36;
-            if full { self.tracers.push(Tracer { x0: a.x[i], y0: a.y[i], x1: a.x[j], y1: a.y[j], t: 3 }); }
-            if self.rng.f32() < self.p.hit_chance {
-                a.flags[j] |= flag::DEAD;
-                if full { let (zx, zy) = (a.x[j], a.y[j]); self.live.splat(self.rng, zx, zy, 3.0); }
-            }
+        let _ = (d, full);
+        if self.can_shoot(i, d2) {
+            self.shoot(w, j);
             look = Some((-ax, -ay));
         }
         let speed = if infected { self.p.infected_flee } else { self.p.human_flee };
@@ -891,6 +1119,18 @@ impl Ctx<'_> {
     fn h_alert(&mut self, w: u32) {
         if self.h_guard(w) { return; }
         let (i, step, _) = unpack(w);
+        let lt = self.lt(i);
+        // An armed survivor may take charge of a squad.
+        if self.a.flags[i] & flag::ARMED != 0 && self.a.kind[i] == HUMAN && self.rng.f32() < self.p.lead_chance * step {
+            self.set(i, state::H_LEAD, 0);
+            self.a.squad[i] = 0;
+            return self.h_lead(w);
+        }
+        // Head for a holdout if one is reachable.
+        if self.live.rally.dist[lt] <= self.p.rally_reach && self.rng.f32() < self.p.rally_chance * step {
+            self.set(i, state::H_RALLY, 0);
+            return self.h_rally(w);
+        }
         if self.rng.f32() < self.p.evac_chance * step {
             self.set(i, state::H_EVAC, 0);
             return self.h_evac(w);
@@ -992,7 +1232,8 @@ impl Ctx<'_> {
             let (bx, by) = (a.x[j], a.y[j]);
             self.noise.push(Noise { x: bx, y: by, r: self.p.bite_noise, kind: NoiseKind::Cry });
             if full { self.live.splat(self.rng, bx, by, 1.5); }
-            return self.mv(i, 0.0, step, false, Some((dx, dy)));
+            self.mv(i, 0.0, step, false, Some((dx, dy)));
+            return;
         }
         self.mv(i, self.p.zombie_chase, step, true, Some((dx, dy)));
     }
@@ -1021,7 +1262,8 @@ impl Ctx<'_> {
         if d == NONE {
             self.set(i, state::Z_WANDER, 0);
             self.a.heading[i] += (self.rng.f32() - 0.5) * 0.5;
-            return self.mv(i, self.p.zombie_wander, step, false, None);
+            self.mv(i, self.p.zombie_wander, step, false, None);
+            return;
         }
         self.follow(i, d, 0.3);
         self.mv(i, self.p.zombie_hunt, step, false, None);
@@ -1055,10 +1297,16 @@ impl Ctx<'_> {
         if self.tick_timer(i, step) || dx * dx + dy * dy < 36.0 {
             self.set(i, state::Z_WANDER, 0);
             self.a.heading[i] += (self.rng.f32() - 0.5) * 0.5;
-            return self.mv(i, self.p.zombie_wander, step, false, None);
+            self.mv(i, self.p.zombie_wander, step, false, None);
+            return;
         }
         self.a.heading[i] = dy.atan2(dx) + (self.rng.f32() - 0.5) * 0.25;
-        self.mv(i, self.p.investigate_speed, step, true, None);
+        let blocked = self.mv(i, self.p.investigate_speed, step, true, None);
+        // Walked into the walls of a holdout the noise came from: lay siege.
+        if blocked != 0 && dx * dx + dy * dy < 60.0 * 60.0 && self.a.behavior[i] == state::Z_INVESTIGATE {
+            let gt = self.live.local_tile(self.a.goal_x[i], self.a.goal_y[i]);
+            if self.live.holdout_at(gt).is_some() { self.set(i, state::Z_SIEGE, 240); }
+        }
     }
 
     /// Screamer: rooted in place for the scream, then joins the chase.
@@ -1087,6 +1335,351 @@ impl Ctx<'_> {
             self.set(i, state::H_ALERT, 90);
             self.h_alert(w);
         }
+    }
+    // ------------------------------------------------------------ holdouts
+
+    /// Follow the rally field to the nearest holdout; become a holder on arrival.
+    fn h_rally(&mut self, w: u32) {
+        if self.h_guard(w) { return; }
+        let (i, step, _) = unpack(w);
+        let lt = self.lt(i);
+        if let Some(h) = self.live.holdout_at(lt) { return self.enter_hold(i, h); }
+        let d = self.live.rally.dir[lt];
+        if d == NONE || self.live.rally.dist[lt] > self.p.rally_reach {
+            self.set(i, state::H_ALERT, 60);
+            return;
+        }
+        self.follow(i, d, 0.2);
+        self.mv(i, self.p.evac_speed, step, false, None);
+    }
+
+    fn enter_hold(&mut self, i: usize, h: usize) {
+        let ho = &mut self.live.holdouts[h];
+        if ho.holders >= ho.capacity {
+            // Full: turned away.
+            return self.set(i, state::H_ALERT, 90);
+        }
+        ho.holders += 1;
+        if ho.holders == ho.capacity {
+            // Doors close to newcomers: drop this holdout from the rally field.
+            let name = ho.kind.name();
+            self.live.rally_sources = self.live.holdouts.iter().filter(|h| h.holders < h.capacity).flat_map(|h| h.sources.iter().copied()).collect();
+            self.live.rally_dirty = true;
+            self.events.push(format!("{name} IS FULL"));
+        }
+        let ho = &mut self.live.holdouts[h];
+        self.a.home[i] = ho.bld;
+        self.a.leader[i] = NO_AGENT;
+        let open = ho.fortified.iter().position(|f| !f);
+        match open {
+            Some(k) if self.rng.f32() < self.p.fortify_chance => {
+                self.set(i, state::H_FORTIFY, 255);
+                self.a.ability[i] = k as u16;
+            }
+            _ => self.set(i, state::H_HOLD, 0),
+        }
+    }
+
+    /// Undo a move that left the holder's building.
+    #[inline]
+    fn confine(&mut self, i: usize, ox: f32, oy: f32) {
+        let lt = self.lt(i);
+        if self.live.bld[lt] != self.a.home[i] {
+            self.a.x[i] = ox;
+            self.a.y[i] = oy;
+            self.a.heading[i] += std::f32::consts::PI;
+        }
+    }
+
+    /// Shared by HOLD and FORTIFY: shoot a visible zombie if armed, otherwise back away
+    /// inside the building. Returns true if it took over this tick.
+    fn defend(&mut self, w: u32) -> bool {
+        let (i, step, _) = unpack(w);
+        let lt = self.lt(i);
+        if self.live.threat.dist[lt] > THREAT_GATE { return false; }
+        let Some((j, d2)) = self.nearest(i, ZOMBIE) else { return false };
+        if self.can_shoot(i, d2) {
+            self.shoot(w, j);
+            return true;
+        }
+        if d2 < 100.0 {
+            let (ox, oy) = (self.a.x[i], self.a.y[i]);
+            let (ax, ay) = (ox - self.a.x[j], oy - self.a.y[j]);
+            self.a.heading[i] = ay.atan2(ax) + (self.rng.f32() - 0.5) * 0.8;
+            self.mv(i, self.p.human_flee, step, true, None);
+            self.confine(i, ox, oy);
+            return true;
+        }
+        false
+    }
+
+    /// Inside a holdout: mill about, defend, never leave.
+    fn h_hold(&mut self, w: u32) {
+        if self.defend(w) { return; }
+        let (i, step, _) = unpack(w);
+        if self.a.home[i] == 0 { return self.set(i, state::H_ALERT, 60); }
+        let (ox, oy) = (self.a.x[i], self.a.y[i]);
+        self.a.heading[i] += (self.rng.f32() - 0.5) * 0.5;
+        if self.a.phase[i] & 3 != 0 { self.mv(i, 0.12, step, false, None); }
+        self.confine(i, ox, oy);
+    }
+
+    /// Walk to an open door of the holdout and barricade it (loud work).
+    fn h_fortify(&mut self, w: u32) {
+        if self.defend(w) { return; }
+        let (i, step, _) = unpack(w);
+        let Some(h) = self.live.holdout_of.get(&self.a.home[i]).copied() else { return self.set(i, state::H_HOLD, 0) };
+        let k = self.a.ability[i] as usize;
+        if k >= self.live.holdouts[h].doors.len() || self.live.holdouts[h].fortified[k] {
+            return self.set(i, state::H_HOLD, 0);
+        }
+        let door = self.live.holdouts[h].doors[k].clone();
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        let Some((dist, dir)) = self.door_path(h, k, x, y) else { return self.set(i, state::H_HOLD, 0) };
+        if self.a.state_t[i] == 255 {
+            if dist > 3 {
+                // Walk to the door through the building's rooms.
+                if dir != NONE { self.follow(i, dir, 0.2); }
+                self.mv(i, self.p.evac_speed, step, false, None);
+                self.confine(i, x, y);
+                return;
+            }
+            if dist <= 1 {
+                // Too close: step back inside so the barricade doesn't trap us.
+                self.a.heading[i] = (door.inward.1 as f32).atan2(door.inward.0 as f32);
+                self.mv(i, 0.4, step, false, None);
+                self.confine(i, x, y);
+                return;
+            }
+            self.a.state_t[i] = 75;
+        }
+        if self.rng.f32() < 0.05 * step {
+            self.noise.push(Noise { x, y, r: self.p.hammer_noise, kind: NoiseKind::Bash });
+        }
+        if !self.tick_timer(i, step) { return; }
+        // Only seal an empty doorway.
+        let mut busy = false;
+        for &(tx, ty) in &door.tiles {
+            let (cx, cy) = ((tx as f32 + 0.5) * TILE, (ty as f32 + 0.5) * TILE);
+            let a = &*self.a;
+            self.live.grid.for_neighbors(cx, cy, |j| {
+                let j = j as usize;
+                if j < a.len() && (a.x[j] - cx).abs() < 3.6 && (a.y[j] - cy).abs() < 3.6 { busy = true; }
+            });
+        }
+        if busy {
+            self.a.state_t[i] = 10;
+            return;
+        }
+        for &(tx, ty) in &door.tiles {
+            if let Some(li) = self.live.local_index(tx, ty) {
+                let under = self.live.tiles[li];
+                self.live.damage.insert(li as u32, (self.p.fort_hp, under));
+                self.live.set_tile(li, tile::FORT);
+            }
+        }
+        let ho = &mut self.live.holdouts[h];
+        ho.fortified[k] = true;
+        let done = ho.fortified.iter().filter(|f| **f).count();
+        self.events.push(format!("{} DOOR BARRICADED ({}/{})", ho.kind.name(), done, ho.doors.len()));
+        self.set(i, state::H_HOLD, 0);
+    }
+
+    /// (tiles to the doorway, direction) from (x, y) along holdout `h`'s door `k` path.
+    fn door_path(&mut self, h: usize, k: usize, x: f32, y: f32) -> Option<(u16, u8)> {
+        let (rx, ry, rw, rh) = self.live.holdouts[h].rect;
+        if self.live.holdouts[h].paths[k].is_none() {
+            let mut walk = vec![0u8; (rw * rh) as usize];
+            for by in 0..rh {
+                for bx in 0..rw {
+                    if let Some(li) = self.live.local_index(rx + bx, ry + by) { walk[(by * rw + bx) as usize] = self.live.walk[li]; }
+                }
+            }
+            let src: Vec<u32> = self.live.holdouts[h].doors[k].tiles.iter().map(|&(tx, ty)| ((ty - ry) * rw + (tx - rx)) as u32).collect();
+            let mut f = FlowField::new(rw as usize, rh as usize);
+            f.build(&walk, src, 80, false);
+            self.live.holdouts[h].paths[k] = Some(f);
+        }
+        let (tx, ty) = ((x / TILE).floor() as i32 - rx, (y / TILE).floor() as i32 - ry);
+        if tx < 0 || ty < 0 || tx >= rw || ty >= rh { return None; }
+        let f = self.live.holdouts[h].paths[k].as_ref()?;
+        let bi = (ty * rw + tx) as usize;
+        (f.dist[bi] != UNREACHED).then(|| (f.dist[bi], f.dir[bi]))
+    }
+
+    // ------------------------------------------------------------ squads
+
+    /// Armed squad leader: fights, recruits civilians, heads for a holdout or a gate.
+    fn h_lead(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let lt = self.lt(i);
+        if self.live.threat.dist[lt] <= THREAT_GATE {
+            if let Some((j, d2)) = self.nearest(i, ZOMBIE) {
+                if self.a.ammo[i] > 0 {
+                    if self.can_shoot(i, d2) { self.shoot(w, j); }
+                    return;
+                }
+                return self.flee_from(w, (j, d2));
+            }
+        }
+        if (self.tick as u32).wrapping_add(self.a.phase[i] as u32) % 32 == 0 && self.a.squad[i] < self.p.squad_size {
+            self.recruit(i);
+        }
+        if let Some(h) = self.live.holdout_at(lt) { return self.enter_hold(i, h); }
+        if self.live.rally.dist[lt] <= self.p.rally_reach && self.live.rally.dir[lt] != NONE {
+            let d = self.live.rally.dir[lt];
+            self.follow(i, d, 0.15);
+        } else if self.live.gate_of[lt] != 255 {
+            self.a.flags[i] |= flag::EXITED;
+            self.a.gate[i] = self.live.gate_of[lt];
+            return;
+        } else if self.live.evac.dir[lt] != NONE {
+            let d = self.live.evac.dir[lt];
+            self.follow(i, d, 0.15);
+        } else {
+            self.a.heading[i] += (self.rng.f32() - 0.5) * 0.3;
+        }
+        self.mv(i, 0.5, step, false, None);
+    }
+
+    fn recruit(&mut self, i: usize) {
+        let room = (self.p.squad_size - self.a.squad[i]) as usize;
+        let mut picked = [0usize; 8];
+        let mut n = 0;
+        {
+            let a = &*self.a;
+            let (x, y) = (a.x[i], a.y[i]);
+            self.live.grid.for_neighbors(x, y, |j| {
+                let j = j as usize;
+                if n >= room.min(8) || j == i || j >= a.len() { return; }
+                if a.kind[j] != HUMAN || a.flags[j] & (flag::ARMED | flag::DEAD | flag::EXITED) != 0 { return; }
+                if !matches!(a.behavior[j], state::H_IDLE | state::H_WANDER | state::H_ALERT) { return; }
+                if (a.x[j] - x).powi(2) + (a.y[j] - y).powi(2) < 256.0 { picked[n] = j; n += 1; }
+            });
+        }
+        for &j in &picked[..n] {
+            self.a.behavior[j] = state::H_FOLLOW;
+            self.a.leader[j] = i as u32;
+        }
+        self.a.squad[i] += n as u8;
+    }
+
+    /// Keep formation on the leader; scatter briefly if a zombie gets close.
+    fn h_follow(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let l = self.a.leader[i];
+        let a = &*self.a;
+        let valid = l != NO_AGENT && (l as usize) < a.len() && a.kind[l as usize] != ZOMBIE
+            && a.flags[l as usize] & (flag::DEAD | flag::EXITED) == 0
+            && matches!(a.behavior[l as usize], state::H_LEAD | state::H_HOLD | state::H_FORTIFY);
+        if !valid {
+            self.a.leader[i] = NO_AGENT;
+            return self.set(i, state::H_ALERT, 60);
+        }
+        let l = l as usize;
+        if self.a.behavior[l] != state::H_LEAD {
+            // The leader made it into a holdout: everyone in.
+            self.a.leader[i] = NO_AGENT;
+            self.set(i, state::H_RALLY, 0);
+            return self.h_rally(w);
+        }
+        let lt = self.lt(i);
+        if self.live.gate_of[lt] != 255 {
+            self.a.flags[i] |= flag::EXITED;
+            self.a.gate[i] = self.live.gate_of[lt];
+            return;
+        }
+        if self.live.threat.dist[lt] <= 3 {
+            if let Some((j, d2)) = self.nearest(i, ZOMBIE) {
+                if d2 < 64.0 { return self.flee_from(w, (j, d2)); }
+            }
+        }
+        let ang = self.a.phase[i] as f32 * (std::f32::consts::TAU / 256.0);
+        let (tx, ty) = (self.a.x[l] + ang.cos() * 5.0, self.a.y[l] + ang.sin() * 5.0);
+        let (dx, dy) = (tx - self.a.x[i], ty - self.a.y[i]);
+        let d = (dx * dx + dy * dy).sqrt();
+        if d > 1.5 {
+            self.a.heading[i] = dy.atan2(dx);
+            self.mv(i, (0.12 + d * 0.06).min(self.p.human_flee), step, d > 8.0, None);
+        }
+    }
+
+    // ------------------------------------------------------------ sieges
+
+    /// Damage a barricade or fortified door; smash it when its hit points run out.
+    fn damage(&mut self, li: usize, amount: i32) {
+        let t = self.live.tiles[li];
+        if !matches!(t, tile::FORT | tile::BARRICADE) { return; }
+        let (hp, under) = if t == tile::FORT { (self.p.fort_hp, tile::FLOOR) } else { (self.p.barricade_hp, tile::ROAD) };
+        let e = self.live.damage.entry(li as u32).or_insert((hp, under));
+        e.0 -= amount;
+        if e.0 > 0 { return; }
+        let under = e.1;
+        self.live.damage.remove(&(li as u32));
+        self.live.set_tile(li, under);
+        let (tx, ty) = ((li % self.live.s) as i32 + self.live.ox, (li / self.live.s) as i32 + self.live.oy);
+        let (x, y) = ((tx as f32 + 0.5) * TILE, (ty as f32 + 0.5) * TILE);
+        self.noise.push(Noise { x, y, r: self.p.hammer_noise * 1.8, kind: NoiseKind::Bash });
+        if t == tile::FORT {
+            if let Some(h) = self.live.holdout_at(li) {
+                let ho = &mut self.live.holdouts[h];
+                for (k, d) in ho.doors.iter().enumerate() {
+                    if d.tiles.contains(&(tx, ty)) { ho.fortified[k] = false; }
+                }
+                if !ho.breached { self.events.push(format!("BREACH: {} DOOR SMASHED", ho.kind.name())); }
+                ho.breached = true;
+            }
+        }
+    }
+
+    /// Pound on a holdout: hurt any fortified door within reach, push at the walls.
+    fn z_siege(&mut self, w: u32) {
+        if self.z_guard(w) { return; }
+        let (i, step, _) = unpack(w);
+        if self.tick_timer(i, step) { return self.set(i, state::Z_WANDER, 0); }
+        let lt = self.lt(i);
+        let s = self.live.s as i32;
+        let (tx, ty) = ((lt as i32) % s, (lt as i32) / s);
+        for (dx, dy) in [(0, -1), (1, 0), (0, 1), (-1, 0), (1, -1), (1, 1), (-1, 1), (-1, -1)] {
+            let (nx, ny) = (tx + dx, ty + dy);
+            if nx < 0 || ny < 0 || nx >= s || ny >= s { continue; }
+            let li = (ny * s + nx) as usize;
+            if self.live.tiles[li] == tile::FORT {
+                if self.a.variant[i] == variant::BRUTE {
+                    self.a.behavior[i] = state::Z_BASH;
+                    self.a.goal_x[i] = ((nx + self.live.ox) as f32 + 0.5) * TILE;
+                    self.a.goal_y[i] = ((ny + self.live.oy) as f32 + 0.5) * TILE;
+                    return;
+                }
+                self.damage(li, self.p.siege_damage * step as i32);
+                return;
+            }
+        }
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        self.a.heading[i] = (self.a.goal_y[i] - y).atan2(self.a.goal_x[i] - x) + (self.rng.f32() - 0.5) * 1.2;
+        self.mv(i, 0.25, step, false, None);
+    }
+
+    /// Brute smashing the barricade / fortified door at its goal tile.
+    fn z_bash(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let li = self.live.local_tile(self.a.goal_x[i], self.a.goal_y[i]);
+        if !matches!(self.live.tiles[li], tile::FORT | tile::BARRICADE) {
+            return self.set(i, state::Z_HUNT, 0);
+        }
+        let (dx, dy) = (self.a.goal_x[i] - self.a.x[i], self.a.goal_y[i] - self.a.y[i]);
+        if dx * dx + dy * dy > 64.0 {
+            // Drifted away: walk back to it.
+            self.a.heading[i] = dy.atan2(dx);
+            self.mv(i, self.p.zombie_hunt, step, false, None);
+            return;
+        }
+        self.a.facing[i] = facing_from(self.a.facing[i], dx, dy);
+        if self.rng.f32() < 0.03 * step {
+            let (x, y) = (self.a.x[i], self.a.y[i]);
+            self.noise.push(Noise { x, y, r: self.p.hammer_noise, kind: NoiseKind::Bash });
+        }
+        self.damage(li, self.p.bash_damage * step as i32);
     }
 }
 
@@ -1160,6 +1753,83 @@ mod tests {
         for _ in 0..80 { sim.step(); }
         assert_ne!(sim.agents.behavior[h], state::H_GRABBED, "released after feeding");
         assert_ne!(sim.agents.behavior[z], state::Z_FEED);
+    }
+
+    #[test]
+    fn brute_smashes_a_barricade() {
+        let (mut sim, x, y) = lab();
+        // Wall the whole road off two tiles east of the brute.
+        let tx = ((x + 8.0) / TILE) as i32;
+        let ty = (y / TILE) as i32;
+        let mut wall = Vec::new();
+        for dy in -1..=1 {
+            let li = sim.live.local_index(tx, ty + dy).unwrap();
+            sim.live.set_tile(li, tile::BARRICADE);
+            wall.push(li);
+        }
+        let b = sim.agents.push(x, y, ZOMBIE, 0, 0, 0.0, 0) as usize;
+        sim.agents.variant[b] = variant::BRUTE;
+        sim.agents.behavior[b] = state::Z_INVESTIGATE;
+        sim.agents.state_t[b] = 250;
+        sim.agents.goal_x[b] = x + 60.0;
+        sim.agents.goal_y[b] = y;
+        let mut bashed = false;
+        for _ in 0..200 {
+            sim.step();
+            bashed |= sim.agents.behavior[b] == state::Z_BASH;
+        }
+        assert!(bashed, "brute switched to BASH");
+        assert!(wall.iter().any(|&li| sim.live.walk[li] != 0), "a barricade tile was smashed");
+    }
+
+    #[test]
+    fn holders_barricade_a_police_hq() {
+        let (mut sim, _, _) = lab();
+        let h = sim.live.holdouts.iter().position(|h| h.kind == Kind::Police).unwrap();
+        let b = sim.world.buildings[sim.live.holdouts[h].bld as usize - 1].clone();
+        let mut placed = 0;
+        for ty in b.y + 1..b.y + b.h - 1 {
+            for tx in b.x + 1..b.x + b.w - 1 {
+                let li = sim.live.local_index(tx, ty).unwrap();
+                if placed < 24 && sim.live.walk[li] != 0 && (tx + ty) % 5 == 0 {
+                    let k = sim.agents.push((tx as f32 + 0.5) * TILE, (ty as f32 + 0.5) * TILE, HUMAN, 0, 0, 0.0, placed as u8) as usize;
+                    sim.agents.behavior[k] = state::H_RALLY;
+                    placed += 1;
+                }
+            }
+        }
+        for _ in 0..900 { sim.step(); }
+        let ho = &sim.live.holdouts[h];
+        assert!(ho.holders >= 20, "holders {}", ho.holders);
+        assert!(ho.fortified.iter().any(|f| *f), "at least one door barricaded");
+        let fort = ho.doors.iter().flat_map(|d| d.tiles.iter()).filter(|&&(tx, ty)| sim.tile_at(tx, ty) == tile::FORT).count();
+        assert!(fort >= 2);
+        assert!(sim.events.iter().any(|e| e.text.contains("BARRICADED")));
+        // Holders stay inside.
+        let inside = (0..sim.agents.len()).filter(|&k| sim.live.bld[sim.live.local_tile(sim.agents.x[k], sim.agents.y[k])] == ho.bld).count();
+        assert_eq!(inside, sim.agents.len());
+    }
+
+    #[test]
+    fn squads_survive_compaction() {
+        let (mut sim, x, y) = lab();
+        sim.params.rally_reach = 0; // keep the squad on the street
+        let victim = sim.agents.push(x - 40.0, y, HUMAN, 0, 0, 0.0, 9) as usize;
+        let lead = sim.agents.push(x, y, HUMAN, flag::ARMED, 0, 0.0, 0) as usize;
+        sim.agents.behavior[lead] = state::H_LEAD;
+        for k in 0..4 {
+            sim.agents.push(x + 4.0 + k as f32 * 2.0, y + 1.0, HUMAN, 0, 0, 0.0, 10 + k);
+        }
+        for _ in 0..40 { sim.step(); }
+        let followers: Vec<usize> = (0..sim.agents.len()).filter(|&k| sim.agents.behavior[k] == state::H_FOLLOW).collect();
+        assert!(followers.len() >= 3, "recruited {}", followers.len());
+        // Removing an agent before the leader shifts indices; links must follow.
+        sim.agents.flags[victim] |= flag::DEAD;
+        sim.step();
+        let lead_now = (0..sim.agents.len()).find(|&k| sim.agents.behavior[k] == state::H_LEAD).unwrap();
+        for k in 0..sim.agents.len() {
+            if sim.agents.behavior[k] == state::H_FOLLOW { assert_eq!(sim.agents.leader[k] as usize, lead_now); }
+        }
     }
 
     #[test]

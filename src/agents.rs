@@ -15,6 +15,8 @@ pub mod flag {
 }
 
 pub const POOL: usize = 1 << 17; // 131,072
+/// "No agent" in index fields such as `leader`.
+pub const NO_AGENT: u32 = u32::MAX;
 
 /// Behaviour FSM states. Lifecycle (`kind`) is a separate, coarser FSM:
 /// HUMAN → INFECTED → ZOMBIE, with DEAD / EXITED as terminal flags.
@@ -38,10 +40,24 @@ pub mod state {
     pub const Z_SCREAM: u8 = 12;
     /// Busy biting a grabbed victim; deaf and blind until done.
     pub const Z_FEED: u8 = 13;
-    pub const COUNT: usize = 14;
+    /// Heading for the nearest reachable holdout (rally flow field).
+    pub const H_RALLY: u8 = 14;
+    /// Inside a holdout: stays in, shoots what comes through the door.
+    pub const H_HOLD: u8 = 15;
+    /// Walking to a holdout door and barricading it.
+    pub const H_FORTIFY: u8 = 16;
+    /// Armed squad leader: recruits nearby civilians, leads them to a holdout or a gate.
+    pub const H_LEAD: u8 = 17;
+    /// Squad member keeping formation on its leader.
+    pub const H_FOLLOW: u8 = 18;
+    /// Pounding on a holdout's walls and barricades.
+    pub const Z_SIEGE: u8 = 19;
+    /// Brute smashing a barricade or a fortified door.
+    pub const Z_BASH: u8 = 20;
+    pub const COUNT: usize = 21;
     pub const NAMES: [&str; COUNT] = [
         "IDLE", "WANDER", "ALERT", "FLEE", "AVOID", "EVAC", "Z-WANDER", "HUNT", "LURED", "CHASE",
-        "GRABBED", "INVESTIGATE", "SCREAM", "FEED",
+        "GRABBED", "INVESTIGATE", "SCREAM", "FEED", "RALLY", "HOLD", "FORTIFY", "LEAD", "FOLLOW", "SIEGE", "BASH",
     ];
 }
 
@@ -49,6 +65,8 @@ pub mod state {
 pub mod variant {
     pub const NORMAL: u8 = 0;
     pub const SCREAMER: u8 = 1;
+    /// Slow, takes three hits, smashes barricades and fortified doors.
+    pub const BRUTE: u8 = 2;
 }
 
 #[derive(Default)]
@@ -82,8 +100,15 @@ pub struct Agents {
     /// Remembered target point (INVESTIGATE).
     pub goal_x: Vec<f32>,
     pub goal_y: Vec<f32>,
-    /// Special-ability cooldown in ticks (screams).
+    /// Zombies: special-ability cooldown in ticks (screams).
+    /// Humans: task slot (the holdout door index a FORTIFY agent is working on).
     pub ability: Vec<u16>,
+    /// Squad leader's index (kept valid across compaction), or NO_AGENT.
+    pub leader: Vec<u32>,
+    /// Leaders: members recruited so far.
+    pub squad: Vec<u8>,
+    /// Holders: the building id (world index + 1) they're holding, 0 = none.
+    pub home: Vec<u16>,
 }
 
 macro_rules! each_field {
@@ -93,6 +118,7 @@ macro_rules! each_field {
         $s.behavior.$m($($a),*); $s.state_t.$m($($a),*); $s.cool.$m($($a),*); $s.ammo.$m($($a),*); $s.facing.$m($($a),*);
         $s.phase.$m($($a),*); $s.flash.$m($($a),*); $s.hit.$m($($a),*); $s.gate.$m($($a),*);
         $s.variant.$m($($a),*); $s.goal_x.$m($($a),*); $s.goal_y.$m($($a),*); $s.ability.$m($($a),*);
+        $s.leader.$m($($a),*); $s.squad.$m($($a),*); $s.home.$m($($a),*);
     };
 }
 
@@ -116,6 +142,7 @@ impl Agents {
         self.state_t.push(phase); self.cool.push(0); self.ammo.push(if flags & flag::ARMED != 0 { 6 } else { 0 });
         self.facing.push(phase & 3); self.phase.push(phase); self.flash.push(0); self.hit.push(0); self.gate.push(255);
         self.variant.push(variant::NORMAL); self.goal_x.push(x); self.goal_y.push(y); self.ability.push(0);
+        self.leader.push(NO_AGENT); self.squad.push(0); self.home.push(0);
         i
     }
 
@@ -129,17 +156,31 @@ impl Agents {
     }
 
     /// Remove every agent flagged DEAD or EXITED. Calls `on_exit(gate, kind)` for leavers.
-    pub fn compact(&mut self, mut on_exit: impl FnMut(u8, u8)) -> usize {
+    /// Index references (`leader`) are remapped so squads survive the swap-removes; a
+    /// reference to a removed agent becomes NO_AGENT.
+    pub fn compact(&mut self, scratch: &mut Vec<u32>, mut on_exit: impl FnMut(u8, u8)) -> usize {
+        let n = self.len();
         let mut removed = 0;
+        // scratch[k] = original index of the agent now at k.
+        scratch.clear();
+        scratch.extend(0..n as u32);
         let mut i = 0;
         while i < self.len() {
             let f = self.flags[i];
             if f & (flag::DEAD | flag::EXITED) != 0 {
                 if f & flag::EXITED != 0 { on_exit(self.gate[i], self.kind[i]); }
                 self.swap_remove(i);
+                scratch.swap_remove(i);
                 removed += 1;
             } else {
                 i += 1;
+            }
+        }
+        if removed > 0 && self.leader.iter().any(|&l| l != NO_AGENT) {
+            let mut remap = vec![NO_AGENT; n];
+            for (k, &orig) in scratch.iter().enumerate() { remap[orig as usize] = k as u32; }
+            for l in self.leader.iter_mut() {
+                if *l != NO_AGENT { *l = remap.get(*l as usize).copied().unwrap_or(NO_AGENT); }
             }
         }
         removed

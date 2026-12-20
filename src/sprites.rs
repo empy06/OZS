@@ -17,8 +17,9 @@ pub enum Slot {
 pub const KIND_HUMAN: usize = 0;
 pub const KIND_ZOMBIE: usize = 1;
 pub const KIND_SCREAMER: usize = 2;
-pub const KINDS: [&str; 3] = ["human", "zombie", "screamer"];
-pub const FRAMES: [[&str; 3]; 3] = [["idle", "stepA", "stepB"], ["idle", "reachA", "reachB"], ["idle", "reachA", "reachB"]];
+pub const KIND_BRUTE: usize = 3;
+pub const KINDS: [&str; 4] = ["human", "zombie", "screamer", "brute"];
+pub const FRAMES: [[&str; 3]; 4] = [["idle", "stepA", "stepB"], ["idle", "reachA", "reachB"], ["idle", "reachA", "reachB"], ["idle", "reachA", "reachB"]];
 pub const FACINGS: usize = 4; // N, E, S, W
 
 pub const DEFAULT_TABLE: &str = include_str!("../assets/sprites.txt");
@@ -57,8 +58,8 @@ fn symbol(kind: usize, ch: char) -> Option<u8> {
         (_, '.') => Some(Slot::Empty as u8),
         (KIND_HUMAN, 'H') => Some(Slot::Body as u8),
         (KIND_HUMAN, 'o') => Some(Slot::Head as u8),
-        (KIND_ZOMBIE | KIND_SCREAMER, 'z') => Some(Slot::Body as u8),
-        (KIND_ZOMBIE | KIND_SCREAMER, 'c') => Some(Slot::Claw as u8),
+        (KIND_ZOMBIE | KIND_SCREAMER | KIND_BRUTE, 'z') => Some(Slot::Body as u8),
+        (KIND_ZOMBIE | KIND_SCREAMER | KIND_BRUTE, 'c') => Some(Slot::Claw as u8),
         _ => None,
     }
 }
