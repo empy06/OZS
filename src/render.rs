@@ -1,0 +1,437 @@
+//! Semantic-zoom renderer. Every mode writes palette slot indices into a low-res buffer
+//! (1 px = 1 unit, 1 tile, or 4×4 tiles), then one pass upscales it and maps slots to colour.
+//!
+//! - Sprites  (zoom ≥ 1.5 px/unit): terrain → decals → zombies → humans → alerts, 4×4 sprites.
+//! - Tiles    (zoom ≥ 0.2): one pixel per tile, occupants painted by priority; dormant
+//!   cities shown as a dithered density of their district buckets.
+//! - Regional (zoom < 0.2): 4×4-tile cells, ordered-dither heatmap from the same slots.
+
+use crate::agents::{flag, HUMAN, INFECTED, ZOMBIE};
+use crate::font::{draw_text, fill_rect, text_width};
+use crate::macro_graph::MacroGraph;
+use crate::palette::{slot, PALETTES};
+use crate::rng::hash01;
+use crate::sim::{Sim, SLOW_EVERY};
+use crate::sprites::{SpriteBank, KIND_HUMAN, KIND_ZOMBIE};
+use crate::world::{tile, World, TILE};
+
+pub const SPRITE_ZOOM: f32 = 1.5;
+pub const TILE_ZOOM: f32 = 0.2;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode { Sprites, Tiles, Regional }
+
+impl Mode {
+    pub fn name(self) -> &'static str {
+        match self { Mode::Sprites => "SPRITES", Mode::Tiles => "TILES", Mode::Regional => "REGIONAL" }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Camera {
+    pub cx: f32,
+    pub cy: f32,
+    /// Screen pixels per world unit.
+    pub zoom: f32,
+}
+
+impl Camera {
+    pub fn mode(&self) -> Mode {
+        if self.zoom >= SPRITE_ZOOM { Mode::Sprites } else if self.zoom >= TILE_ZOOM { Mode::Tiles } else { Mode::Regional }
+    }
+    pub fn view_rect(&self, fw: usize, fh: usize) -> (f32, f32, f32, f32) {
+        let (hw, hh) = (fw as f32 * 0.5 / self.zoom, fh as f32 * 0.5 / self.zoom);
+        (self.cx - hw, self.cy - hh, self.cx + hw, self.cy + hh)
+    }
+    pub fn to_world(&self, sx: f32, sy: f32, fw: usize, fh: usize) -> (f32, f32) {
+        (self.cx + (sx - fw as f32 * 0.5) / self.zoom, self.cy + (sy - fh as f32 * 0.5) / self.zoom)
+    }
+    pub fn to_screen(&self, x: f32, y: f32, fw: usize, fh: usize) -> (f32, f32) {
+        ((x - self.cx) * self.zoom + fw as f32 * 0.5, (y - self.cy) * self.zoom + fh as f32 * 0.5)
+    }
+    /// Zoom about a screen point, keeping the world point under it fixed.
+    pub fn zoom_at(&mut self, factor: f32, sx: f32, sy: f32, fw: usize, fh: usize) {
+        let (wx, wy) = self.to_world(sx, sy, fw, fh);
+        self.zoom = (self.zoom * factor).clamp(0.06, 8.0);
+        let (nx, ny) = self.to_world(sx, sy, fw, fh);
+        self.cx += wx - nx;
+        self.cy += wy - ny;
+    }
+}
+
+pub struct Renderer {
+    pub palette: usize,
+    pub sprite_n: usize,
+    pub sprites: SpriteBank,
+    low: Vec<u8>,
+    colmap: Vec<u32>,
+    /// Regional terrain: one slot per 4×4-tile cell.
+    region: Vec<u8>,
+    rw: i32,
+    rh: i32,
+    counts: Vec<[u16; 3]>,
+}
+
+const BAYER: [f32; 16] = [0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0];
+
+#[inline]
+fn tile_slot(t: u8) -> u8 {
+    match t {
+        tile::LAND => slot::LAND,
+        tile::SIDEWALK => slot::SIDEWALK,
+        tile::FLOOR => slot::FLOOR,
+        tile::WALL => slot::WALL,
+        tile::BARRICADE => slot::BARRICADE,
+        _ => slot::ASPHALT,
+    }
+}
+
+#[inline]
+fn rank(s: u8) -> u8 {
+    match s { slot::HUMAN_BODY => 1, slot::BLOOD => 2, slot::ZOMBIE_BODY => 3, _ => 0 }
+}
+
+impl Renderer {
+    pub fn new(world: &World, sprites: SpriteBank) -> Renderer {
+        let (rw, rh) = (world.w / 4, world.h / 4);
+        let mut region = vec![slot::LAND; (rw * rh) as usize];
+        for cy in 0..rh {
+            for cx in 0..rw {
+                let mut n = [0u8; slot::COUNT];
+                for ty in 0..4 { for tx in 0..4 { n[tile_slot(world.tile(cx * 4 + tx, cy * 4 + ty)) as usize] += 1; } }
+                let best = (0..slot::COUNT).max_by_key(|&s| n[s]).unwrap() as u8;
+                // Keep structure visible: a cell with a lot of wall reads as wall.
+                region[(cy * rw + cx) as usize] = if n[slot::WALL as usize] >= 6 { slot::WALL } else { best };
+            }
+        }
+        Renderer { palette: 0, sprite_n: 4, sprites, low: Vec::new(), colmap: Vec::new(), region, rw, rh, counts: Vec::new() }
+    }
+
+    pub fn render(&mut self, sim: &Sim, cam: &Camera, fb: &mut [u32], fw: usize, fh: usize) {
+        let unit = match cam.mode() { Mode::Sprites => 1.0, Mode::Tiles => TILE, Mode::Regional => TILE * 4.0 };
+        let scale = cam.zoom * unit; // screen px per low px
+        let ox = (cam.cx - fw as f32 * 0.5 / cam.zoom) / unit;
+        let oy = (cam.cy - fh as f32 * 0.5 / cam.zoom) / unit;
+        let (lx0, ly0) = (ox.floor() as i32, oy.floor() as i32);
+        let lw = (fw as f32 / scale).ceil() as usize + 2;
+        let lh = (fh as f32 / scale).ceil() as usize + 2;
+        self.low.clear();
+        self.low.resize(lw * lh, slot::LAND);
+        match cam.mode() {
+            Mode::Sprites => self.fill_sprites(sim, lx0, ly0, lw, lh),
+            Mode::Tiles => self.fill_tiles(sim, lx0, ly0, lw, lh),
+            Mode::Regional => self.fill_regional(sim, lx0, ly0, lw, lh),
+        }
+        // Upscale + palette lookup.
+        let pal = &PALETTES[self.palette].rgb;
+        let inv = 1.0 / scale;
+        self.colmap.resize(fw, 0);
+        for sx in 0..fw {
+            self.colmap[sx] = (((ox + (sx as f32 + 0.5) * inv).floor() as i32 - lx0).clamp(0, lw as i32 - 1)) as u32;
+        }
+        for sy in 0..fh {
+            let row = ((oy + (sy as f32 + 0.5) * inv).floor() as i32 - ly0).clamp(0, lh as i32 - 1) as usize;
+            let src = &self.low[row * lw..row * lw + lw];
+            let dst = &mut fb[sy * fw..sy * fw + fw];
+            for (d, &c) in dst.iter_mut().zip(self.colmap.iter()) {
+                *d = pal[src[c as usize] as usize];
+            }
+        }
+        if cam.mode() != Mode::Sprites { self.city_labels(sim, cam, fb, fw, fh); }
+    }
+
+    // ------------------------------------------------------------ sprites
+
+    fn fill_sprites(&mut self, sim: &Sim, lx0: i32, ly0: i32, lw: usize, lh: usize) {
+        let w = &sim.world;
+        let live = &sim.live;
+        let (lux, luy, lsz) = (live.ox * 4, live.oy * 4, live.s as i32 * 4);
+        let seed = (sim.tick / SLOW_EVERY) as u32;
+        for ly in 0..lh {
+            let uy = ly0 + ly as i32;
+            let (ty, sy) = (uy.div_euclid(4), uy.rem_euclid(4));
+            let row = &mut self.low[ly * lw..ly * lw + lw];
+            for (lx, px) in row.iter_mut().enumerate() {
+                let ux = lx0 + lx as i32;
+                let (tx, sx) = (ux.div_euclid(4), ux.rem_euclid(4));
+                let t = w.tile(tx, ty);
+                let mut s = match t {
+                    tile::DASH_H if sy == 2 && sx < 3 && tx & 1 == 0 => slot::SIDEWALK,
+                    tile::DASH_V if sx == 2 && sy < 3 && ty & 1 == 0 => slot::SIDEWALK,
+                    tile::HIGHWAY_H if sy == 2 && sx < 3 && tx & 1 == 0 && w.tile(tx, ty - 1) == tile::HIGHWAY_H && w.tile(tx, ty + 1) == tile::HIGHWAY_H => slot::SIDEWALK,
+                    tile::HIGHWAY_V if sx == 2 && sy < 3 && ty & 1 == 0 && w.tile(tx - 1, ty) == tile::HIGHWAY_V && w.tile(tx + 1, ty) == tile::HIGHWAY_V => slot::SIDEWALK,
+                    _ => tile_slot(t),
+                };
+                let (dx, dy) = (ux - lux, uy - luy);
+                if dx >= 0 && dy >= 0 && dx < lsz && dy < lsz {
+                    if live.decals[(dy * lsz + dx) as usize] != 0 { s = slot::BLOOD; }
+                } else if (1..=2).contains(&sx) && (1..=2).contains(&sy) {
+                    // Dormant city: dithered crowd from district buckets.
+                    if let Some(ci) = w.cities.iter().position(|c| c.contains_tile(tx, ty)) {
+                        if crate::world::walkable(t) {
+                            let c = &w.cities[ci];
+                            s = dormant_slot(sim, ci, c.district_of_tile(tx, ty), hash01(tx, ty, seed), 1.0).unwrap_or(s);
+                        }
+                    }
+                }
+                *px = s;
+            }
+        }
+        // Agents via the spatial grid: only cells overlapping the view.
+        let g = &live.grid;
+        let (x0, y0) = (lx0 as f32 - 4.0, ly0 as f32 - 4.0);
+        let (x1, y1) = (lx0 as f32 + lw as f32 + 4.0, ly0 as f32 + lh as f32 + 4.0);
+        let (cx0, cy0) = g.cell_xy(x0, y0);
+        let (cx1, cy1) = g.cell_xy(x1, y1);
+        let a = &sim.agents;
+        let set = self.sprites.set(self.sprite_n);
+        let n = set.n as i32;
+        let tick = sim.tick as u32;
+        for pass in 0..2 {
+            for gy in cy0..=cy1 {
+                for gx in cx0..=cx1 {
+                    for &j in g.cell(gx, gy) {
+                        let j = j as usize;
+                        if j >= a.len() { continue; }
+                        let zombie = a.kind[j] == ZOMBIE;
+                        if zombie != (pass == 0) { continue; }
+                        let (mut x, mut y) = (a.x[j], a.y[j]);
+                        let (px, py) = (a.px[j], a.py[j]);
+                        if (x - px).abs() < 8.0 && (y - py).abs() < 8.0 {
+                            x = px + (x - px) * sim.alpha;
+                            y = py + (y - py) * sim.alpha;
+                        }
+                        let f = a.flags[j];
+                        let ph = a.phase[j] as u32;
+                        let cycle = [0usize, 1, 0, 2];
+                        let frame = if zombie {
+                            cycle[((tick / if f & flag::FAST != 0 { 2 } else { 5 }) + ph) as usize & 3]
+                        } else if f & flag::MOVING != 0 {
+                            cycle[((tick / if f & flag::FAST != 0 { 2 } else { 4 }) + ph) as usize & 3]
+                        } else {
+                            0
+                        };
+                        let grid = set.get(if zombie { KIND_ZOMBIE } else { KIND_HUMAN }, frame, a.facing[j] as usize & 3);
+                        let mut map = if zombie {
+                            [0, slot::ZOMBIE_BODY, slot::ZOMBIE_BODY, slot::ZOMBIE_CLAW]
+                        } else {
+                            [0, slot::HUMAN_BODY, slot::HUMAN_HEAD, slot::HUMAN_BODY]
+                        };
+                        if a.kind[j] == INFECTED && (tick + ph * 7) % 20 < 3 { map[1] = slot::BLOOD; map[3] = slot::BLOOD; }
+                        if a.kind[j] != ZOMBIE && a.hit[j] > 0 && tick & 2 != 0 { map[1] = slot::BLOOD; map[3] = slot::BLOOD; }
+                        if a.flash[j] > 0 { map = [0, slot::FLASH, slot::FLASH, slot::FLASH]; }
+                        let ox = (x - n as f32 * 0.5).round() as i32 - lx0;
+                        let oy = (y - n as f32 * 0.5).round() as i32 - ly0;
+                        for sy in 0..n {
+                            let py = oy + sy;
+                            if py < 0 || py >= lh as i32 { continue; }
+                            for sx in 0..n {
+                                let v = grid[(sy * n + sx) as usize];
+                                if v == 0 { continue; }
+                                let px = ox + sx;
+                                if px < 0 || px >= lw as i32 { continue; }
+                                self.low[py as usize * lw + px as usize] = map[v as usize];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Alerts.
+        for t in &sim.tracers {
+            self.line(t.x0 - lx0 as f32, t.y0 - ly0 as f32, t.x1 - lx0 as f32, t.y1 - ly0 as f32, lw, lh, slot::FLARE);
+            self.put(t.x0 - lx0 as f32, t.y0 - ly0 as f32, lw, lh, slot::FLASH);
+        }
+        for f in &sim.flares {
+            let on = (sim.tick >> 3) & 1 == 1;
+            self.ring(f.x - lx0 as f32, f.y - ly0 as f32, if on { 4.0 } else { 3.0 }, lw, lh, slot::FLARE);
+            self.put(f.x - lx0 as f32, f.y - ly0 as f32, lw, lh, if on { slot::FLASH } else { slot::FLARE });
+        }
+        for m in &sim.markers {
+            let r = 4.0 + ((90 - m.t.min(90)) % 30) as f32 * 0.6;
+            self.ring(m.x - lx0 as f32, m.y - ly0 as f32, r, lw, lh, slot::FLARE);
+        }
+    }
+
+    // ------------------------------------------------------------ tiles
+
+    fn fill_tiles(&mut self, sim: &Sim, lx0: i32, ly0: i32, lw: usize, lh: usize) {
+        let w = &sim.world;
+        let seed = (sim.tick / SLOW_EVERY) as u32;
+        let live_c = sim.live.city;
+        for ly in 0..lh {
+            let ty = ly0 + ly as i32;
+            for lx in 0..lw {
+                let tx = lx0 + lx as i32;
+                let t = w.tile(tx, ty);
+                let mut s = tile_slot(t);
+                if crate::world::walkable(t) {
+                    if let Some(ci) = w.cities.iter().position(|c| c.contains_tile(tx, ty)) {
+                        if ci != live_c {
+                            let d = w.cities[ci].district_of_tile(tx, ty);
+                            s = dormant_slot(sim, ci, d, hash01(tx, ty, seed), 1.0).unwrap_or(s);
+                        }
+                    }
+                }
+                self.low[ly * lw + lx] = s;
+            }
+        }
+        let a = &sim.agents;
+        for j in 0..a.len() {
+            let lx = (a.x[j] * 0.25) as i32 - lx0;
+            let ly = (a.y[j] * 0.25) as i32 - ly0;
+            if lx < 0 || ly < 0 || lx >= lw as i32 || ly >= lh as i32 { continue; }
+            let s = match a.kind[j] { HUMAN => slot::HUMAN_BODY, INFECTED => slot::BLOOD, _ => slot::ZOMBIE_BODY };
+            let p = &mut self.low[ly as usize * lw + lx as usize];
+            if rank(s) > rank(*p) { *p = s; }
+        }
+        self.overlays(sim, lx0 as f32, ly0 as f32, TILE, lw, lh, 1.0);
+    }
+
+    // ------------------------------------------------------------ regional
+
+    fn fill_regional(&mut self, sim: &Sim, lx0: i32, ly0: i32, lw: usize, lh: usize) {
+        let w = &sim.world;
+        let live = &sim.live;
+        // Live city: count agents per 4×4-tile cell.
+        let lc = live.s as i32 / 4;
+        self.counts.clear();
+        self.counts.resize((lc * lc) as usize, [0; 3]);
+        let a = &sim.agents;
+        for j in 0..a.len() {
+            let cx = ((a.x[j] * 0.0625) as i32 - live.ox / 4).clamp(0, lc - 1);
+            let cy = ((a.y[j] * 0.0625) as i32 - live.oy / 4).clamp(0, lc - 1);
+            let k = a.kind[j].min(2) as usize;
+            let c = &mut self.counts[(cy * lc + cx) as usize][k];
+            *c = c.saturating_add(1);
+        }
+        for ly in 0..lh {
+            let cy = ly0 + ly as i32;
+            for lx in 0..lw {
+                let cx = lx0 + lx as i32;
+                let mut s = if cx >= 0 && cy >= 0 && cx < self.rw && cy < self.rh { self.region[(cy * self.rw + cx) as usize] } else { slot::LAND };
+                let (tx, ty) = (cx * 4, cy * 4);
+                let th = (BAYER[((cy & 3) * 4 + (cx & 3)) as usize] + 0.5) / 16.0;
+                if let Some(ci) = w.cities.iter().position(|c| c.contains_tile(tx, ty)) {
+                    let gain = 1.6;
+                    if ci == live.city {
+                        let k = self.counts[(((ty - live.oy) / 4) * lc + (tx - live.ox) / 4) as usize];
+                        let (h, i, z) = (k[0] as f32 / 16.0, k[1] as f32 / 16.0, k[2] as f32 / 16.0);
+                        s = dither3(h, i, z, th, gain).unwrap_or(s);
+                    } else {
+                        let d = w.cities[ci].district_of_tile(tx, ty);
+                        s = dormant_slot(sim, ci, d, th, gain).unwrap_or(s);
+                    }
+                }
+                self.low[ly * lw + lx] = s;
+            }
+        }
+        self.overlays(sim, lx0 as f32, ly0 as f32, TILE * 4.0, lw, lh, 0.5);
+    }
+
+    /// Transit packets, breach markers and flares for the zoomed-out modes.
+    #[allow(clippy::too_many_arguments)]
+    fn overlays(&mut self, sim: &Sim, lx0: f32, ly0: f32, unit: f32, lw: usize, lh: usize, ring_scale: f32) {
+        let tick = sim.tick as f32 + sim.alpha;
+        for p in &sim.graph.packets {
+            let (x, y) = MacroGraph::position(p, &sim.world.edges, tick);
+            let s = if p.z > 0 { slot::ZOMBIE_BODY } else if p.i > 0 { slot::BLOOD } else { slot::HUMAN_BODY };
+            let (px, py) = (x / unit - lx0, y / unit - ly0);
+            for (dx, dy) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] { self.put(px + dx - 0.5, py + dy - 0.5, lw, lh, s); }
+        }
+        for m in &sim.markers {
+            let r = (3.0 + ((90 - m.t.min(90)) % 30) as f32 * 0.3) * ring_scale.max(0.6);
+            self.ring(m.x / unit - lx0, m.y / unit - ly0, r, lw, lh, slot::FLARE);
+        }
+        for f in &sim.flares {
+            self.ring(f.x / unit - lx0, f.y / unit - ly0, 2.0, lw, lh, slot::FLARE);
+        }
+    }
+
+    fn city_labels(&self, sim: &Sim, cam: &Camera, fb: &mut [u32], fw: usize, fh: usize) {
+        let totals = sim.city_totals();
+        for (ci, c) in sim.world.cities.iter().enumerate() {
+            let (sx, sy) = cam.to_screen(c.x as f32 * TILE, c.y as f32 * TILE, fw, fh);
+            let (h, i, z) = totals[ci];
+            let tag = if ci == sim.live.city { "LIVE" } else { "AGGREGATED" };
+            let l1 = format!("{} - {}", c.name, tag);
+            let l2 = format!("{} OK  {} BITTEN  {} Z", h.round() as i64, i.round() as i64, z.round() as i64);
+            let wpx = text_width(&l1, 2).max(text_width(&l2, 2)) as i32 + 10;
+            let (x, y) = (sx as i32 + 8, sy as i32 + 8); // inside the city's top-left corner
+            fill_rect(fb, fw, fh, x - 4, y - 4, wpx, 32, 0x1c1b19);
+            draw_text(fb, fw, fh, x, y, &l1, 2, if ci == sim.live.city { 0xfacc15 } else { 0xf2efe6 });
+            draw_text(fb, fw, fh, x, y + 14, &l2, 2, 0xd6d3ca);
+        }
+    }
+
+    // ------------------------------------------------------------ primitives
+
+    #[inline]
+    fn put(&mut self, x: f32, y: f32, lw: usize, lh: usize, s: u8) {
+        let (x, y) = (x.floor() as i32, y.floor() as i32);
+        if x >= 0 && y >= 0 && (x as usize) < lw && (y as usize) < lh { self.low[y as usize * lw + x as usize] = s; }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, lw: usize, lh: usize, s: u8) {
+        let n = (x1 - x0).abs().max((y1 - y0).abs()).ceil().max(1.0) as i32;
+        for k in 0..=n {
+            let t = k as f32 / n as f32;
+            self.put(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, lw, lh, s);
+        }
+    }
+    fn ring(&mut self, x: f32, y: f32, r: f32, lw: usize, lh: usize, s: u8) {
+        let n = (r * 6.0).max(8.0) as i32;
+        for k in 0..n {
+            let a = k as f32 / n as f32 * std::f32::consts::TAU;
+            self.put(x + a.cos() * r, y + a.sin() * r, lw, lh, s);
+        }
+    }
+}
+
+/// Pick an occupant slot for a dormant district at dither threshold `th`.
+#[inline]
+fn dormant_slot(sim: &Sim, ci: usize, d: usize, th: f32, gain: f32) -> Option<u8> {
+    let b = &sim.buckets[ci];
+    let wk = b.walk[d].max(1.0);
+    dither3(b.h[d] / wk, b.i[d] / wk, b.z[d] / wk, th, gain)
+}
+
+#[inline]
+fn dither3(h: f32, i: f32, z: f32, th: f32, gain: f32) -> Option<u8> {
+    let (z, i, h) = (z * gain, i * gain, h * gain);
+    if th < z { Some(slot::ZOMBIE_BODY) } else if th < z + i { Some(slot::BLOOD) } else if th < z + i + h { Some(slot::HUMAN_BODY) } else { None }
+}
+
+/// HUD lines shared by the viewer and the headless renderer.
+pub fn hud_lines(sim: &Sim, cam: &Camera, fps: f32, speed: f32, paused: bool, palette: usize, sprite_n: usize) -> Vec<String> {
+    let totals = sim.city_totals();
+    let (h, i, z) = totals.iter().fold((0.0, 0.0, 0.0), |a, t| (a.0 + t.0, a.1 + t.1, a.2 + t.2));
+    let (th, ti, tz) = sim.graph.in_transit();
+    let t = &sim.timing;
+    let secs = sim.tick / 30;
+    vec![
+        format!("WORLD {:.0} OK  {:.0} BITTEN  {:.0} ZOMBIES  {} IN TRANSIT", h, i, z, th + ti + tz),
+        format!("{} LIVE: {} AGENTS  {} UPDATED THIS TICK", sim.world.cities[sim.live.city].name, sim.agents.len(), t.processed),
+        format!("TICK {:.2} MS (GRID {:.2} FIELDS {:.2} AGENTS {:.2} SEP {:.2})", t.total, t.grid, t.fields, t.agents, t.separation),
+        format!("{} VIEW  {}X{} SPRITES  {}  SPEED {}X{}  {:.0} FPS  T+{}:{:02}", cam.mode().name(), sprite_n, sprite_n, PALETTES[palette].name,
+            speed, if paused { " PAUSED" } else { "" }, fps, secs / 60, secs % 60),
+    ]
+}
+
+pub fn draw_hud(fb: &mut [u32], fw: usize, fh: usize, lines: &[String], events: &[String]) {
+    let w = lines.iter().map(|l| text_width(l, 2)).max().unwrap_or(0) as i32 + 16;
+    fill_rect(fb, fw, fh, 0, 0, w, lines.len() as i32 * 14 + 10, 0x1c1b19);
+    for (k, l) in lines.iter().enumerate() {
+        draw_text(fb, fw, fh, 8, 6 + k as i32 * 14, l, 2, if k == 0 { 0xf2efe6 } else { 0xc9c5b9 });
+    }
+    let n = events.len() as i32;
+    if n > 0 {
+        let ew = events.iter().map(|l| text_width(l, 2)).max().unwrap_or(0) as i32 + 16;
+        let y0 = fh as i32 - n * 14 - 10;
+        fill_rect(fb, fw, fh, 0, y0, ew, n * 14 + 10, 0x1c1b19);
+        for (k, l) in events.iter().enumerate() {
+            let c = if l.starts_with("BREACH") { 0xfacc15 } else { 0xc9c5b9 };
+            draw_text(fb, fw, fh, 8, y0 + 6 + k as i32 * 14, l, 2, c);
+        }
+    }
+}

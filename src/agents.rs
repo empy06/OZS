@@ -1,0 +1,92 @@
+//! Structure-of-arrays agent storage. One contiguous `Vec` per field, preallocated pool,
+//! dense `u32` indices, swap-remove compaction. No per-agent heap objects.
+
+pub const HUMAN: u8 = 0;
+pub const INFECTED: u8 = 1;
+pub const ZOMBIE: u8 = 2;
+
+pub mod flag {
+    pub const ARMED: u8 = 1;
+    pub const EVAC: u8 = 2;
+    pub const MOVING: u8 = 4;
+    pub const FAST: u8 = 8;
+    pub const DEAD: u8 = 16;
+    pub const EXITED: u8 = 32;
+}
+
+pub const POOL: usize = 1 << 17; // 131,072
+
+#[derive(Default)]
+pub struct Agents {
+    pub x: Vec<f32>,
+    pub y: Vec<f32>,
+    /// Position at the start of the last tick, for render interpolation.
+    pub px: Vec<f32>,
+    pub py: Vec<f32>,
+    pub heading: Vec<f32>,
+    pub kind: Vec<u8>,
+    pub flags: Vec<u8>,
+    /// Infection countdown in ticks (infected only).
+    pub timer: Vec<u16>,
+    pub panic: Vec<u8>,
+    pub cool: Vec<u8>,
+    pub ammo: Vec<u8>,
+    pub facing: Vec<u8>,
+    /// Animation phase seed (spec: `phase + agent_id`), also staggers LOD ticks.
+    pub phase: Vec<u8>,
+    /// Visual-only: conversion flash and bite blink, in ticks.
+    pub flash: Vec<u8>,
+    pub hit: Vec<u8>,
+    /// Exit gate (index into the live city's gate list) when EXITED.
+    pub gate: Vec<u8>,
+}
+
+macro_rules! each_field {
+    ($s:ident, $m:ident $(, $a:expr)*) => {
+        $s.x.$m($($a),*); $s.y.$m($($a),*); $s.px.$m($($a),*); $s.py.$m($($a),*);
+        $s.heading.$m($($a),*); $s.kind.$m($($a),*); $s.flags.$m($($a),*); $s.timer.$m($($a),*);
+        $s.panic.$m($($a),*); $s.cool.$m($($a),*); $s.ammo.$m($($a),*); $s.facing.$m($($a),*);
+        $s.phase.$m($($a),*); $s.flash.$m($($a),*); $s.hit.$m($($a),*); $s.gate.$m($($a),*);
+    };
+}
+
+impl Agents {
+    pub fn with_capacity(n: usize) -> Self {
+        let mut a = Agents::default();
+        each_field!(a, reserve_exact, n);
+        a
+    }
+    #[inline]
+    pub fn len(&self) -> usize { self.x.len() }
+    pub fn is_empty(&self) -> bool { self.x.is_empty() }
+    pub fn clear(&mut self) { each_field!(self, clear); }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push(&mut self, x: f32, y: f32, kind: u8, flags: u8, timer: u16, heading: f32, phase: u8) -> u32 {
+        let i = self.len() as u32;
+        self.x.push(x); self.y.push(y); self.px.push(x); self.py.push(y);
+        self.heading.push(heading); self.kind.push(kind); self.flags.push(flags); self.timer.push(timer);
+        self.panic.push(0); self.cool.push(0); self.ammo.push(if flags & flag::ARMED != 0 { 6 } else { 0 });
+        self.facing.push(phase & 3); self.phase.push(phase); self.flash.push(0); self.hit.push(0); self.gate.push(255);
+        i
+    }
+
+    pub fn swap_remove(&mut self, i: usize) { each_field!(self, swap_remove, i); }
+
+    /// Remove every agent flagged DEAD or EXITED. Calls `on_exit(gate, kind)` for leavers.
+    pub fn compact(&mut self, mut on_exit: impl FnMut(u8, u8)) -> usize {
+        let mut removed = 0;
+        let mut i = 0;
+        while i < self.len() {
+            let f = self.flags[i];
+            if f & (flag::DEAD | flag::EXITED) != 0 {
+                if f & flag::EXITED != 0 { on_exit(self.gate[i], self.kind[i]); }
+                self.swap_remove(i);
+                removed += 1;
+            } else {
+                i += 1;
+            }
+        }
+        removed
+    }
+}

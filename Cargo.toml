@@ -1,0 +1,28 @@
+[package]
+name = "outbreak"
+version = "0.1.0"
+edition = "2021"
+description = "Multi-city top-down zombie outbreak sim: SoA agents, uniform grid, flow fields, LOD buckets, macro graph, indexed 4x4 sprites."
+
+[dependencies]
+minifb = { version = "0.28", optional = true }
+png = "0.17"
+
+[features]
+default = ["viewer"]
+viewer = ["dep:minifb"]
+
+[[bin]]
+name = "viewer"
+required-features = ["viewer"]
+
+[[bin]]
+name = "bench"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[profile.dev]
+opt-level = 2

@@ -1,0 +1,100 @@
+//! Interactive window (minifb).
+//!
+//! Mouse: drag to pan · wheel to zoom · right-click drops a flare
+//! Keys:  WASD/arrows pan · Q/E or -/= zoom · 1-4 jump to a city · Space pause
+//!        [ ] speed · P palette (4-bit/2-bit) · G sprite grid (4x4/3x3) · L toggle LOD
+//!        Esc quit
+
+use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
+use outbreak::render::{draw_hud, hud_lines, Camera, Mode, Renderer, TILE_ZOOM};
+use outbreak::sim::Sim;
+use outbreak::sprites::{parse, SpriteBank};
+use std::time::Instant;
+
+const SPEEDS: [f64; 6] = [0.5, 1.0, 2.0, 4.0, 8.0, 16.0];
+
+fn main() {
+    let seed = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(1u64);
+    let mut sim = Sim::new(seed);
+    // Optional custom sprite table next to the binary's working dir.
+    let bank = match std::fs::read_to_string("sprites.txt") {
+        Ok(text) => match parse(&text) {
+            Ok(b) => { println!("loaded sprites.txt"); b }
+            Err(errs) => { for e in errs { eprintln!("sprites.txt: {e}"); } SpriteBank::default_bank() }
+        },
+        Err(_) => SpriteBank::default_bank(),
+    };
+    let mut r = Renderer::new(&sim.world, bank);
+    let (mut fw, mut fh) = (1280usize, 800usize);
+    let mut win = Window::new("Outbreak", fw, fh, WindowOptions { resize: true, ..WindowOptions::default() }).expect("window");
+    win.set_target_fps(60);
+    let mut fb = vec![0u32; fw * fh];
+    let (cx, cy) = sim.world.cities[0].center_units();
+    let mut cam = Camera { cx, cy, zoom: 3.0 };
+    let (mut paused, mut speed_i) = (false, 1usize);
+    let mut last = Instant::now();
+    let mut drag: Option<(f32, f32)> = None;
+    let (mut fps, mut fps_acc, mut fps_n) = (60.0f32, 0.0f32, 0u32);
+
+    while win.is_open() && !win.is_key_down(Key::Escape) {
+        let (w, h) = win.get_size();
+        if (w, h) != (fw, fh) && w > 0 && h > 0 {
+            fw = w;
+            fh = h;
+            fb = vec![0; fw * fh];
+        }
+        let now = Instant::now();
+        let dt = now.duration_since(last).as_secs_f64();
+        last = now;
+        fps_acc += dt as f32;
+        fps_n += 1;
+        if fps_acc > 0.5 { fps = fps_n as f32 / fps_acc; fps_acc = 0.0; fps_n = 0; }
+
+        // --- input
+        let pan = 600.0 / cam.zoom * dt as f32;
+        if win.is_key_down(Key::A) || win.is_key_down(Key::Left) { cam.cx -= pan; }
+        if win.is_key_down(Key::D) || win.is_key_down(Key::Right) { cam.cx += pan; }
+        if win.is_key_down(Key::W) || win.is_key_down(Key::Up) { cam.cy -= pan; }
+        if win.is_key_down(Key::S) || win.is_key_down(Key::Down) { cam.cy += pan; }
+        let (mx, my) = win.get_mouse_pos(MouseMode::Pass).unwrap_or((fw as f32 * 0.5, fh as f32 * 0.5));
+        if win.is_key_down(Key::Q) || win.is_key_down(Key::Minus) { cam.zoom_at((-1.5 * dt as f32).exp(), fw as f32 * 0.5, fh as f32 * 0.5, fw, fh); }
+        if win.is_key_down(Key::E) || win.is_key_down(Key::Equal) { cam.zoom_at((1.5 * dt as f32).exp(), fw as f32 * 0.5, fh as f32 * 0.5, fw, fh); }
+        if let Some((_, wy)) = win.get_scroll_wheel() { cam.zoom_at((wy * 0.12).exp(), mx, my, fw, fh); }
+        if win.get_mouse_down(MouseButton::Left) {
+            if let Some((px, py)) = drag { cam.cx -= (mx - px) / cam.zoom; cam.cy -= (my - py) / cam.zoom; }
+            drag = Some((mx, my));
+        } else {
+            drag = None;
+        }
+        if win.get_mouse_down(MouseButton::Right) {
+            let (x, y) = cam.to_world(mx, my, fw, fh);
+            if sim.flares.last().map_or(true, |f| (f.x - x).abs() + (f.y - y).abs() > 20.0) { sim.drop_flare(x, y); }
+        }
+        for (k, ci) in [(Key::Key1, 0), (Key::Key2, 1), (Key::Key3, 2), (Key::Key4, 3)] {
+            if win.is_key_pressed(k, KeyRepeat::No) {
+                let (x, y) = sim.world.cities[ci].center_units();
+                cam = Camera { cx: x, cy: y, zoom: 3.0 };
+            }
+        }
+        if win.is_key_pressed(Key::Space, KeyRepeat::No) { paused = !paused; }
+        if win.is_key_pressed(Key::LeftBracket, KeyRepeat::No) { speed_i = speed_i.saturating_sub(1); }
+        if win.is_key_pressed(Key::RightBracket, KeyRepeat::No) { speed_i = (speed_i + 1).min(SPEEDS.len() - 1); }
+        if win.is_key_pressed(Key::P, KeyRepeat::No) { r.palette ^= 1; }
+        if win.is_key_pressed(Key::G, KeyRepeat::No) { r.sprite_n = if r.sprite_n == 4 { 3 } else { 4 }; }
+        if win.is_key_pressed(Key::L, KeyRepeat::No) { sim.lod_enabled = !sim.lod_enabled; }
+
+        // --- LOD focus: hydrate the city under the camera once we're at city scale.
+        if cam.zoom >= TILE_ZOOM {
+            if let Some(ci) = sim.world.city_at_unit(cam.cx, cam.cy) { sim.set_focus(ci); }
+        }
+        sim.set_view(if cam.mode() == Mode::Sprites { Some(cam.view_rect(fw, fh)) } else { None });
+        if !paused { sim.advance(dt, SPEEDS[speed_i]); }
+
+        r.render(&sim, &cam, &mut fb, fw, fh);
+        let ev: Vec<String> = sim.events.iter().rev().take(4).rev().map(|e| e.text.clone()).collect();
+        let mut lines = hud_lines(&sim, &cam, fps, SPEEDS[speed_i] as f32, paused, r.palette, r.sprite_n);
+        if !sim.lod_enabled { lines.push("LOD OFF: EVERY DISTRICT AT FULL RATE".into()); }
+        draw_hud(&mut fb, fw, fh, &lines, &ev);
+        win.update_with_buffer(&fb, fw, fh).expect("present");
+    }
+}
