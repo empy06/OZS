@@ -132,13 +132,18 @@ night ──► WANDER / IDLE outdoors ──► SHELTER (shelter field to the n
 Each tick runs: spatial grid → flow fields → **danger grid** (perception) → state handlers (steering) → **separation** → compaction.
 
 - **Positional separation, on-screen.** Jacobi position-based push-out: each agent gathers up to 8 overlapping neighbours (contact at 3 units) and moves its share of each overlap along the pair normal, plus a 25% right-hand tangential slide so head-on crowds pass instead of deadlocking. Corrections are collected first and applied after, through wall-sliding moves, so it's deterministic and can't tunnel (at most 1 unit per pass). A second pass runs only for agents still overlapping by more than 0.6 units. Feeding pairs are pinned; Brutes count triple.
-- **Off-screen hordes.** Zombies may not step into a grid cell already holding 20 agents (`JAM_CAP`): they wait and turn. A zombie in a cell over 14 (`DISPERSE_CAP`) steps away from the cell centre on its LOD tick, or every other tick when the cell is more than twice over. Civilians are exempt: crowding indoors at night or in a holdout is fine, and they get exact separation on-screen.
+- **Crush slowdown (everyone, on- and off-screen).** Walking pace falls linearly from full at 8 agents in a 12×12-unit grid cell (`COMFORT`) to 15% at 28 (`CRUSH`). The denser of the current cell and the destination cell sets the pace, so crowds compress and creep instead of passing through each other into one room. It's one cell-count lookup per move, using the grid index from this tick. Switch it off with `Params::crush` or `bench --no-crush`.
+- **Dirty-region flow fields.** Each field keeps per-chunk (32×32 tiles) source signatures and wall-change flags.
+  - On each refresh, the hunt and threat fields skip unchanged rebuilds. A small change (≤10% of chunks) gets a synchronous regional rebuild: the dirty chunks plus a halo as wide as the field's cap, seeded from the unchanged distances at the halo's edge, using a bucket queue (Dial's algorithm). Bigger changes fall back to the time-sliced full rebuild. A test checks that regional rebuilds match full rebuilds exactly, distances and directions.
+  - The shelter field rebuilds only the chunks where tiles changed.
+  - The uncapped evacuation field rebuilds fully when tiles change, batched to once every 5 s.
+  - Before this, evacuation and shelter never noticed barricaded doors or smashed barricades.
 - **Danger grid.** 16-unit cells, updated every 4 ticks. Zombies deposit (screamers 4, Brutes 2, others 1, wanderers 0.5), and so do civilians who are actually fleeing or grabbed. It decays and diffuses (5-point blur). Calm and wandering civilians bend their heading down the gradient at full strength; evacuating, rallying and following ones at half; fleeing and stationary ones not at all. Caution gives way at panic level (25), where the flee logic takes over, or in a crowd denser than 24 per grid cell. Calm civilians who wander into danger above 6 turn ALERT, so fear spreads ahead of the horde. A dilated per-cell mask lets calm areas skip the lookups entirely.
 
-| Late game (6 min, seed 1) | Before | After |
-|---|---|---|
-| Busiest grid cell | 5,014 agents | 286 |
-| 99th-percentile cell | 271 | 118 |
+| Late game (6 min, seed 1) | Before crowd physics | Jam cap + dispersal (#5) | Crush slowdown (now) |
+|---|---|---|---|
+| Busiest grid cell | 5,014 agents | 286 | 513 |
+| 99th-percentile cell | 271 | 118 | 98 |
 
 `examples/piles.rs` reports the densest cells and what they're doing; `examples/danger_stats.rs` gives the danger levels civilians and zombies experience.
 
@@ -156,6 +161,18 @@ Each tick runs: spatial grid → flow fields → **danger grid** (perception) �
 | fps at 4× | 57–74 | 52–69 |
 
 The early game breaks even because a new per-cell on-screen table removed a per-agent district calculation from the dispatch pass, which pays for the new work. The late-game cost is the off-screen dispersal, which grows with horde size.
+
+**Crush slowdown + dirty-region fields** versus the jam cap + dispersal (three interleaved runs each):
+
+| | Jam + dispersal | Crush + dirty regions |
+|---|---|---|
+| Mean tick, first 2 min | 4.69–4.77 ms | 4.91–4.96 ms (+4%) |
+| Slowest 1%, first 2 min | 6.7–6.8 ms | 7.5–7.6 ms |
+| Mean tick, full 6 min | 5.50 ms | 5.41 ms (−1.6%) |
+| Slowest 1%, full 6 min | 8.6 ms | 8.0 ms |
+| fps at 1× / 4× | 89–124 / 51–66 | 89–115 / 54–62 |
+
+Ablation over the first 2 minutes: the crush slowdown costs about 0.17 ms per tick, and regional rebuilds are about neutral. Civilians, the hunt field's sources, are everywhere and always moving, so hunt always needs a full rebuild, and threat qualifies for a regional one in about 7% of refreshes. The rest (tile-aware evacuation and shelter, no dispersal) is 1% cheaper than #5 on average.
 
 **Frame rate** (`bench --fps`). This mimics the viewer's 60 Hz loop: simulation steps that fall due, plus a full render and HUD, 150 s into the outbreak with about 60k live agents. Measured on the 2-core 2.1 GHz test machine (fps from the slowest 1% of frames):
 

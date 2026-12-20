@@ -4,7 +4,7 @@
 use crate::agents::{flag, state, variant, Agents, HUMAN, INFECTED, NO_AGENT, POOL, ZOMBIE};
 use crate::buildings::{Door, Kind};
 use std::collections::HashMap;
-use crate::flow::{FlowField, DIR_VEC, NONE, UNREACHED};
+use crate::flow::{DirtyTracker, FlowField, DIR_VEC, NONE, UNREACHED};
 use crate::grid::Grid;
 use crate::lod::{Buckets, DormantParams};
 use crate::macro_graph::MacroGraph;
@@ -42,12 +42,24 @@ pub const SEP_PASSES: usize = 2;
 pub const SEP_SLIDE: f32 = 0.25;
 pub const SEP_MAX: f32 = 1.0;
 pub const SEP_RELAX: f32 = 0.8;
-/// Off-screen dispersal: agents per 12×12-unit grid cell before they start spreading out
-/// (a cell holds about 16 sprites shoulder to shoulder).
-pub const DISPERSE_CAP: usize = 14;
-/// Nobody steps into a grid cell already holding this many agents: they wait and turn,
-/// so crowds jam and flow around instead of piling into one room.
-pub const JAM_CAP: usize = 20;
+/// Crush slowdown: walking speed falls linearly from full at COMFORT agents in a 12×12-unit
+/// grid cell (about half the sprites that fit shoulder to shoulder) to CRUSH_MIN_SPEED at
+/// CRUSH agents. The denser of the current and the destination cell counts, so crowds
+/// compress and creep rather than piling through each other.
+pub const COMFORT: usize = 8;
+pub const CRUSH: usize = 28;
+pub const CRUSH_MIN_SPEED: f32 = 0.15;
+/// Flow-field chunk size (tiles) for dirty tracking, and the share of chunks above which a
+/// full time-sliced rebuild beats a regional one (regional rebuilds run inside one tick,
+/// so this also bounds their cost).
+pub const FIELD_CHUNK: usize = 32;
+pub const REGION_MAX: f32 = 0.10;
+/// Field caps (tiles).
+pub const HUNT_CAP: u16 = 96;
+pub const THREAT_CAP: u16 = 12;
+pub const SHELTER_CAP: u16 = 32;
+/// The evacuation field is rebuilt at most this often (ticks) after tile changes.
+pub const EVAC_REBUILD_EVERY: u64 = 150;
 /// Penetration (units) below which an on-screen contact counts as resolved.
 pub const SEP_RESOLVED: f32 = 0.6;
 /// Danger grid cell size (units), update interval (ticks) and per-update decay. Deposits
@@ -134,6 +146,10 @@ pub struct Params {
     pub danger_panic: f32,
     /// Agents in one grid cell above which a crowd stops picking its way around danger.
     pub dense_override: usize,
+    /// Crush slowdown on/off.
+    pub crush: bool,
+    /// Regional (dirty-chunk) rebuilds for the hunt and threat fields; off = always full.
+    pub regional_fields: bool,
 }
 
 impl Default for Params {
@@ -192,6 +208,8 @@ impl Default for Params {
             danger_alert: 6.0,
             danger_panic: 25.0,
             dense_override: 24,
+            crush: true,
+            regional_fields: true,
         }
     }
 }
@@ -265,6 +283,14 @@ pub struct Live {
     pub checkpoints: Vec<Checkpoint>,
     /// Shelter field: descend toward the nearest indoor floor (used at night).
     pub shelter: FlowField,
+    /// Dirty-region tracking for the capped dynamic fields, and flags for the fields that
+    /// only change with tiles (barricaded doors, smashed barricades).
+    pub hunt_dirty: DirtyTracker,
+    pub threat_dirty: DirtyTracker,
+    pub shelter_dirty: DirtyTracker,
+    pub shelter_stale: bool,
+    pub evac_stale: bool,
+    evac_sources: Vec<u32>,
     /// Coarse danger grid (DANGER_CELL units per cell), double-buffered: zombies and
     /// panicking civilians deposit, it decays and diffuses, civilians read the gradient.
     pub danger: Vec<f32>,
@@ -327,7 +353,8 @@ impl Live {
             .map(|li| li as u32)
             .collect();
         let mut shelter = FlowField::new(s, s);
-        shelter.build(&walk, indoor, 48, false);
+        shelter.build(&walk, indoor.iter().copied(), SHELTER_CAP, false);
+        let shelter_dirty = DirtyTracker::new(s, s, FIELD_CHUNK);
         let (ccx, ccy) = c.center_units();
         let checkpoints = c
             .gates
@@ -361,7 +388,7 @@ impl Live {
             }
         }
         let mut evac = FlowField::new(s, s);
-        evac.build(&walk, gate_tiles, UNREACHED - 1, false);
+        evac.build(&walk, gate_tiles.iter().copied(), UNREACHED - 1, false);
         let units = s as f32 * TILE;
         let dw = (units / DANGER_CELL).ceil() as usize;
         Live {
@@ -389,6 +416,12 @@ impl Live {
             damage: HashMap::new(),
             checkpoints,
             shelter,
+            hunt_dirty: DirtyTracker::new(s, s, FIELD_CHUNK),
+            threat_dirty: DirtyTracker::new(s, s, FIELD_CHUNK),
+            shelter_dirty,
+            shelter_stale: false,
+            evac_stale: false,
+            evac_sources: gate_tiles,
             danger: vec![0.0; dw * dw],
             danger_b: vec![0.0; dw * dw],
             danger_mask: vec![0; dw * dw],
@@ -429,6 +462,11 @@ impl Live {
         self.tiles[li] = t;
         self.walk[li] = walkable(t) as u8;
         self.rally_dirty = true;
+        self.evac_stale = true;
+        self.shelter_stale = true;
+        self.hunt_dirty.mark_wall(li, self.s);
+        self.threat_dirty.mark_wall(li, self.s);
+        self.shelter_dirty.mark_wall(li, self.s);
     }
 
     /// Cheap pre-check: could there be any danger around this point?
@@ -912,8 +950,12 @@ impl Sim {
         self.timing.total = ms(t_all);
     }
 
-    /// Time-sliced flow fields: start a rebuild when the previous one finished and its
-    /// refresh interval has passed, then spend a fixed node budget per tick.
+    /// Flow fields. Hunt (every 16 ticks) and threat (every 8) compare per-chunk source
+    /// signatures and wall changes with their last rebuild: nothing changed → skip; a small
+    /// share of chunks → synchronous regional rebuild of those chunks plus a cap-wide halo;
+    /// otherwise a full rebuild, time-sliced across ticks. Evacuation and shelter only
+    /// change with tiles (barricaded doors, smashed barricades) and rebuild when that
+    /// happens. Rally rebuilds when holdouts fill up or tiles change.
     fn update_fields(&mut self) {
         let start_hunt = self.live.hunt.idle() && self.tick % 16 == 0;
         let start_threat = self.live.threat.idle() && self.tick % 8 == 4;
@@ -925,23 +967,56 @@ impl Sim {
                     self.scratch.push(self.live.local_tile(self.agents.x[k], self.agents.y[k]) as u32);
                 }
             }
-            let Live { hunt, threat, walk, .. } = &mut self.live;
-            if want == HUMAN {
-                // Hunt: zombies descend toward the nearest healthy humans (≤ 96 tiles).
-                hunt.begin(walk, self.scratch.iter().copied(), 96, false);
+            let s = self.live.s;
+            let Live { hunt, threat, walk, hunt_dirty, threat_dirty, .. } = &mut self.live;
+            // Hunt: zombies descend toward healthy humans. Threat: humans flee zombies.
+            let (field, tracker, cap, ascend) = if want == HUMAN { (hunt, hunt_dirty, HUNT_CAP, false) } else { (threat, threat_dirty, THREAT_CAP, true) };
+            let share = if self.params.regional_fields { tracker.diff(s, &self.scratch, cap) } else { 1.0 };
+            if share == 0.0 {
+                tracker.counts[0] += 1;
+            } else if share > REGION_MAX {
+                tracker.counts[2] += 1;
+                field.begin(walk, self.scratch.iter().copied(), cap, ascend);
             } else {
-                // Threat: humans ascend away from zombies (≤ 12 tiles).
-                threat.begin(walk, self.scratch.iter().copied(), 12, true);
+                tracker.counts[1] += 1;
+                field.rebuild_region(walk, tracker, &self.scratch, cap, ascend);
             }
         }
-        let Live { hunt, threat, rally, walk, rally_dirty, rally_sources, .. } = &mut self.live;
+        let tick = self.tick;
+        let live = &mut self.live;
+        // Shelter sources (indoor floor) only change where tiles change, so the dirty chunks
+        // are the changed chunks and only their indoor tiles need listing.
+        if live.shelter_stale && live.shelter.idle() {
+            live.shelter_stale = false;
+            let share = live.shelter_dirty.diff_walls(SHELTER_CAP);
+            if share > 0.0 {
+                let s = live.s;
+                self.scratch.clear();
+                for li in live.shelter_dirty.masked_tiles(s, s) {
+                    if live.indoor(li) { self.scratch.push(li as u32); }
+                }
+                let Live { shelter, shelter_dirty, walk, .. } = live;
+                shelter_dirty.counts[1] += 1;
+                shelter.rebuild_region(walk, shelter_dirty, &self.scratch, SHELTER_CAP, false);
+            }
+        }
+        let Live { hunt, threat, rally, evac, shelter, walk, rally_dirty, rally_sources, evac_stale, evac_sources, .. } = live;
         if *rally_dirty && rally.idle() {
             rally.begin(walk, rally_sources.iter().copied(), RALLY_CAP, false);
             *rally_dirty = false;
         }
+        // Uncapped: a blocked or opened door can change paths across the whole city, so it
+        // is a full (time-sliced) rebuild, batched to at most once every 5 s. Doors being
+        // barricaded rarely change street routes to the gates, so a short lag is harmless.
+        if *evac_stale && evac.idle() && tick % EVAC_REBUILD_EVERY == 0 {
+            evac.begin(walk, evac_sources.iter().copied(), UNREACHED - 1, false);
+            *evac_stale = false;
+        }
         hunt.work(walk, FIELD_BUDGET);
         threat.work(walk, FIELD_BUDGET);
         rally.work(walk, FIELD_BUDGET);
+        evac.work(walk, FIELD_BUDGET);
+        shelter.work(walk, FIELD_BUDGET);
     }
 
     /// FSM update. A dispatch pass applies the LOD stride, shared timers and the lifecycle
@@ -1117,24 +1192,20 @@ impl Sim {
         }
     }
 
-    /// Crowd separation, two tiers:
+    /// Crowd separation for on-screen (full-rate) districts: positional separation, Jacobi
+    /// style. (Off-screen crowds are handled by the crush slowdown in `Ctx::mv`.)
     ///
-    /// - **On-screen** (full-rate districts): positional separation, Jacobi style. Each
+    /// - Positional separation, Jacobi style. Each
     ///   agent gathers up to SEP_CONTACTS overlapping neighbours from the grid and moves
     ///   its share of each penetration along the pair normal plus a small right-hand
     ///   tangential slide, so head-on crowds flow past each other instead of deadlocking.
     ///   Corrections are collected first and applied after the pass through wall-sliding
     ///   moves (deterministic, at most SEP_MAX units per pass, no tunnelling). A second
     ///   pass runs only for agents that still had contacts in the first.
-    /// - **Off-screen** (LOD stride), zombies only: density dispersal. On its LOD tick a
-    ///   zombie reads its grid cell's head count; above DISPERSE_CAP it steps away from the
-    ///   cell centre (every other tick if the cell is more than twice over). O(1) per
-    ///   agent. With the jam rule in `Ctx::mv` it stops hordes collapsing onto a point.
     ///
     /// Feeding zombies and their victims are pinned (infinite mass: they push, they
     /// aren't pushed); Brutes count triple.
     fn separation(&mut self) {
-        let tick = self.tick;
         let Sim { agents: a, live, sep_list, sep_cx, sep_cy, .. } = self;
         let n = a.len();
         let g = &live.grid;
@@ -1143,42 +1214,14 @@ impl Sim {
         let inv_mass = |k: usize| -> f32 {
             if pinned(k) { 0.0 } else if a.kind[k] == ZOMBIE && a.variant[k] == variant::BRUTE { 1.0 / 3.0 } else { 1.0 }
         };
-        // Walk the grid by cell: on-screen cells feed the positional work list; off-screen
-        // cells only matter when crowded past DISPERSE_CAP, and then only the agents on
-        // their LOD tick step away from the cell centre (applied in place: the counts come
-        // from the grid built at the start of the tick, so the order doesn't matter).
+        // On-screen cells feed the positional work list (off-screen crowds are handled by
+        // the crush slowdown in `Ctx::mv`).
         for cy in 0..g.ch {
             for cx in 0..g.cw {
-                let cell = g.cell(cx, cy);
-                if cell.is_empty() { continue; }
-                let full = live.cell_full[cy * g.cw + cx];
-                if !full && cell.len() <= DISPERSE_CAP { continue; }
-                let (mx, my) = (g.ox + (cx as f32 + 0.5) * g.cell, g.oy + (cy as f32 + 0.5) * g.cell);
-                let k = ((cell.len().saturating_sub(DISPERSE_CAP)) as f32 * 0.25).min(SEP_MAX * LOD_STRIDE as f32);
-                // Badly overfull cells (a horde that arrived all at once) disperse every tick.
-                let urgent = cell.len() > 2 * DISPERSE_CAP && tick % 2 == 0;
-                for &i in cell {
+                if !live.cell_full[cy * g.cw + cx] { continue; }
+                for &i in g.cell(cx, cy) {
                     let i = i as usize;
-                    if i >= n || a.flags[i] & (flag::DEAD | flag::EXITED) != 0 || pinned(i) { continue; }
-                    if full {
-                        sep_list.push(i as u32);
-                        continue;
-                    }
-                    // Off-screen dispersal is for hordes. Civilians crowding indoors at night
-                    // or in a holdout stay put (they get exact separation on-screen).
-                    if a.kind[i] != ZOMBIE { continue; }
-                    let lod_tick = (tick as u32).wrapping_add(a.phase[i] as u32) % LOD_STRIDE == 0;
-                    if !lod_tick && !urgent { continue; }
-                    let k = if lod_tick { k } else { k.min(SEP_MAX) };
-                    let (dx, dy) = (a.x[i] - mx, a.y[i] - my);
-                    let d = (dx * dx + dy * dy).sqrt();
-                    let (ux, uy) = if d > 0.1 {
-                        (dx / d, dy / d)
-                    } else {
-                        let ang = a.phase[i] as f32 * (std::f32::consts::TAU / 256.0);
-                        (ang.cos(), ang.sin())
-                    };
-                    live.try_move(&mut a.x[i], &mut a.y[i], ux * k, uy * k);
+                    if i < n && a.flags[i] & (flag::DEAD | flag::EXITED) == 0 && !pinned(i) { sep_list.push(i as u32); }
                 }
             }
         }
@@ -1378,6 +1421,12 @@ struct Ctx<'a> {
     night: f32,
 }
 
+/// Walking pace in a grid cell holding `n` agents (see COMFORT / CRUSH).
+#[inline]
+pub fn crush_factor(n: usize) -> f32 {
+    if n <= COMFORT { 1.0 } else { (1.0 - (n - COMFORT) as f32 / (CRUSH - COMFORT) as f32).max(CRUSH_MIN_SPEED) }
+}
+
 fn pick_variant(r: f32, p: &Params) -> u8 {
     if r < p.screamer_frac { variant::SCREAMER } else if r < p.screamer_frac + p.brute_frac { variant::BRUTE } else { variant::NORMAL }
 }
@@ -1433,15 +1482,19 @@ impl Ctx<'_> {
         let mut blocked = 0;
         if speed > 0.0 {
             let (dx, dy) = (a.heading[i].cos() * speed * step, a.heading[i].sin() * speed * step);
-            // Jam (zombies): don't walk into a full cell (counts from this tick's grid).
-            // Hordes pile up; civilian crowds are already bounded by holdout capacity.
-            let jammed = a.kind[i] == ZOMBIE && {
+            // Crush slowdown: the denser of this cell and the next one sets the pace
+            // (counts from this tick's grid).
+            let pace = if self.p.crush {
                 let g = &self.live.grid;
-                let here = g.cell_xy(a.x[i], a.y[i]);
-                let there = g.cell_xy(a.x[i] + dx, a.y[i] + dy);
-                here != there && g.cell(there.0, there.1).len() >= JAM_CAP
+                let here = if i < g.items.len() { g.cell_index(i) } else { g.cell_at(a.x[i], a.y[i]) };
+                let there = g.cell_at(a.x[i] + dx, a.y[i] + dy);
+                let mut crowd = g.count(here);
+                if there != here { crowd = crowd.max(g.count(there)); }
+                crush_factor(crowd)
+            } else {
+                1.0
             };
-            blocked = if jammed { 3 } else { self.live.try_move(&mut a.x[i], &mut a.y[i], dx, dy) };
+            blocked = self.live.try_move(&mut a.x[i], &mut a.y[i], dx * pace, dy * pace);
             match blocked {
                 3 => a.heading[i] = self.rng.angle(),
                 b => {
@@ -2533,35 +2586,57 @@ mod tests {
     }
 
     #[test]
-    fn separation_resolves_a_pileup_on_and_off_screen() {
-        for lod in [false, true] {
+    fn separation_resolves_an_on_screen_pileup() {
+        let (mut sim, x, y) = lab();
+        let ks: Vec<usize> = (0..24)
+            .map(|k| {
+                let i = sim.agents.push(x, y, HUMAN, 0, 0, 0.0, k as u8) as usize;
+                sim.agents.behavior[i] = state::H_IDLE;
+                sim.agents.state_t[i] = 255;
+                i
+            })
+            .collect();
+        assert_eq!(min_pair_distance(&sim, &ks), 0.0);
+        for _ in 0..40 { sim.step(); }
+        let m = min_pair_distance(&sim, &ks);
+        assert!(m > 1.5, "closest pair still {m:.2} apart");
+        for &i in &ks { assert!(sim.live.free(sim.agents.x[i], sim.agents.y[i]), "pushed into a wall"); }
+    }
+
+    #[test]
+    fn crush_slows_movement_into_a_crowd() {
+        assert_eq!(crush_factor(COMFORT), 1.0);
+        assert!((crush_factor((COMFORT + CRUSH) / 2) - 0.5).abs() < 0.01);
+        assert_eq!(crush_factor(CRUSH + 50), CRUSH_MIN_SPEED);
+        // A zombie walking east, once on an open road and once into a packed crowd.
+        let walk = |crowd: bool| {
             let (mut sim, x, y) = lab();
-            sim.lod_enabled = lod;
-            sim.set_view(None); // with LOD on, everything is off-screen (one pass per LOD tick)
-            // Zombies feeding are pinned, so use idle humans on-screen and a wandering horde off-screen.
-            let ks: Vec<usize> = (0..24)
-                .map(|k| {
-                    let kind = if lod { ZOMBIE } else { HUMAN };
-                    let i = sim.agents.push(x, y, kind, 0, 0, 0.0, k as u8) as usize;
-                    sim.agents.behavior[i] = if lod { state::Z_WANDER } else { state::H_IDLE };
-                    sim.agents.state_t[i] = 255;
-                    i
-                })
-                .collect();
-            assert_eq!(min_pair_distance(&sim, &ks), 0.0);
-            for _ in 0..if lod { 160 } else { 40 } { sim.step(); }
-            if lod {
-                // Off-screen dispersal is coarse: it caps density per grid cell.
-                sim.live.grid.rebuild(&sim.agents.x, &sim.agents.y);
-                let g = &sim.live.grid;
-                let worst = (0..g.cw * g.ch).map(|c| (g.start[c + 1] - g.start[c]) as usize).max().unwrap();
-                assert!(worst <= DISPERSE_CAP + 2, "off-screen: {worst} agents still in one cell");
-            } else {
-                let m = min_pair_distance(&sim, &ks);
-                assert!(m > 1.5, "on-screen: closest pair still {m:.2} apart");
+            // Clear any street barricade off the road ahead.
+            let (tx, ty) = ((x / TILE) as i32, (y / TILE) as i32);
+            for dx in 0..30 {
+                for dy in -1..=1 {
+                    let li = sim.live.local_index(tx + dx, ty + dy).unwrap();
+                    if sim.live.tiles[li] == tile::BARRICADE { sim.live.set_tile(li, tile::ROAD); }
+                }
             }
-            for &i in &ks { assert!(sim.live.free(sim.agents.x[i], sim.agents.y[i]), "pushed into a wall"); }
-        }
+            let z = sim.agents.push(x, y, ZOMBIE, 0, 0, 0.0, 0) as usize;
+            sim.agents.behavior[z] = state::Z_INVESTIGATE;
+            sim.agents.state_t[z] = 250;
+            sim.agents.goal_x[z] = x + 200.0;
+            sim.agents.goal_y[z] = y;
+            if crowd {
+                // 40 pinned (feeding) zombies packed into the cells just ahead.
+                for k in 0..40 {
+                    let i = sim.agents.push(x + 10.0 + (k % 8) as f32 * 1.5, y - 3.0 + (k / 8) as f32 * 1.5, ZOMBIE, 0, 0, 0.0, k as u8) as usize;
+                    sim.agents.behavior[i] = state::Z_FEED;
+                    sim.agents.state_t[i] = 255;
+                }
+            }
+            for _ in 0..60 { sim.step(); }
+            sim.agents.x[z] - x
+        };
+        let (open, packed) = (walk(false), walk(true));
+        assert!(packed < open * 0.6, "crowded progress {packed:.1} vs open {open:.1}");
     }
 
     #[test]
@@ -2615,6 +2690,29 @@ mod tests {
         while (sim.tick + 1) % DANGER_EVERY == 0 { sim.tick += 1; } // next step won't rebuild the grid
         sim.step();
         assert_eq!(sim.agents.behavior[h], state::H_ALERT, "fear spread through the danger grid");
+    }
+
+    #[test]
+    fn evac_field_follows_tile_changes() {
+        let (mut sim, _, _) = lab();
+        // Block the avenue leading to the first gate, a few tiles inside the city.
+        let (gx, gy) = sim.live.checkpoints[0].gate;
+        let (px, py) = sim.live.checkpoints[0].post;
+        let n = ((px - gx).powi(2) + (py - gy).powi(2)).sqrt();
+        let (ux, uy) = ((px - gx) / n, (py - gy) / n);
+        let wall = |k: f32| (((gx + ux * k * TILE) / TILE) as i32, ((gy + uy * k * TILE) / TILE) as i32);
+        let behind = sim.live.local_tile(gx + ux * 12.0 * TILE, gy + uy * 12.0 * TILE);
+        let before = sim.live.evac.dist[behind];
+        let (wx, wy) = wall(8.0);
+        for d in -2..=2 {
+            let (tx, ty) = if ux.abs() > 0.5 { (wx, wy + d) } else { (wx + d, wy) };
+            let li = sim.live.local_index(tx, ty).unwrap();
+            sim.live.set_tile(li, tile::WALL);
+        }
+        let gen = sim.live.evac.generation;
+        for _ in 0..EVAC_REBUILD_EVERY + 60 { sim.step(); }
+        assert!(sim.live.evac.generation > gen, "evac field rebuilt");
+        assert!(sim.live.evac.dist[behind] > before + 4, "detour: {} -> {}", before, sim.live.evac.dist[behind]);
     }
 
     #[test]
