@@ -1,4 +1,4 @@
-//! Multi-city top-down outbreak sim.
+//! Open Zombie Sandbox (OZS): a multi-city top-down zombie outbreak sim.
 //!
 //! Layout follows the architecture spec:
 //! 1. [`agents`]  – flat SoA agent arrays; [`sim::Sim::advance`] runs a fixed-timestep accumulator.

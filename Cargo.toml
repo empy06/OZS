@@ -1,8 +1,10 @@
 [package]
-name = "outbreak"
+name = "ozs"
 version = "0.1.0"
 edition = "2021"
-description = "Multi-city top-down zombie outbreak sim: SoA agents, uniform grid, flow fields, LOD buckets, macro graph, indexed 4x4 sprites."
+description = "Open Zombie Sandbox: a multi-city top-down zombie outbreak sim with SoA agents, flow fields, LOD and indexed 4x4 sprites."
+license = "MIT"
+repository = "https://github.com/empy06/OZS"
 
 [dependencies]
 minifb = { version = "0.28", optional = true }

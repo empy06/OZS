@@ -1,4 +1,6 @@
-# Outbreak
+# Open Zombie Sandbox (OZS)
+
+![The four zoom levels: street-level sprites, 2-bit palette, whole-city tiles, regional heatmap](docs/zoom-levels.png)
 
 A top-down zombie outbreak sim in Rust: four cities with about 140,000 people, 62,000 of them simulated as live agents, plus 4×4 indexed sprites, semantic zoom and highway migration between cities.
 
@@ -7,7 +9,7 @@ cargo run --release --bin viewer          # window (minifb)
 cargo run --release --bin bench           # headless benchmark, 1,800 ticks
 cargo run --release --bin bench -- --ticks 10800 --states
 cargo run --release --bin bench -- --shots out/      # PNG at every zoom level
-cargo run --release --bin bench -- --video out.mp4   # scripted fly-through (needs ffmpeg)
+cargo run --release --bin bench -- --video ozs.mp4   # scripted fly-through (needs ffmpeg)
 cargo test --release
 ```
 
@@ -91,3 +93,7 @@ Measured on a 2-core 2.1 GHz Xeon container, single-threaded, with 62k agents in
 - **The dormant mean-field model is only roughly calibrated against the live sim.** An outbreak runs somewhat faster in buckets than in agents.
 - **Facings are 4-way**, baked by rotation. 8-way would need hand-drawn diagonal frames.
 - **No threading yet.** The per-state lists are the natural unit to split across cores: read the grid, write the agent's own slots, and queue cross-agent effects such as bites and kills.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE).

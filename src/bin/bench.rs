@@ -4,11 +4,11 @@
 //!   cargo run --release --bin bench -- --ticks 1800
 //!   cargo run --release --bin bench -- --ticks 900 --no-lod
 //!   cargo run --release --bin bench -- --shots out/
-//!   cargo run --release --bin bench -- --video outbreak.mp4
+//!   cargo run --release --bin bench -- --video ozs.mp4
 
-use outbreak::render::{draw_hud, hud_lines, Camera, Mode, Renderer, TILE_ZOOM};
-use outbreak::sim::Sim;
-use outbreak::sprites::SpriteBank;
+use ozs::render::{draw_hud, hud_lines, Camera, Mode, Renderer, TILE_ZOOM};
+use ozs::sim::Sim;
+use ozs::sprites::SpriteBank;
 use std::io::Write;
 use std::time::Instant;
 
@@ -65,7 +65,7 @@ fn main() {
             println!("t+{:>3}s  live {:>6}  {}  transit {:?}", (k + 1) / 30, sim.agents.len(), line.join("  "), sim.graph.in_transit());
             if args.iter().any(|a| a == "--states") {
                 let h = sim.agents.state_histogram();
-                let s: Vec<String> = outbreak::agents::state::NAMES.iter().zip(h).filter(|(_, n)| *n > 0).map(|(n, c)| format!("{n} {c}")).collect();
+                let s: Vec<String> = ozs::agents::state::NAMES.iter().zip(h).filter(|(_, n)| *n > 0).map(|(n, c)| format!("{n} {c}")).collect();
                 println!("         states: {}", s.join(", "));
             }
         }

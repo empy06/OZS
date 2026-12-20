@@ -386,7 +386,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "outbreak"
+name = "ozs"
 version = "0.1.0"
 dependencies = [
  "minifb",

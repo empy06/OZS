@@ -6,9 +6,9 @@
 //!        Esc quit
 
 use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
-use outbreak::render::{draw_hud, hud_lines, Camera, Mode, Renderer, TILE_ZOOM};
-use outbreak::sim::Sim;
-use outbreak::sprites::{parse, SpriteBank};
+use ozs::render::{draw_hud, hud_lines, Camera, Mode, Renderer, TILE_ZOOM};
+use ozs::sim::Sim;
+use ozs::sprites::{parse, SpriteBank};
 use std::time::Instant;
 
 const SPEEDS: [f64; 6] = [0.5, 1.0, 2.0, 4.0, 8.0, 16.0];
@@ -26,7 +26,7 @@ fn main() {
     };
     let mut r = Renderer::new(&sim.world, bank);
     let (mut fw, mut fh) = (1280usize, 800usize);
-    let mut win = Window::new("Outbreak", fw, fh, WindowOptions { resize: true, ..WindowOptions::default() }).expect("window");
+    let mut win = Window::new("Open Zombie Sandbox", fw, fh, WindowOptions { resize: true, ..WindowOptions::default() }).expect("window");
     win.set_target_fps(60);
     let mut fb = vec![0u32; fw * fh];
     let (cx, cy) = sim.world.cities[0].center_units();
