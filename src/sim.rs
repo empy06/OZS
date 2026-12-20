@@ -252,7 +252,7 @@ impl Sim {
         // Patient zero: a cluster in Metro's centre district.
         let dn = world.cities[0].dn();
         let centre = (dn / 2) * dn + dn / 2;
-        buckets[0].z[centre] = 12.0;
+        buckets[0].z[centre] = 24.0;
         let live = Live::new(&world, 0);
         let edges = world.edges.len();
         let mut sim = Sim {

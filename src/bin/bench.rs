@@ -140,7 +140,7 @@ fn ease(t: f32) -> f32 { let t = t.clamp(0.0, 1.0); t * t * (3.0 - 2.0 * t) }
 fn video(sim: &mut Sim, path: &str) {
     let mut ff = std::process::Command::new("ffmpeg")
         .args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", &format!("{FW}x{FH}"), "-r", "30", "-i", "-",
-            "-c:v", "libx264", "-preset", "veryfast", "-tune", "animation", "-crf", "27", "-pix_fmt", "yuv420p", "-movflags", "+faststart", path])
+            "-c:v", "libx264", "-preset", "medium", "-tune", "animation", "-crf", "31", "-pix_fmt", "yuv420p", "-movflags", "+faststart", path])
         .stdin(std::process::Stdio::piped())
         .spawn()
         .expect("ffmpeg on PATH");
@@ -155,6 +155,7 @@ fn video(sim: &mut Sim, path: &str) {
     let harbor_street = (hgate.0 + 120.0, hgate.1);
     // (seconds, ticks per frame)
     // Pre-roll 90 s so the outbreak front is on screen from the first frame.
+    sim.set_view(Some(Camera { cx: metro.0, cy: metro.1, zoom: 4.0 }.view_rect(FW, FH)));
     for _ in 0..2700 { sim.step(); }
     let segs: [(f32, u32); 6] = [(9.0, 1), (7.0, 2), (12.0, 14), (6.0, 2), (8.0, 1), (5.0, 1)];
     let total: f32 = segs.iter().map(|s| s.0).sum();

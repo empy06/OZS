@@ -7,10 +7,8 @@ pub const NONE: u8 = 255;
 pub const UNREACHED: u16 = u16::MAX;
 
 /// Unit vectors for DIRS.
-pub const DIR_VEC: [(f32, f32); 8] = [
-    (0.0, -1.0), (0.7071, -0.7071), (1.0, 0.0), (0.7071, 0.7071),
-    (0.0, 1.0), (-0.7071, 0.7071), (-1.0, 0.0), (-0.7071, -0.7071),
-];
+const R: f32 = std::f32::consts::FRAC_1_SQRT_2;
+pub const DIR_VEC: [(f32, f32); 8] = [(0.0, -1.0), (R, -R), (1.0, 0.0), (R, R), (0.0, 1.0), (-R, R), (-1.0, 0.0), (-R, -R)];
 
 /// A flow field with a front buffer (read by agents) and a back buffer that is rebuilt
 /// incrementally, a node budget per tick, so a 260k-tile city never causes a frame spike.
