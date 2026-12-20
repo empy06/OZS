@@ -111,6 +111,22 @@ zombies:  INVESTIGATE ──blocked at a holdout wall──► SIEGE (pound, dam
 
 Transitions are Mealy-style: the new state acts in the same tick, so nobody is processed twice. Each state's guard reads one byte of a flow field before running a grid query. A human queries only if the threat field puts a zombie within 8 tiles; a zombie queries only if the hunt field puts a healthy human within 10 tiles.
 
+## Hidden bites, checkpoints, day and night
+
+```
+bite ──50%──► infected hides it (no visible tell) ──► CONCEAL: sneak into a holdout, else make for a gate
+gate zone (8 tiles) with guards ──► QUEUE (inspection, 1.5 s) ──► caught (shot) / CLEARED ──► out
+arrivals by highway ──► QUEUE inbound (anyone bitten on the road is hiding it)
+GUARD: armed (20 rounds, slow resupply), holds the post, shoots zombies
+night ──► WANDER / IDLE outdoors ──► SHELTER (shelter field to the nearest indoor floor) ──► IDLE until dawn
+```
+
+- **Checkpoints.** Every gate starts with 4 guards. They catch 60% of hidden bites and 95% of visible ones. A caught carrier is shot on the spot: "METRO EAST GATE: CHECKPOINT CAUGHT A BITTEN EVACUEE (8)". A gate with no guards left is open.
+- **Dormant cities** run their checkpoints in aggregate: they spot hidden bites, shoot 75% of arriving zombies, and occasionally lose a guard. Whether a convoy's carriers start the next city's outbreak now depends on how many guards that city has left.
+- **A concealed infected who slips into a holdout** turns inside it.
+- **Day and night.** A full day lasts 4 minutes at 1× and starts at 08:00; night runs about 21:00–05:30. At night zombies move 25% faster, noise carries 50% further, and people notice zombies later.
+- **The night palette** is a slot transform. In 4-bit, terrain sinks into blue-black while claws, blood, flares and flashes stay full strength. In 2-bit it's a straight remap of the four tones (ground goes dark, zombies go light).
+
 ## Benchmarks
 
 **Frame rate** (`bench --fps`). This mimics the viewer's 60 Hz loop: simulation steps that fall due, plus a full render and HUD, 150 s into the outbreak with about 60k live agents. Measured on the 2-core 2.1 GHz test machine (fps from the slowest 1% of frames):
@@ -122,6 +138,8 @@ Transitions are Mealy-style: the new state acts in the same tick, so nobody is p
 | Regional | 104 | 107 | 67 | 85 / 62 |
 
 The target is 60 fps, with 30 as the floor. 1× and 2× hold 60 everywhere; 4× stays above 48.
+
+**Phase 3** (concealment, checkpoints, day/night) brings the mean tick back down to 5.1 ms over a full outbreak (worst 1%: 7.1 ms), because people sheltering indoors at night barely cost anything.
 
 **Phase 2** (cities, holdouts, squads, Brutes) costs about 15% more per tick (5.9 ms vs 5.1), mostly from the third flow field (rally). Separation now reads only the cells within its radius and stops after 6 contacts, and sense queries stop after 96 agents. Without those caps, one packed holdout pushed a single tick to about 19 ms.
 
@@ -149,6 +167,10 @@ Measured on a 2-core 2.1 GHz Xeon container, single-threaded, with 62k agents in
 - **The dormant mean-field model is only roughly calibrated against the live sim.** An outbreak runs somewhat faster in buckets than in agents.
 - **Facings are 4-way**, baked by rotation. 8-way would need hand-drawn diagonal frames.
 - **No threading yet.** The per-state lists are the natural unit to split across cores: read the grid, write the agent's own slots, and queue cross-agent effects such as bites and kills.
+
+## Windows build
+
+Every push builds `OpenZombieSandbox.exe` on GitHub Actions (`.github/workflows/build.yml`) and runs the tests on Windows. The zip is under **Artifacts** on the run's page. The exe isn't code-signed, so SmartScreen will ask for confirmation.
 
 ## Licence
 

@@ -99,6 +99,9 @@ fn main() {
         println!("crowding: zombies see {:.1} agents per 3x3 grid query on average", tot as f64 / n.max(1) as f64);
     }
     println!("agents updated per tick: {:.0} of {} live", processed as f64 / n, sim.agents.len());
+    if args.iter().any(|a| a == "--events") {
+        for e in &sim.events { println!("  [{:>3}s] {}", e.tick / 30, e.text); }
+    }
 
     if let Some(dir) = arg(&args, "--shots") {
         std::fs::create_dir_all(&dir).unwrap();
@@ -123,6 +126,16 @@ fn main() {
             write_png(&format!("{dir}/{name}"), &fb);
         }
         r.show_agents = true;
+        // Night versions of the street and city views.
+        let tick = sim.tick;
+        sim.tick = (sim.params.day_ticks as f64 * 0.7) as u64;
+        for (name, cam, pal) in [("6-night.png", Camera { cx, cy, zoom: 4.0 }, 0), ("7-night-2bit.png", Camera { cx, cy, zoom: 4.0 }, 1), ("8-night-tiles.png", Camera { cx, cy, zoom: 0.42 }, 0)] {
+            r.palette = pal;
+            r.render(&sim, &cam, &mut fb, FW, FH);
+            draw_hud(&mut fb, FW, FH, &hud_lines(&sim, &cam, 60.0, 1.0, false, pal, 4), &[]);
+            write_png(&format!("{dir}/{name}"), &fb);
+        }
+        sim.tick = tick;
         let shots = [
             ("1-sprites.png", Camera { cx, cy, zoom: 4.0 }, 0, 4),
             ("2-sprites-2bit.png", Camera { cx, cy, zoom: 4.0 }, 1, 4),

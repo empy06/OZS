@@ -12,6 +12,10 @@ pub mod flag {
     pub const FAST: u8 = 8;
     pub const DEAD: u8 = 16;
     pub const EXITED: u8 = 32;
+    /// Infected who hides the bite: no visible tell, tries to slip into a holdout or out of town.
+    pub const CONCEALED: u8 = 64;
+    /// Passed a checkpoint inspection.
+    pub const CLEARED: u8 = 128;
 }
 
 pub const POOL: usize = 1 << 17; // 131,072
@@ -54,10 +58,19 @@ pub mod state {
     pub const Z_SIEGE: u8 = 19;
     /// Brute smashing a barricade or a fortified door.
     pub const Z_BASH: u8 = 20;
-    pub const COUNT: usize = 21;
+    /// Bitten and hiding it: heading for a holdout or a gate.
+    pub const H_CONCEAL: u8 = 21;
+    /// Waiting to be inspected at a gate checkpoint.
+    pub const H_QUEUE: u8 = 22;
+    /// Checkpoint guard holding a post by a gate.
+    pub const H_GUARD: u8 = 23;
+    /// Night: heading indoors.
+    pub const H_SHELTER: u8 = 24;
+    pub const COUNT: usize = 25;
     pub const NAMES: [&str; COUNT] = [
         "IDLE", "WANDER", "ALERT", "FLEE", "AVOID", "EVAC", "Z-WANDER", "HUNT", "LURED", "CHASE",
         "GRABBED", "INVESTIGATE", "SCREAM", "FEED", "RALLY", "HOLD", "FORTIFY", "LEAD", "FOLLOW", "SIEGE", "BASH",
+        "CONCEAL", "QUEUE", "GUARD", "SHELTER",
     ];
 }
 

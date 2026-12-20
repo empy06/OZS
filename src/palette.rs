@@ -60,3 +60,40 @@ pub const TWO_BIT: Palette = Palette {
 };
 
 pub const PALETTES: [&Palette; 2] = [&URBAN_TRIAGE, &TWO_BIT];
+
+fn mix(c: u32, to: u32, t: f32) -> u32 {
+    let ch = |v: u32, s: u32| ((v >> s) & 255) as f32;
+    let m = |s: u32| ((ch(c, s) + (ch(to, s) - ch(c, s)) * t).round() as u32) << s;
+    m(16) | m(8) | m(0)
+}
+
+/// The palette for a given amount of night (0 day … 1 night). Because everything is drawn
+/// as slots, night is just another slot → colour table:
+/// - 4-bit: terrain sinks into blue-black, actors dim a little, and claws, flares, flashes
+///   and blood stay at full strength, so they pop in the dark.
+/// - 2-bit: a straight remap of the four tones (ground goes dark, zombies go light).
+pub fn with_night(p: usize, night: f32) -> [u32; slot::COUNT] {
+    let base = PALETTES[p].rgb;
+    if night <= 0.0 { return base; }
+    if p == 1 {
+        if night < 0.5 { return base; }
+        //            empty land  asph  side  floor wall  barr  hbody hhead zbody zclaw blood flare flash civic park
+        let map = [2usize, 2, 2, 2, 2, 3, 3, 0, 0, 1, 1, 3, 0, 0, 2, 2];
+        let mut out = base;
+        for (k, m) in map.iter().enumerate() { out[k] = T[*m]; }
+        return out;
+    }
+    let dark = 0x161b2a;
+    let mut out = base;
+    for (k, c) in out.iter_mut().enumerate() {
+        let t = match k as u8 {
+            slot::LAND | slot::ASPHALT | slot::SIDEWALK | slot::FLOOR | slot::CIVIC | slot::PARK => 0.7,
+            slot::WALL | slot::BARRICADE => 0.6,
+            slot::HUMAN_BODY | slot::ZOMBIE_BODY => 0.3,
+            slot::HUMAN_HEAD => 0.15,
+            _ => 0.0,
+        };
+        *c = mix(*c, dark, t * night);
+    }
+    out
+}
