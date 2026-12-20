@@ -409,12 +409,15 @@ pub fn hud_lines(sim: &Sim, cam: &Camera, fps: f32, speed: f32, paused: bool, pa
     let (th, ti, tz) = sim.graph.in_transit();
     let t = &sim.timing;
     let secs = sim.tick / 30;
+    let hist = sim.agents.state_histogram();
+    let states: Vec<String> = crate::agents::state::NAMES.iter().zip(hist).filter(|(_, n)| *n > 0).map(|(n, c)| format!("{n} {c}")).collect();
     vec![
         format!("WORLD {:.0} OK  {:.0} BITTEN  {:.0} ZOMBIES  {} IN TRANSIT", h, i, z, th + ti + tz),
         format!("{} LIVE: {} AGENTS  {} UPDATED THIS TICK", sim.world.cities[sim.live.city].name, sim.agents.len(), t.processed),
         format!("TICK {:.2} MS (GRID {:.2} FIELDS {:.2} AGENTS {:.2} SEP {:.2})", t.total, t.grid, t.fields, t.agents, t.separation),
         format!("{} VIEW  {}X{} SPRITES  {}  SPEED {}X{}  {:.0} FPS  T+{}:{:02}", cam.mode().name(), sprite_n, sprite_n, PALETTES[palette].name,
             speed, if paused { " PAUSED" } else { "" }, fps, secs / 60, secs % 60),
+        format!("FSM: {}", states.join("  ")),
     ]
 }
 

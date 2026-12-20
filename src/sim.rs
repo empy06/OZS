@@ -1,7 +1,7 @@
 //! The simulation: one hydrated ("live") city of SoA agents, aggregated buckets for every
 //! other city, and the macro graph between them. Deterministic fixed timestep.
 
-use crate::agents::{flag, Agents, HUMAN, INFECTED, POOL, ZOMBIE};
+use crate::agents::{flag, state, Agents, HUMAN, INFECTED, POOL, ZOMBIE};
 use crate::flow::{FlowField, DIR_VEC, NONE, UNREACHED};
 use crate::grid::Grid;
 use crate::lod::{Buckets, DormantParams};
@@ -24,6 +24,9 @@ pub const FIELD_BUDGET: usize = 32_000;
 /// Healthy humans only run the local zombie query when the threat field says a zombie
 /// was within this many tiles at its last rebuild (it's at most ~16 ticks stale).
 pub const THREAT_GATE: u16 = 8;
+/// Zombies only run the local human query when the hunt field says a healthy human was
+/// within this many tiles (the field is up to ~30 ticks stale, hence the margin).
+pub const HUNT_GATE: u16 = 10;
 
 /// Per-tick (30 Hz) speeds in world units, and behaviour odds.
 pub struct Params {
@@ -42,6 +45,8 @@ pub struct Params {
     pub armed_frac: f32,
     pub evac_chance: f32,
     pub zombie_exit_chance: f32,
+    /// Gate zombie grid queries on the hunt field (see HUNT_GATE).
+    pub zombie_gate: bool,
 }
 
 impl Default for Params {
@@ -62,6 +67,7 @@ impl Default for Params {
             armed_frac: 0.1,
             evac_chance: 0.0015,
             zombie_exit_chance: 0.01,
+            zombie_gate: true,
         }
     }
 }
@@ -220,6 +226,8 @@ pub struct Sim {
     acc: f64,
     scratch: Vec<u32>,
     exits: Vec<(u8, u8)>,
+    /// Per-state work lists, rebuilt every tick by the dispatch pass.
+    lists: Vec<Vec<u32>>,
 }
 
 #[inline]
@@ -267,6 +275,7 @@ impl Sim {
             acc: 0.0,
             scratch: Vec::new(),
             exits: Vec::new(),
+            lists: (0..state::COUNT).map(|_| Vec::with_capacity(POOL)).collect(),
         };
         sim.hydrate(0);
         sim
@@ -475,156 +484,53 @@ impl Sim {
         threat.work(walk, FIELD_BUDGET);
     }
 
+    /// FSM update. A dispatch pass applies the LOD stride, shared timers and the lifecycle
+    /// FSM, then buckets due agents by behaviour state; each state then runs as its own
+    /// tight loop. Transitions are Mealy-style: a handler that changes state also performs
+    /// the new state's action this tick, so no agent is processed twice.
     fn update_agents(&mut self) -> usize {
-        let Sim { agents: a, live, rng, params: p, tracers, flares, tick, .. } = self;
-        let tick = *tick;
-        let n = a.len();
-        let mut processed = 0;
-        for i in 0..n {
+        let tick = self.tick;
+        let Sim { agents: a, live, lists, .. } = self;
+        for l in lists.iter_mut() { l.clear(); }
+        for i in 0..a.len() {
             if a.flags[i] & (flag::DEAD | flag::EXITED) != 0 { continue; }
-            let (x, y) = (a.x[i], a.y[i]);
-            let full = live.full_rate[live.district(x, y)];
+            let full = live.full_rate[live.district(a.x[i], a.y[i])];
             if !full && (tick as u32).wrapping_add(a.phase[i] as u32) % LOD_STRIDE != 0 { continue; }
-            processed += 1;
-            let step = if full { 1.0 } else { LOD_STRIDE as f32 };
-            let st = step as u8;
+            let st = if full { 1 } else { LOD_STRIDE as u8 };
             a.flash[i] = a.flash[i].saturating_sub(st);
             a.hit[i] = a.hit[i].saturating_sub(st);
             a.cool[i] = a.cool[i].saturating_sub(st);
             a.flags[i] &= !(flag::MOVING | flag::FAST);
-            let lt = live.local_tile(x, y);
-            let speed: f32;
-            let mut look: Option<(f32, f32)> = None;
-            let mut fast = false;
-
-            if a.kind[i] != ZOMBIE {
-                let infected = a.kind[i] == INFECTED;
-                if infected {
-                    if a.timer[i] <= st as u16 {
-                        a.kind[i] = ZOMBIE;
-                        a.flash[i] = 6;
-                        a.flags[i] &= !(flag::ARMED | flag::EVAC);
-                        continue;
-                    }
-                    a.timer[i] -= st as u16;
-                }
-                // Nearest zombie in the 3×3 grid block, skipped when the threat field
-                // says no zombie is anywhere near (the common case).
-                let mut best = usize::MAX;
-                let mut bd = SENSE * SENSE;
-                if infected || live.threat.dist[lt] <= THREAT_GATE { live.grid.for_neighbors(x, y, |j| {
-                    let j = j as usize;
-                    if a.kind[j] == ZOMBIE && a.flags[j] & flag::DEAD == 0 {
-                        let d2 = (a.x[j] - x).powi(2) + (a.y[j] - y).powi(2);
-                        if d2 < bd { bd = d2; best = j; }
-                    }
-                }); }
-                if best != usize::MAX && live.los(x, y, a.x[best], a.y[best]) {
-                    let j = best;
-                    let (ax, ay) = (x - a.x[j], y - a.y[j]);
-                    let d = bd.sqrt();
-                    a.heading[i] = ay.atan2(ax) + (rng.f32() - 0.5) * 0.6;
-                    speed = if infected { p.infected_flee } else { p.human_flee };
-                    fast = true;
-                    a.panic[i] = 90;
-                    if a.flags[i] & flag::ARMED != 0 && a.ammo[i] > 0 && a.cool[i] == 0 && !infected && d > 4.0 && d < p.shoot_range {
-                        a.ammo[i] -= 1;
-                        a.cool[i] = 36;
-                        if full { tracers.push(Tracer { x0: x, y0: y, x1: a.x[j], y1: a.y[j], t: 3 }); }
-                        if rng.f32() < p.hit_chance {
-                            a.flags[j] |= flag::DEAD;
-                            if full { let (zx, zy) = (a.x[j], a.y[j]); live.splat(rng, zx, zy, 3.0); }
-                        }
-                        look = Some((-ax, -ay));
-                    }
-                } else if live.threat.dist[lt] <= 4 && live.threat.dir[lt] != NONE {
-                    let v = DIR_VEC[live.threat.dir[lt] as usize];
-                    a.heading[i] = v.1.atan2(v.0) + (rng.f32() - 0.5) * 0.3;
-                    speed = p.human_flee * 0.9;
-                    fast = true;
-                    a.panic[i] = a.panic[i].max(60);
-                } else if a.flags[i] & flag::EVAC != 0 {
-                    if live.gate_of[lt] != 255 {
-                        a.flags[i] |= flag::EXITED;
-                        a.gate[i] = live.gate_of[lt];
-                        continue;
-                    }
-                    let d = live.evac.dir[lt];
-                    if d != NONE {
-                        let v = DIR_VEC[d as usize];
-                        a.heading[i] = v.1.atan2(v.0) + (rng.f32() - 0.5) * 0.2;
-                    }
-                    speed = p.evac_speed;
-                } else if a.panic[i] > 0 {
-                    a.panic[i] = a.panic[i].saturating_sub(st);
-                    if rng.f32() < p.evac_chance * step { a.flags[i] |= flag::EVAC; }
-                    a.heading[i] += (rng.f32() - 0.5) * 0.4;
-                    speed = p.human_wander * 1.6;
-                } else {
-                    a.heading[i] += (rng.f32() - 0.5) * 0.3;
-                    speed = if a.phase[i] & 7 == 0 { 0.0 } else { p.human_wander };
-                }
-            } else {
-                // Nearest healthy human.
-                let mut best = usize::MAX;
-                let mut bd = SENSE * SENSE;
-                live.grid.for_neighbors(x, y, |j| {
-                    let j = j as usize;
-                    if a.kind[j] == HUMAN && a.flags[j] & (flag::DEAD | flag::EXITED) == 0 {
-                        let d2 = (a.x[j] - x).powi(2) + (a.y[j] - y).powi(2);
-                        if d2 < bd { bd = d2; best = j; }
-                    }
-                });
-                if best != usize::MAX && live.los(x, y, a.x[best], a.y[best]) {
-                    let j = best;
-                    let (dx, dy) = (a.x[j] - x, a.y[j] - y);
-                    let d = bd.sqrt();
-                    a.heading[i] = dy.atan2(dx);
-                    speed = p.zombie_chase;
-                    fast = true;
-                    look = Some((dx, dy));
-                    if d < p.bite_range && a.cool[i] == 0 {
-                        a.kind[j] = INFECTED;
-                        a.timer[j] = p.turn_min + rng.below(p.turn_span as u32) as u16;
-                        a.hit[j] = 12;
-                        a.flags[j] &= !flag::EVAC;
-                        a.cool[i] = 30;
-                        if full && rng.f32() < 0.5 { live.splat(rng, a.x[j], a.y[j], 1.5); }
-                    }
-                } else if let Some(f) = flares.iter().find(|f| (f.x - x).powi(2) + (f.y - y).powi(2) < 240.0 * 240.0) {
-                    a.heading[i] = (f.y - y).atan2(f.x - x) + (rng.f32() - 0.5) * 0.4;
-                    speed = p.zombie_hunt;
-                } else if live.hunt.dir[lt] != NONE {
-                    let v = DIR_VEC[live.hunt.dir[lt] as usize];
-                    a.heading[i] = v.1.atan2(v.0) + (rng.f32() - 0.5) * 0.3;
-                    speed = p.zombie_hunt;
-                } else {
-                    a.heading[i] += (rng.f32() - 0.5) * 0.5;
-                    speed = p.zombie_wander;
-                }
-                if live.gate_of[lt] != 255 && rng.f32() < p.zombie_exit_chance * step {
-                    a.flags[i] |= flag::EXITED;
-                    a.gate[i] = live.gate_of[lt];
+            // Lifecycle FSM: INFECTED → ZOMBIE when the countdown runs out.
+            if a.kind[i] == INFECTED {
+                if a.timer[i] <= st as u16 {
+                    a.kind[i] = ZOMBIE;
+                    a.flash[i] = 6;
+                    a.flags[i] &= !flag::ARMED;
+                    a.behavior[i] = state::Z_WANDER;
                     continue;
                 }
+                a.timer[i] -= st as u16;
             }
+            lists[a.behavior[i] as usize].push(i as u32 | if full { 0 } else { SLOW_BIT });
+        }
 
-            if speed > 0.0 {
-                let (dx, dy) = (a.heading[i].cos() * speed * step, a.heading[i].sin() * speed * step);
-                match live.try_move(&mut a.x[i], &mut a.y[i], dx, dy) {
-                    3 => a.heading[i] = rng.angle(),
-                    blocked => {
-                        a.flags[i] |= flag::MOVING;
-                        if fast { a.flags[i] |= flag::FAST; }
-                        // Reflect off walls instead of sliding along them forever.
-                        if blocked == 1 { a.heading[i] = std::f32::consts::PI - a.heading[i]; }
-                        if blocked == 2 { a.heading[i] = -a.heading[i]; }
-                    }
-                }
-                let (lx, ly) = look.unwrap_or((dx, dy));
-                a.facing[i] = facing_from(a.facing[i], lx, ly);
-            } else if let Some((lx, ly)) = look {
-                a.facing[i] = facing_from(a.facing[i], lx, ly);
+        let Sim { agents, live, rng, params, tracers, flares, lists, .. } = self;
+        let mut c = Ctx { a: agents, live, rng, p: params, tracers, flares: &flares[..] };
+        let mut processed = 0;
+        for (s, list) in lists.iter().enumerate() {
+            processed += list.len();
+            match s as u8 {
+                state::H_IDLE => for &w in list { c.h_idle(w) },
+                state::H_WANDER => for &w in list { c.h_wander(w) },
+                state::H_ALERT => for &w in list { c.h_alert(w) },
+                state::H_FLEE => for &w in list { c.h_flee(w) },
+                state::H_AVOID => for &w in list { c.h_avoid(w) },
+                state::H_EVAC => for &w in list { c.h_evac(w) },
+                state::Z_WANDER => for &w in list { c.z_wander(w) },
+                state::Z_HUNT => for &w in list { c.z_hunt(w) },
+                state::Z_LURED => for &w in list { c.z_lured(w) },
+                _ => for &w in list { c.z_chase(w) },
             }
         }
         processed
@@ -728,6 +634,302 @@ impl Sim {
                 }
             })
             .collect()
+    }
+}
+
+
+/// Work item: agent index, with SLOW_BIT set when the agent is on the LOD stride.
+const SLOW_BIT: u32 = 1 << 31;
+
+#[inline]
+fn unpack(w: u32) -> (usize, f32, bool) {
+    if w & SLOW_BIT != 0 { ((w & !SLOW_BIT) as usize, LOD_STRIDE as f32, false) } else { (w as usize, 1.0, true) }
+}
+
+/// Borrowed view of everything a state handler may touch.
+struct Ctx<'a> {
+    a: &'a mut Agents,
+    live: &'a mut Live,
+    rng: &'a mut Rng,
+    p: &'a Params,
+    tracers: &'a mut Vec<Tracer>,
+    flares: &'a [Flare],
+}
+
+impl Ctx<'_> {
+    // ------------------------------------------------------------ shared helpers
+
+    #[inline]
+    fn set(&mut self, i: usize, s: u8, t: u8) {
+        self.a.behavior[i] = s;
+        self.a.state_t[i] = t;
+    }
+
+    #[inline]
+    fn tick_timer(&mut self, i: usize, step: f32) -> bool {
+        let st = step as u8;
+        if self.a.state_t[i] <= st { self.a.state_t[i] = 0; true } else { self.a.state_t[i] -= st; false }
+    }
+
+    /// Nearest agent of `want` kind in the 3×3 grid block with line of sight.
+    #[inline]
+    fn nearest(&self, i: usize, want: u8) -> Option<(usize, f32)> {
+        let a = &*self.a;
+        let (x, y) = (a.x[i], a.y[i]);
+        let mut best = usize::MAX;
+        let mut bd = SENSE * SENSE;
+        self.live.grid.for_neighbors(x, y, |j| {
+            let j = j as usize;
+            if a.kind[j] == want && a.flags[j] & (flag::DEAD | flag::EXITED) == 0 {
+                let d2 = (a.x[j] - x).powi(2) + (a.y[j] - y).powi(2);
+                if d2 < bd { bd = d2; best = j; }
+            }
+        });
+        (best != usize::MAX && self.live.los(x, y, a.x[best], a.y[best])).then_some((best, bd))
+    }
+
+    #[inline]
+    fn lt(&self, i: usize) -> usize { self.live.local_tile(self.a.x[i], self.a.y[i]) }
+
+    /// Move along the current heading; reflect off walls; set facing.
+    #[inline]
+    fn mv(&mut self, i: usize, speed: f32, step: f32, fast: bool, look: Option<(f32, f32)>) {
+        let a = &mut *self.a;
+        if speed > 0.0 {
+            let (dx, dy) = (a.heading[i].cos() * speed * step, a.heading[i].sin() * speed * step);
+            match self.live.try_move(&mut a.x[i], &mut a.y[i], dx, dy) {
+                3 => a.heading[i] = self.rng.angle(),
+                blocked => {
+                    a.flags[i] |= flag::MOVING;
+                    if fast { a.flags[i] |= flag::FAST; }
+                    if blocked == 1 { a.heading[i] = std::f32::consts::PI - a.heading[i]; }
+                    if blocked == 2 { a.heading[i] = -a.heading[i]; }
+                }
+            }
+            let (lx, ly) = look.unwrap_or((dx, dy));
+            a.facing[i] = facing_from(a.facing[i], lx, ly);
+        } else if let Some((lx, ly)) = look {
+            a.facing[i] = facing_from(a.facing[i], lx, ly);
+        }
+    }
+
+    #[inline]
+    fn follow(&mut self, i: usize, dir: u8, jitter: f32) {
+        let v = DIR_VEC[dir as usize];
+        self.a.heading[i] = v.1.atan2(v.0) + (self.rng.f32() - 0.5) * jitter;
+    }
+
+    // ------------------------------------------------------------ human states
+
+    /// Guard shared by every human state: FLEE if a zombie is in sight, AVOID if the
+    /// threat field says one is close. Returns true if it took over this tick.
+    #[inline]
+    fn h_guard(&mut self, w: u32) -> bool {
+        let (i, _, _) = unpack(w);
+        let lt = self.lt(i);
+        let td = self.live.threat.dist[lt];
+        if td > THREAT_GATE { return false; }
+        if let Some(z) = self.nearest(i, ZOMBIE) {
+            self.set(i, state::H_FLEE, 0);
+            self.flee_from(w, z);
+            return true;
+        }
+        if td <= 4 && self.live.threat.dir[lt] != NONE {
+            self.set(i, state::H_AVOID, 0);
+            self.avoid(w, lt);
+            return true;
+        }
+        false
+    }
+
+    fn flee_from(&mut self, w: u32, (j, d2): (usize, f32)) {
+        let (i, step, full) = unpack(w);
+        let infected = self.a.kind[i] == INFECTED;
+        let (ax, ay) = (self.a.x[i] - self.a.x[j], self.a.y[i] - self.a.y[j]);
+        let d = d2.sqrt();
+        self.a.heading[i] = ay.atan2(ax) + (self.rng.f32() - 0.5) * 0.6;
+        let mut look = None;
+        let a = &mut *self.a;
+        if a.flags[i] & flag::ARMED != 0 && a.ammo[i] > 0 && a.cool[i] == 0 && !infected && d > 4.0 && d < self.p.shoot_range {
+            a.ammo[i] -= 1;
+            a.cool[i] = 36;
+            if full { self.tracers.push(Tracer { x0: a.x[i], y0: a.y[i], x1: a.x[j], y1: a.y[j], t: 3 }); }
+            if self.rng.f32() < self.p.hit_chance {
+                a.flags[j] |= flag::DEAD;
+                if full { let (zx, zy) = (a.x[j], a.y[j]); self.live.splat(self.rng, zx, zy, 3.0); }
+            }
+            look = Some((-ax, -ay));
+        }
+        let speed = if infected { self.p.infected_flee } else { self.p.human_flee };
+        self.mv(i, speed, step, true, look);
+    }
+
+    fn avoid(&mut self, w: u32, lt: usize) {
+        let (i, step, _) = unpack(w);
+        let d = self.live.threat.dir[lt];
+        self.follow(i, d, 0.3);
+        self.mv(i, self.p.human_flee * 0.9, step, true, None);
+    }
+
+    fn h_idle(&mut self, w: u32) {
+        if self.h_guard(w) { return; }
+        let (i, step, _) = unpack(w);
+        if self.tick_timer(i, step) {
+            let t = 60 + self.rng.below(120) as u8;
+            self.set(i, state::H_WANDER, t);
+        }
+    }
+
+    fn h_wander(&mut self, w: u32) {
+        if self.h_guard(w) { return; }
+        let (i, step, _) = unpack(w);
+        self.a.heading[i] += (self.rng.f32() - 0.5) * 0.3;
+        self.mv(i, self.p.human_wander, step, false, None);
+        if self.tick_timer(i, step) {
+            if self.rng.f32() < 0.15 {
+                let t = 30 + self.rng.below(90) as u8;
+                self.set(i, state::H_IDLE, t);
+            } else {
+                self.a.state_t[i] = 60 + self.rng.below(120) as u8;
+            }
+        }
+    }
+
+    fn h_alert(&mut self, w: u32) {
+        if self.h_guard(w) { return; }
+        let (i, step, _) = unpack(w);
+        if self.rng.f32() < self.p.evac_chance * step {
+            self.set(i, state::H_EVAC, 0);
+            return self.h_evac(w);
+        }
+        self.a.heading[i] += (self.rng.f32() - 0.5) * 0.4;
+        self.mv(i, self.p.human_wander * 1.6, step, false, None);
+        if self.tick_timer(i, step) { self.set(i, state::H_WANDER, 120); }
+    }
+
+    fn h_flee(&mut self, w: u32) {
+        let (i, _, _) = unpack(w);
+        if let Some(z) = self.nearest(i, ZOMBIE) { return self.flee_from(w, z); }
+        let lt = self.lt(i);
+        if self.live.threat.dist[lt] <= 4 && self.live.threat.dir[lt] != NONE {
+            self.set(i, state::H_AVOID, 0);
+            return self.avoid(w, lt);
+        }
+        self.set(i, state::H_ALERT, 90);
+        self.h_alert(w);
+    }
+
+    fn h_avoid(&mut self, w: u32) {
+        let (i, _, _) = unpack(w);
+        if let Some(z) = self.nearest(i, ZOMBIE) {
+            self.set(i, state::H_FLEE, 0);
+            return self.flee_from(w, z);
+        }
+        let lt = self.lt(i);
+        if self.live.threat.dist[lt] <= 4 && self.live.threat.dir[lt] != NONE { return self.avoid(w, lt); }
+        self.set(i, state::H_ALERT, 60);
+        self.h_alert(w);
+    }
+
+    fn h_evac(&mut self, w: u32) {
+        if self.h_guard(w) { return; }
+        let (i, step, _) = unpack(w);
+        let lt = self.lt(i);
+        if self.live.gate_of[lt] != 255 {
+            self.a.flags[i] |= flag::EXITED;
+            self.a.gate[i] = self.live.gate_of[lt];
+            return;
+        }
+        let d = self.live.evac.dir[lt];
+        if d != NONE { self.follow(i, d, 0.2); }
+        self.mv(i, self.p.evac_speed, step, false, None);
+    }
+
+    // ------------------------------------------------------------ zombie states
+
+    /// Guard shared by zombie states: CHASE if a healthy human is in sight. The grid query
+    /// only runs when the hunt field says humans were nearby (`zombie_gate`).
+    #[inline]
+    fn z_guard(&mut self, w: u32) -> bool {
+        let (i, step, _) = unpack(w);
+        let lt = self.lt(i);
+        if self.live.gate_of[lt] != 255 && self.rng.f32() < self.p.zombie_exit_chance * step {
+            self.a.flags[i] |= flag::EXITED;
+            self.a.gate[i] = self.live.gate_of[lt];
+            return true;
+        }
+        if self.p.zombie_gate && self.live.hunt.dist[lt] > HUNT_GATE { return false; }
+        if let Some(h) = self.nearest(i, HUMAN) {
+            self.set(i, state::Z_CHASE, 0);
+            self.chase(w, h);
+            return true;
+        }
+        false
+    }
+
+    fn chase(&mut self, w: u32, (j, d2): (usize, f32)) {
+        let (i, step, full) = unpack(w);
+        let a = &mut *self.a;
+        let (dx, dy) = (a.x[j] - a.x[i], a.y[j] - a.y[i]);
+        a.heading[i] = dy.atan2(dx);
+        if d2.sqrt() < self.p.bite_range && a.cool[i] == 0 {
+            a.kind[j] = INFECTED;
+            a.timer[j] = self.p.turn_min + self.rng.below(self.p.turn_span as u32) as u16;
+            a.hit[j] = 12;
+            a.cool[i] = 30;
+            if a.behavior[j] == state::H_EVAC { a.behavior[j] = state::H_ALERT; a.state_t[j] = 90; }
+            if full && self.rng.f32() < 0.5 { let (bx, by) = (a.x[j], a.y[j]); self.live.splat(self.rng, bx, by, 1.5); }
+        }
+        self.mv(i, self.p.zombie_chase, step, true, Some((dx, dy)));
+    }
+
+    fn flare_near(&self, i: usize) -> Option<(f32, f32)> {
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        self.flares.iter().find(|f| (f.x - x).powi(2) + (f.y - y).powi(2) < 240.0 * 240.0).map(|f| (f.x, f.y))
+    }
+
+    fn z_wander(&mut self, w: u32) {
+        if self.z_guard(w) { return; }
+        let (i, step, _) = unpack(w);
+        if self.flare_near(i).is_some() { self.set(i, state::Z_LURED, 0); return self.z_lured(w); }
+        let lt = self.lt(i);
+        if self.live.hunt.dir[lt] != NONE { self.set(i, state::Z_HUNT, 0); return self.z_hunt(w); }
+        self.a.heading[i] += (self.rng.f32() - 0.5) * 0.5;
+        self.mv(i, self.p.zombie_wander, step, false, None);
+    }
+
+    fn z_hunt(&mut self, w: u32) {
+        if self.z_guard(w) { return; }
+        let (i, step, _) = unpack(w);
+        if self.flare_near(i).is_some() { self.set(i, state::Z_LURED, 0); return self.z_lured(w); }
+        let lt = self.lt(i);
+        let d = self.live.hunt.dir[lt];
+        if d == NONE {
+            self.set(i, state::Z_WANDER, 0);
+            self.a.heading[i] += (self.rng.f32() - 0.5) * 0.5;
+            return self.mv(i, self.p.zombie_wander, step, false, None);
+        }
+        self.follow(i, d, 0.3);
+        self.mv(i, self.p.zombie_hunt, step, false, None);
+    }
+
+    fn z_lured(&mut self, w: u32) {
+        if self.z_guard(w) { return; }
+        let (i, step, _) = unpack(w);
+        let Some((fx, fy)) = self.flare_near(i) else {
+            self.set(i, state::Z_HUNT, 0);
+            return self.z_hunt(w);
+        };
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        self.a.heading[i] = (fy - y).atan2(fx - x) + (self.rng.f32() - 0.5) * 0.4;
+        self.mv(i, self.p.zombie_hunt, step, false, None);
+    }
+
+    fn z_chase(&mut self, w: u32) {
+        let (i, _, _) = unpack(w);
+        if let Some(h) = self.nearest(i, HUMAN) { return self.chase(w, h); }
+        self.set(i, state::Z_HUNT, 0);
+        self.z_hunt(w);
     }
 }
 

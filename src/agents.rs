@@ -16,6 +16,24 @@ pub mod flag {
 
 pub const POOL: usize = 1 << 17; // 131,072
 
+/// Behaviour FSM states. Lifecycle (`kind`) is a separate, coarser FSM:
+/// HUMAN → INFECTED → ZOMBIE, with DEAD / EXITED as terminal flags.
+/// Humans and infected use the H_* states; zombies use the Z_* states.
+pub mod state {
+    pub const H_IDLE: u8 = 0;
+    pub const H_WANDER: u8 = 1;
+    pub const H_ALERT: u8 = 2;
+    pub const H_FLEE: u8 = 3;
+    pub const H_AVOID: u8 = 4;
+    pub const H_EVAC: u8 = 5;
+    pub const Z_WANDER: u8 = 6;
+    pub const Z_HUNT: u8 = 7;
+    pub const Z_LURED: u8 = 8;
+    pub const Z_CHASE: u8 = 9;
+    pub const COUNT: usize = 10;
+    pub const NAMES: [&str; COUNT] = ["IDLE", "WANDER", "ALERT", "FLEE", "AVOID", "EVAC", "Z-WANDER", "HUNT", "LURED", "CHASE"];
+}
+
 #[derive(Default)]
 pub struct Agents {
     pub x: Vec<f32>,
@@ -28,7 +46,10 @@ pub struct Agents {
     pub flags: Vec<u8>,
     /// Infection countdown in ticks (infected only).
     pub timer: Vec<u16>,
-    pub panic: Vec<u8>,
+    /// Behaviour FSM state (see [`state`]).
+    pub behavior: Vec<u8>,
+    /// Ticks left in timed states (IDLE / WANDER / ALERT).
+    pub state_t: Vec<u8>,
     pub cool: Vec<u8>,
     pub ammo: Vec<u8>,
     pub facing: Vec<u8>,
@@ -45,7 +66,7 @@ macro_rules! each_field {
     ($s:ident, $m:ident $(, $a:expr)*) => {
         $s.x.$m($($a),*); $s.y.$m($($a),*); $s.px.$m($($a),*); $s.py.$m($($a),*);
         $s.heading.$m($($a),*); $s.kind.$m($($a),*); $s.flags.$m($($a),*); $s.timer.$m($($a),*);
-        $s.panic.$m($($a),*); $s.cool.$m($($a),*); $s.ammo.$m($($a),*); $s.facing.$m($($a),*);
+        $s.behavior.$m($($a),*); $s.state_t.$m($($a),*); $s.cool.$m($($a),*); $s.ammo.$m($($a),*); $s.facing.$m($($a),*);
         $s.phase.$m($($a),*); $s.flash.$m($($a),*); $s.hit.$m($($a),*); $s.gate.$m($($a),*);
     };
 }
@@ -66,12 +87,20 @@ impl Agents {
         let i = self.len() as u32;
         self.x.push(x); self.y.push(y); self.px.push(x); self.py.push(y);
         self.heading.push(heading); self.kind.push(kind); self.flags.push(flags); self.timer.push(timer);
-        self.panic.push(0); self.cool.push(0); self.ammo.push(if flags & flag::ARMED != 0 { 6 } else { 0 });
+        self.behavior.push(if kind == ZOMBIE { state::Z_WANDER } else { state::H_WANDER });
+        self.state_t.push(phase); self.cool.push(0); self.ammo.push(if flags & flag::ARMED != 0 { 6 } else { 0 });
         self.facing.push(phase & 3); self.phase.push(phase); self.flash.push(0); self.hit.push(0); self.gate.push(255);
         i
     }
 
     pub fn swap_remove(&mut self, i: usize) { each_field!(self, swap_remove, i); }
+
+    /// Agents per behaviour state.
+    pub fn state_histogram(&self) -> [usize; state::COUNT] {
+        let mut h = [0; state::COUNT];
+        for &b in &self.behavior { h[b as usize] += 1; }
+        h
+    }
 
     /// Remove every agent flagged DEAD or EXITED. Calls `on_exit(gate, kind)` for leavers.
     pub fn compact(&mut self, mut on_exit: impl FnMut(u8, u8)) -> usize {

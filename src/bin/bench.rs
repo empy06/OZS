@@ -33,6 +33,7 @@ fn main() {
 
     let ticks: usize = arg(&args, "--ticks").and_then(|s| s.parse().ok()).unwrap_or(1800);
     sim.lod_enabled = !args.iter().any(|a| a == "--no-lod");
+    sim.params.zombie_gate = !args.iter().any(|a| a == "--no-zombie-gate");
     let (cx, cy) = sim.world.cities[0].center_units();
     let cam = Camera { cx, cy, zoom: 3.0 };
     sim.set_view(Some(cam.view_rect(FW, FH)));
@@ -40,6 +41,7 @@ fn main() {
     let mut totals = Vec::with_capacity(ticks);
     let mut sums = [0.0f64; 5];
     let mut processed = 0usize;
+    let mut window = 0.0f64;
     let wall = Instant::now();
     for k in 0..ticks {
         sim.step();
@@ -51,10 +53,21 @@ fn main() {
         sums[3] += tm.separation;
         sums[4] += tm.slow;
         processed += tm.processed;
+        window += tm.total;
+        if (k + 1) % 1800 == 0 {
+            println!("window t+{:>3}s..{:>3}s  mean tick {:.3} ms  zombies live {}", (k + 1 - 1800) / 30, (k + 1) / 30, window / 1800.0,
+                sim.agents.kind.iter().filter(|&&k| k == 2).count());
+            window = 0.0;
+        }
         if (k + 1) % 600 == 0 {
             let c = sim.city_totals();
             let line: Vec<String> = sim.world.cities.iter().zip(&c).map(|(ct, t)| format!("{} {:.0}/{:.0}/{:.0}", ct.name, t.0, t.1, t.2)).collect();
             println!("t+{:>3}s  live {:>6}  {}  transit {:?}", (k + 1) / 30, sim.agents.len(), line.join("  "), sim.graph.in_transit());
+            if args.iter().any(|a| a == "--states") {
+                let h = sim.agents.state_histogram();
+                let s: Vec<String> = outbreak::agents::state::NAMES.iter().zip(h).filter(|(_, n)| *n > 0).map(|(n, c)| format!("{n} {c}")).collect();
+                println!("         states: {}", s.join(", "));
+            }
         }
     }
     let secs = wall.elapsed().as_secs_f64();
@@ -64,6 +77,18 @@ fn main() {
     println!("\nLOD {}  ·  {} ticks in {:.2} s  ({:.0} ticks/s, {:.1}x real time at 30 Hz)", if sim.lod_enabled { "on" } else { "off" }, ticks, secs, n / secs, n / secs / 30.0);
     println!("tick ms: mean {:.3}  p50 {:.3}  p99 {:.3}  max {:.3}", totals.iter().sum::<f64>() / n, pct(0.5), pct(0.99), pct(1.0));
     println!("per system (mean ms): grid {:.3}  fields {:.3}  agents {:.3}  separation {:.3}  slow {:.3}", sums[0] / n, sums[1] / n, sums[2] / n, sums[3] / n, sums[4] / n);
+    if args.iter().any(|a| a == "--crowd") {
+        let g = &sim.live.grid;
+        let (mut tot, mut n) = (0usize, 0usize);
+        for k in 0..sim.agents.len() {
+            if sim.agents.kind[k] != 2 { continue; }
+            let mut c = 0;
+            g.for_neighbors(sim.agents.x[k], sim.agents.y[k], |_| c += 1);
+            tot += c;
+            n += 1;
+        }
+        println!("crowding: zombies see {:.1} agents per 3x3 grid query on average", tot as f64 / n.max(1) as f64);
+    }
     println!("agents updated per tick: {:.0} of {} live", processed as f64 / n, sim.agents.len());
 
     if let Some(dir) = arg(&args, "--shots") {
@@ -115,7 +140,7 @@ fn ease(t: f32) -> f32 { let t = t.clamp(0.0, 1.0); t * t * (3.0 - 2.0 * t) }
 fn video(sim: &mut Sim, path: &str) {
     let mut ff = std::process::Command::new("ffmpeg")
         .args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", &format!("{FW}x{FH}"), "-r", "30", "-i", "-",
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p", "-movflags", "+faststart", path])
+            "-c:v", "libx264", "-preset", "veryfast", "-tune", "animation", "-crf", "27", "-pix_fmt", "yuv420p", "-movflags", "+faststart", path])
         .stdin(std::process::Stdio::piped())
         .spawn()
         .expect("ffmpeg on PATH");
@@ -129,7 +154,9 @@ fn video(sim: &mut Sim, path: &str) {
     let hgate = sim.world.cities[1].gates[0].center; // Harbor's west gate (from Metro)
     let harbor_street = (hgate.0 + 120.0, hgate.1);
     // (seconds, ticks per frame)
-    let segs: [(f32, u32); 6] = [(9.0, 1), (7.0, 2), (12.0, 10), (6.0, 2), (8.0, 1), (4.0, 1)];
+    // Pre-roll 90 s so the outbreak front is on screen from the first frame.
+    for _ in 0..2700 { sim.step(); }
+    let segs: [(f32, u32); 6] = [(9.0, 1), (7.0, 2), (12.0, 14), (6.0, 2), (8.0, 1), (5.0, 1)];
     let total: f32 = segs.iter().map(|s| s.0).sum();
     let frames = (total * 30.0) as usize;
     let mut t_render = 0.0;
