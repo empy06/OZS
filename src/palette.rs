@@ -20,7 +20,9 @@ pub mod slot {
     pub const CIVIC: u8 = 14;
     /// Grass: parks and yards.
     pub const PARK: u8 = 15;
-    pub const COUNT: usize = 16;
+    /// Armed humans (police, checkpoint guards, armed survivors). Civilians use HUMAN_BODY.
+    pub const COP_BODY: u8 = 16;
+    pub const COUNT: usize = 17;
 }
 
 pub struct Palette {
@@ -36,10 +38,10 @@ pub const URBAN_TRIAGE: Palette = Palette {
         0xa9a492, // land
         0xc9c5b9, // asphalt
         0xdedad0, // sidewalk
-        0xd3cfc4, // floor
+        0xdedad0, // floor (shares the sidewalk colour, freeing one for armed humans)
         0x46484d, // wall
         0x6b6a66, // barricade
-        0x3b82f6, // human body
+        0xa21caf, // civilian body (plum)
         0xffffff, // human head
         0x4d7c0f, // zombie body
         0xa3e635, // zombie claw
@@ -48,6 +50,7 @@ pub const URBAN_TRIAGE: Palette = Palette {
         0xffffff, // flash
         0xc4cad0, // civic floor
         0xb3b08c, // park / yard
+        0x3b82f6, // armed human body (police blue)
     ],
 };
 
@@ -56,7 +59,7 @@ const T: [u32; 4] = [0xf2efe6, 0xa8a395, 0x5a5750, 0x1c1b19]; // lightest → da
 /// 2-bit: ground light, structure dark, humans lightest, zombies darkest.
 pub const TWO_BIT: Palette = Palette {
     name: "2-BIT",
-    rgb: [T[1], T[1], T[1], T[1], T[1], T[2], T[2], T[0], T[0], T[3], T[3], T[3], T[0], T[0], T[1], T[1]],
+    rgb: [T[1], T[1], T[1], T[1], T[1], T[2], T[2], T[0], T[0], T[3], T[3], T[3], T[0], T[0], T[1], T[1], T[0]],
 };
 
 pub const PALETTES: [&Palette; 2] = [&URBAN_TRIAGE, &TWO_BIT];
@@ -77,8 +80,8 @@ pub fn with_night(p: usize, night: f32) -> [u32; slot::COUNT] {
     if night <= 0.0 { return base; }
     if p == 1 {
         if night < 0.5 { return base; }
-        //            empty land  asph  side  floor wall  barr  hbody hhead zbody zclaw blood flare flash civic park
-        let map = [2usize, 2, 2, 2, 2, 3, 3, 0, 0, 1, 1, 3, 0, 0, 2, 2];
+        //            empty land  asph  side  floor wall  barr  hbody hhead zbody zclaw blood flare flash civic park  cop
+        let map = [2usize, 2, 2, 2, 2, 3, 3, 0, 0, 1, 1, 3, 0, 0, 2, 2, 0];
         let mut out = base;
         for (k, m) in map.iter().enumerate() { out[k] = T[*m]; }
         return out;
@@ -89,7 +92,7 @@ pub fn with_night(p: usize, night: f32) -> [u32; slot::COUNT] {
         let t = match k as u8 {
             slot::LAND | slot::ASPHALT | slot::SIDEWALK | slot::FLOOR | slot::CIVIC | slot::PARK => 0.7,
             slot::WALL | slot::BARRICADE => 0.6,
-            slot::HUMAN_BODY | slot::ZOMBIE_BODY => 0.3,
+            slot::HUMAN_BODY | slot::COP_BODY | slot::ZOMBIE_BODY => 0.3,
             slot::HUMAN_HEAD => 0.15,
             _ => 0.0,
         };

@@ -51,6 +51,10 @@ impl Grid {
         }
     }
 
+    /// Cell index of agent `i` as of the last rebuild.
+    #[inline]
+    pub fn cell_index(&self, i: usize) -> usize { self.cell_of[i] as usize }
+
     #[inline]
     pub fn cell(&self, cx: usize, cy: usize) -> &[u32] {
         let c = cy * self.cw + cx;

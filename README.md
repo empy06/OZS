@@ -127,7 +127,35 @@ night ──► WANDER / IDLE outdoors ──► SHELTER (shelter field to the n
 - **Day and night.** A full day lasts 4 minutes at 1× and starts at 08:00; night runs about 21:00–05:30. At night zombies move 25% faster, noise carries 50% further, and people notice zombies later.
 - **The night palette** is a slot transform. In 4-bit, terrain sinks into blue-black while claws, blood, flares and flashes stay full strength. In 2-bit it's a straight remap of the four tones (ground goes dark, zombies go light).
 
+## Crowd physics
+
+Each tick runs: spatial grid → flow fields → **danger grid** (perception) → state handlers (steering) → **separation** → compaction.
+
+- **Positional separation, on-screen.** Jacobi position-based push-out: each agent gathers up to 8 overlapping neighbours (contact at 3 units) and moves its share of each overlap along the pair normal, plus a 25% right-hand tangential slide so head-on crowds pass instead of deadlocking. Corrections are collected first and applied after, through wall-sliding moves, so it's deterministic and can't tunnel (at most 1 unit per pass). A second pass runs only for agents still overlapping by more than 0.6 units. Feeding pairs are pinned; Brutes count triple.
+- **Off-screen hordes.** Zombies may not step into a grid cell already holding 20 agents (`JAM_CAP`): they wait and turn. A zombie in a cell over 14 (`DISPERSE_CAP`) steps away from the cell centre on its LOD tick, or every other tick when the cell is more than twice over. Civilians are exempt: crowding indoors at night or in a holdout is fine, and they get exact separation on-screen.
+- **Danger grid.** 16-unit cells, updated every 4 ticks. Zombies deposit (screamers 4, Brutes 2, others 1, wanderers 0.5), and so do civilians who are actually fleeing or grabbed. It decays and diffuses (5-point blur). Calm and wandering civilians bend their heading down the gradient at full strength; evacuating, rallying and following ones at half; fleeing and stationary ones not at all. Caution gives way at panic level (25), where the flee logic takes over, or in a crowd denser than 24 per grid cell. Calm civilians who wander into danger above 6 turn ALERT, so fear spreads ahead of the horde. A dilated per-cell mask lets calm areas skip the lookups entirely.
+
+| Late game (6 min, seed 1) | Before | After |
+|---|---|---|
+| Busiest grid cell | 5,014 agents | 286 |
+| 99th-percentile cell | 271 | 118 |
+
+`examples/piles.rs` reports the densest cells and what they're doing; `examples/danger_stats.rs` gives the danger levels civilians and zombies experience.
+
+**Colours.** Civilians are plum; armed humans (police, guards, armed survivors) are blue. Building floors now share the sidewalk colour, which freed a palette entry and keeps the 4-bit palette at 16 colours.
+
 ## Benchmarks
+
+**Crowd physics** (interleaved runs, same machine):
+
+| | Before | After |
+|---|---|---|
+| Mean tick, first 2 min | 4.77–4.81 ms | 4.72–4.73 ms |
+| Mean tick, full 6-min outbreak | 5.13 ms | 5.52 ms (+7.5%) |
+| fps at 1× (slowest 1% of frames) | 101–135 | 91–122 |
+| fps at 4× | 57–74 | 52–69 |
+
+The early game breaks even because a new per-cell on-screen table removed a per-agent district calculation from the dispatch pass, which pays for the new work. The late-game cost is the off-screen dispersal, which grows with horde size.
 
 **Frame rate** (`bench --fps`). This mimics the viewer's 60 Hz loop: simulation steps that fall due, plus a full render and HUD, 150 s into the outbreak with about 60k live agents. Measured on the 2-core 2.1 GHz test machine (fps from the slowest 1% of frames):
 

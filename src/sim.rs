@@ -33,7 +33,28 @@ pub const HUNT_GATE: u16 = 10;
 pub const RALLY_CAP: u16 = 200;
 /// Contacts considered per agent per tick in separation, and agents examined per sense
 /// query. Bounds the cost inside packed holdouts and hordes.
-pub const SEP_CONTACTS: u32 = 6;
+pub const SEP_CONTACTS: u32 = 8;
+/// Positional separation: contact distance (units), passes for on-screen districts
+/// (off-screen agents get one pass on their LOD tick), tangential slide share, the most a
+/// pass may move an agent, and the relaxation factor of the Jacobi step.
+pub const SEP_DIST: f32 = 3.0;
+pub const SEP_PASSES: usize = 2;
+pub const SEP_SLIDE: f32 = 0.25;
+pub const SEP_MAX: f32 = 1.0;
+pub const SEP_RELAX: f32 = 0.8;
+/// Off-screen dispersal: agents per 12×12-unit grid cell before they start spreading out
+/// (a cell holds about 16 sprites shoulder to shoulder).
+pub const DISPERSE_CAP: usize = 14;
+/// Nobody steps into a grid cell already holding this many agents: they wait and turn,
+/// so crowds jam and flow around instead of piling into one room.
+pub const JAM_CAP: usize = 20;
+/// Penetration (units) below which an on-screen contact counts as resolved.
+pub const SEP_RESOLVED: f32 = 0.6;
+/// Danger grid cell size (units), update interval (ticks) and per-update decay. Deposits
+/// scale with the interval so the steady state doesn't depend on it.
+pub const DANGER_CELL: f32 = 16.0;
+pub const DANGER_EVERY: u64 = 4;
+pub const DANGER_DECAY: f32 = 0.81;
 pub const SENSE_BUDGET: u32 = 96;
 /// Agents heading for a gate are stopped for inspection within this many tiles of it.
 pub const CHECK_ZONE: u16 = 8;
@@ -103,6 +124,16 @@ pub struct Params {
     pub night_zombie_boost: f32,
     /// Extra noise reach at full night.
     pub night_noise_boost: f32,
+    /// Danger grid: steering strength (0 disables steering and fear contagion), the level
+    /// below which it's ignored, the level at full steering strength, the level at which
+    /// calm civilians turn ALERT, and the panic level above which caution gives way.
+    pub danger_weight: f32,
+    pub danger_min: f32,
+    pub danger_ref: f32,
+    pub danger_alert: f32,
+    pub danger_panic: f32,
+    /// Agents in one grid cell above which a crowd stops picking its way around danger.
+    pub dense_override: usize,
 }
 
 impl Default for Params {
@@ -155,6 +186,12 @@ impl Default for Params {
             day_ticks: 7200,
             night_zombie_boost: 0.25,
             night_noise_boost: 0.5,
+            danger_weight: 1.0,
+            danger_min: 0.05,
+            danger_ref: 2.0,
+            danger_alert: 6.0,
+            danger_panic: 25.0,
+            dense_override: 24,
         }
     }
 }
@@ -208,6 +245,9 @@ pub struct Live {
     pub grid: Grid,
     /// Per district: full-rate (visible) or LOD stride.
     pub full_rate: Vec<bool>,
+    /// The same, per spatial-grid cell: one lookup through the grid index instead of
+    /// computing every agent's district each tick.
+    pub cell_full: Vec<bool>,
     /// The city's tiles, local copy: fortified doors and smashed barricades change it,
     /// and it is written back to the world on dehydrate.
     pub tiles: Vec<u8>,
@@ -225,6 +265,14 @@ pub struct Live {
     pub checkpoints: Vec<Checkpoint>,
     /// Shelter field: descend toward the nearest indoor floor (used at night).
     pub shelter: FlowField,
+    /// Coarse danger grid (DANGER_CELL units per cell), double-buffered: zombies and
+    /// panicking civilians deposit, it decays and diffuses, civilians read the gradient.
+    pub danger: Vec<f32>,
+    danger_b: Vec<f32>,
+    /// 1 where any cell in the 3×3 around it is above `danger_min`: lets calm areas skip
+    /// the bilinear samples entirely.
+    pub(crate) danger_mask: Vec<u8>,
+    pub dw: usize,
 }
 
 impl Live {
@@ -315,6 +363,7 @@ impl Live {
         let mut evac = FlowField::new(s, s);
         evac.build(&walk, gate_tiles, UNREACHED - 1, false);
         let units = s as f32 * TILE;
+        let dw = (units / DANGER_CELL).ceil() as usize;
         Live {
             city: ci,
             ox: c.x,
@@ -329,6 +378,7 @@ impl Live {
             decals: vec![0; (s * 4) * (s * 4)],
             grid: Grid::new(c.x as f32 * TILE, c.y as f32 * TILE, units, units, SENSE),
             full_rate: vec![false; c.districts()],
+            cell_full: vec![false; ((units / SENSE).ceil() as usize).pow(2)],
             tiles,
             bld,
             holdouts,
@@ -339,6 +389,10 @@ impl Live {
             damage: HashMap::new(),
             checkpoints,
             shelter,
+            danger: vec![0.0; dw * dw],
+            danger_b: vec![0.0; dw * dw],
+            danger_mask: vec![0; dw * dw],
+            dw,
         }
     }
 
@@ -355,11 +409,59 @@ impl Live {
         let (tx, ty) = (t % self.s, t / self.s);
         (ty / DISTRICT as usize) * self.dn + tx / DISTRICT as usize
     }
+    /// Recompute `cell_full` from `full_rate` (after the view changes).
+    pub fn refresh_cell_full(&mut self) {
+        let g = &self.grid;
+        let du = DISTRICT as f32 * TILE;
+        let last = self.dn - 1;
+        self.cell_full.resize(g.cw * g.ch, false);
+        for cy in 0..g.ch {
+            let dy = (((cy as f32 + 0.5) * g.cell / du) as usize).min(last);
+            for cx in 0..g.cw {
+                let dx = (((cx as f32 + 0.5) * g.cell / du) as usize).min(last);
+                self.cell_full[cy * g.cw + cx] = self.full_rate[dy * self.dn + dx];
+            }
+        }
+    }
+
     /// Change a tile (fortify / smash) and keep walkability and the rally field in step.
     pub fn set_tile(&mut self, li: usize, t: u8) {
         self.tiles[li] = t;
         self.walk[li] = walkable(t) as u8;
         self.rally_dirty = true;
+    }
+
+    /// Cheap pre-check: could there be any danger around this point?
+    #[inline]
+    pub fn danger_near(&self, x: f32, y: f32) -> bool {
+        let m = self.dw as i32 - 1;
+        let cx = (((x - self.ox as f32 * TILE) / DANGER_CELL) as i32).clamp(0, m) as usize;
+        let cy = (((y - self.oy as f32 * TILE) / DANGER_CELL) as i32).clamp(0, m) as usize;
+        self.danger_mask[cy * self.dw + cx] != 0
+    }
+
+    /// Central-difference gradient of the danger grid at the cell containing a point.
+    #[inline]
+    pub fn danger_grad(&self, x: f32, y: f32) -> (f32, f32) {
+        let m = self.dw as i32 - 1;
+        let cx = (((x - self.ox as f32 * TILE) / DANGER_CELL) as i32).clamp(0, m);
+        let cy = (((y - self.oy as f32 * TILE) / DANGER_CELL) as i32).clamp(0, m);
+        let at = |x: i32, y: i32| self.danger[(y.clamp(0, m) as usize) * self.dw + x.clamp(0, m) as usize];
+        (at(cx + 1, cy) - at(cx - 1, cy), at(cx, cy + 1) - at(cx, cy - 1))
+    }
+
+    /// Bilinear sample of the danger grid at a world point.
+    #[inline]
+    pub fn danger_at(&self, x: f32, y: f32) -> f32 {
+        let fx = (x - self.ox as f32 * TILE) / DANGER_CELL - 0.5;
+        let fy = (y - self.oy as f32 * TILE) / DANGER_CELL - 0.5;
+        let m = self.dw as i32 - 1;
+        let (x0, y0) = (fx.floor() as i32, fy.floor() as i32);
+        let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+        let at = |x: i32, y: i32| self.danger[(y.clamp(0, m) as usize) * self.dw + x.clamp(0, m) as usize];
+        let top = at(x0, y0) + (at(x0 + 1, y0) - at(x0, y0)) * tx;
+        let bot = at(x0, y0 + 1) + (at(x0 + 1, y0 + 1) - at(x0, y0 + 1)) * tx;
+        top + (bot - top) * ty
     }
 
     /// Inside a building, on its floor.
@@ -450,6 +552,7 @@ pub struct Timing {
     pub slow: f64,
     pub total: f64,
     pub processed: usize,
+    pub danger: f64,
 }
 
 pub struct Sim {
@@ -473,6 +576,10 @@ pub struct Sim {
     compact_scratch: Vec<u32>,
     /// Checkpoint guards per city (dormant cities keep the number; the live city has agents).
     pub guards: Vec<f32>,
+    /// Separation scratch, reused every tick: work list and per-agent corrections.
+    sep_list: Vec<u32>,
+    sep_cx: Vec<f32>,
+    sep_cy: Vec<f32>,
     pub events: Vec<Event>,
     pub timing: Timing,
     /// When false every district runs at full rate (for comparison benchmarks).
@@ -529,6 +636,9 @@ impl Sim {
             pending_events: Vec::new(),
             compact_scratch: Vec::new(),
             guards: Vec::new(),
+            sep_list: Vec::with_capacity(POOL),
+            sep_cx: Vec::with_capacity(POOL),
+            sep_cy: Vec::with_capacity(POOL),
             events: Vec::new(),
             timing: Timing::default(),
             lod_enabled: true,
@@ -701,6 +811,11 @@ impl Sim {
     /// Mark districts touched by the view rect (plus a margin) as full rate.
     /// `None` (zoomed out) puts every district on the LOD stride.
     pub fn set_view(&mut self, rect: Option<(f32, f32, f32, f32)>) {
+        self.mark_view(rect);
+        self.live.refresh_cell_full();
+    }
+
+    fn mark_view(&mut self, rect: Option<(f32, f32, f32, f32)>) {
         let dn = self.live.dn;
         if !self.lod_enabled {
             self.live.full_rate.fill(true);
@@ -759,6 +874,10 @@ impl Sim {
         let t = Instant::now();
         self.update_fields();
         self.timing.fields = ms(t);
+
+        let t = Instant::now();
+        self.update_danger();
+        self.timing.danger = ms(t);
 
         let t = Instant::now();
         self.timing.processed = self.update_agents();
@@ -836,7 +955,7 @@ impl Sim {
         for l in lists.iter_mut() { l.clear(); }
         for i in 0..a.len() {
             if a.flags[i] & (flag::DEAD | flag::EXITED) != 0 { continue; }
-            let full = live.full_rate[live.district(a.x[i], a.y[i])];
+            let full = live.cell_full[live.grid.cell_index(i)];
             if !full && (tick as u32).wrapping_add(a.phase[i] as u32) % LOD_STRIDE != 0 { continue; }
             let st = if full { 1 } else { LOD_STRIDE as u8 };
             a.flash[i] = a.flash[i].saturating_sub(st);
@@ -938,33 +1057,196 @@ impl Sim {
         self.pending_noise = noises;
     }
 
-    /// Soft separation, full-rate districts only (it only matters where sprites are visible).
-    fn separation(&mut self) {
+    /// Coarse danger grid, every DANGER_EVERY ticks: decay + 5-point diffusion into the back
+    /// buffer, then deposits (zombies by state, civilians who are actually fleeing), swap.
+    /// Only civilians who have seen a threat deposit, so fear spreads without feeding on
+    /// itself.
+    fn update_danger(&mut self) {
+        if self.tick % DANGER_EVERY != 0 { return; }
         let Sim { agents: a, live, .. } = self;
-        let r2 = SEP_RADIUS * SEP_RADIUS;
-        for i in 0..a.len() {
-            let (x, y) = (a.x[i], a.y[i]);
-            if !live.full_rate[live.district(x, y)] { continue; }
-            // A feeding zombie and its victim are pinned together.
-            if matches!(a.behavior[i], state::H_GRABBED | state::Z_FEED) { continue; }
-            let (mut px, mut py) = (0.0f32, 0.0f32);
-            let mut contacts = 0;
-            live.grid.for_within(x, y, SEP_RADIUS, |j| {
-                let j = j as usize;
-                if j == i { return true; }
-                let (dx, dy) = (x - a.x[j], y - a.y[j]);
-                let d2 = dx * dx + dy * dy;
-                if d2 < r2 && d2 > 1e-4 {
-                    let d = d2.sqrt();
-                    let k = (SEP_RADIUS - d) * 0.15 / d;
-                    px += dx * k;
-                    py += dy * k;
-                    contacts += 1;
+        let w = live.dw;
+        {
+            let (d, b) = (&live.danger, &mut live.danger_b);
+            for y in 0..w {
+                for x in 0..w {
+                    let c = y * w + x;
+                    let v = d[c];
+                    let l = if x > 0 { d[c - 1] } else { v };
+                    let r = if x + 1 < w { d[c + 1] } else { v };
+                    let u = if y > 0 { d[c - w] } else { v };
+                    let dn = if y + 1 < w { d[c + w] } else { v };
+                    b[c] = (v * 0.6 + (l + r + u + dn) * 0.1) * DANGER_DECAY;
                 }
-                contacts < SEP_CONTACTS
-            });
-            if px != 0.0 || py != 0.0 {
-                live.try_move(&mut a.x[i], &mut a.y[i], px, py);
+            }
+        }
+        let (ox, oy) = (live.ox as f32 * TILE, live.oy as f32 * TILE);
+        let inv = 1.0 / DANGER_CELL;
+        let m = w as i32 - 1;
+        for k in 0..a.len() {
+            let amount = match (a.kind[k], a.behavior[k]) {
+                (ZOMBIE, state::Z_SCREAM) => 4.0,
+                (ZOMBIE, _) if a.variant[k] == variant::BRUTE => 2.0,
+                (ZOMBIE, state::Z_WANDER) => 0.5,
+                (ZOMBIE, _) => 1.0,
+                (_, state::H_FLEE | state::H_AVOID | state::H_GRABBED) => 0.4,
+                _ => 0.0,
+            };
+            if amount == 0.0 { continue; }
+            let amount = amount * (DANGER_EVERY as f32 * 0.5);
+            let cx = (((a.x[k] - ox) * inv) as i32).clamp(0, m) as usize;
+            let cy = (((a.y[k] - oy) * inv) as i32).clamp(0, m) as usize;
+            live.danger_b[cy * w + cx] += amount;
+        }
+        std::mem::swap(&mut live.danger, &mut live.danger_b);
+        // Mask = cells above danger_min, dilated by one cell: a horizontal pass into the
+        // back buffer (reused as scratch), then a vertical pass.
+        let th = self.params.danger_min;
+        let (d, row, mask) = (&live.danger, &mut live.danger_b, &mut live.danger_mask);
+        for y in 0..w {
+            for x in 0..w {
+                let c = y * w + x;
+                let hot = d[c] > th || (x > 0 && d[c - 1] > th) || (x + 1 < w && d[c + 1] > th);
+                row[c] = hot as u8 as f32;
+            }
+        }
+        for y in 0..w {
+            for x in 0..w {
+                let c = y * w + x;
+                mask[c] = (row[c] > 0.0 || (y > 0 && row[c - w] > 0.0) || (y + 1 < w && row[c + w] > 0.0)) as u8;
+            }
+        }
+    }
+
+    /// Crowd separation, two tiers:
+    ///
+    /// - **On-screen** (full-rate districts): positional separation, Jacobi style. Each
+    ///   agent gathers up to SEP_CONTACTS overlapping neighbours from the grid and moves
+    ///   its share of each penetration along the pair normal plus a small right-hand
+    ///   tangential slide, so head-on crowds flow past each other instead of deadlocking.
+    ///   Corrections are collected first and applied after the pass through wall-sliding
+    ///   moves (deterministic, at most SEP_MAX units per pass, no tunnelling). A second
+    ///   pass runs only for agents that still had contacts in the first.
+    /// - **Off-screen** (LOD stride), zombies only: density dispersal. On its LOD tick a
+    ///   zombie reads its grid cell's head count; above DISPERSE_CAP it steps away from the
+    ///   cell centre (every other tick if the cell is more than twice over). O(1) per
+    ///   agent. With the jam rule in `Ctx::mv` it stops hordes collapsing onto a point.
+    ///
+    /// Feeding zombies and their victims are pinned (infinite mass: they push, they
+    /// aren't pushed); Brutes count triple.
+    fn separation(&mut self) {
+        let tick = self.tick;
+        let Sim { agents: a, live, sep_list, sep_cx, sep_cy, .. } = self;
+        let n = a.len();
+        let g = &live.grid;
+        sep_list.clear();
+        let pinned = |k: usize| matches!(a.behavior[k], state::H_GRABBED | state::Z_FEED);
+        let inv_mass = |k: usize| -> f32 {
+            if pinned(k) { 0.0 } else if a.kind[k] == ZOMBIE && a.variant[k] == variant::BRUTE { 1.0 / 3.0 } else { 1.0 }
+        };
+        // Walk the grid by cell: on-screen cells feed the positional work list; off-screen
+        // cells only matter when crowded past DISPERSE_CAP, and then only the agents on
+        // their LOD tick step away from the cell centre (applied in place: the counts come
+        // from the grid built at the start of the tick, so the order doesn't matter).
+        for cy in 0..g.ch {
+            for cx in 0..g.cw {
+                let cell = g.cell(cx, cy);
+                if cell.is_empty() { continue; }
+                let full = live.cell_full[cy * g.cw + cx];
+                if !full && cell.len() <= DISPERSE_CAP { continue; }
+                let (mx, my) = (g.ox + (cx as f32 + 0.5) * g.cell, g.oy + (cy as f32 + 0.5) * g.cell);
+                let k = ((cell.len().saturating_sub(DISPERSE_CAP)) as f32 * 0.25).min(SEP_MAX * LOD_STRIDE as f32);
+                // Badly overfull cells (a horde that arrived all at once) disperse every tick.
+                let urgent = cell.len() > 2 * DISPERSE_CAP && tick % 2 == 0;
+                for &i in cell {
+                    let i = i as usize;
+                    if i >= n || a.flags[i] & (flag::DEAD | flag::EXITED) != 0 || pinned(i) { continue; }
+                    if full {
+                        sep_list.push(i as u32);
+                        continue;
+                    }
+                    // Off-screen dispersal is for hordes. Civilians crowding indoors at night
+                    // or in a holdout stay put (they get exact separation on-screen).
+                    if a.kind[i] != ZOMBIE { continue; }
+                    let lod_tick = (tick as u32).wrapping_add(a.phase[i] as u32) % LOD_STRIDE == 0;
+                    if !lod_tick && !urgent { continue; }
+                    let k = if lod_tick { k } else { k.min(SEP_MAX) };
+                    let (dx, dy) = (a.x[i] - mx, a.y[i] - my);
+                    let d = (dx * dx + dy * dy).sqrt();
+                    let (ux, uy) = if d > 0.1 {
+                        (dx / d, dy / d)
+                    } else {
+                        let ang = a.phase[i] as f32 * (std::f32::consts::TAU / 256.0);
+                        (ang.cos(), ang.sin())
+                    };
+                    live.try_move(&mut a.x[i], &mut a.y[i], ux * k, uy * k);
+                }
+            }
+        }
+        // Correction buffers stay all-zero between uses (entries are reset after applying),
+        // so they only ever grow, never get cleared.
+        if sep_cx.len() < n {
+            sep_cx.resize(n, 0.0);
+            sep_cy.resize(n, 0.0);
+        }
+        let d2max = SEP_DIST * SEP_DIST;
+        for _pass in 0..SEP_PASSES {
+            if sep_list.is_empty() { break; }
+            let mut touched = 0;
+            for w in 0..sep_list.len() {
+                let i = sep_list[w] as usize;
+                let (x, y) = (a.x[i], a.y[i]);
+                let wi = inv_mass(i);
+                let (mut cx, mut cy) = (0.0f32, 0.0f32);
+                let mut contacts = 0;
+                let mut deepest = 0.0f32;
+                g.for_within(x, y, SEP_DIST, |j| {
+                    let j = j as usize;
+                    if j == i || j >= n || a.flags[j] & (flag::DEAD | flag::EXITED) != 0 { return true; }
+                    let (dx, dy) = (x - a.x[j], y - a.y[j]);
+                    let d2 = dx * dx + dy * dy;
+                    if d2 >= d2max { return true; }
+                    let (nx, ny, d) = if d2 > 1e-6 {
+                        let d = d2.sqrt();
+                        (dx / d, dy / d, d)
+                    } else {
+                        // Coincident: split along a deterministic direction per pair.
+                        let ang = i.min(j) as f32 * 2.399_963 + if i < j { 0.0 } else { std::f32::consts::PI };
+                        (ang.cos(), ang.sin(), 0.0)
+                    };
+                    let wj = inv_mass(j);
+                    deepest = deepest.max(SEP_DIST - d);
+                    let k = (SEP_DIST - d) * SEP_RELAX * wi / (wi + wj);
+                    cx += (nx - ny * SEP_SLIDE) * k;
+                    cy += (ny + nx * SEP_SLIDE) * k;
+                    contacts += 1;
+                    contacts < SEP_CONTACTS
+                });
+                if contacts > 0 {
+                    sep_cx[i] = cx;
+                    sep_cy[i] = cy;
+                    // Only real overlaps (not grazing contacts) earn a second pass.
+                    if deepest > SEP_RESOLVED {
+                        sep_list[touched] = i as u32;
+                        touched += 1;
+                    } else {
+                        live.try_move(&mut a.x[i], &mut a.y[i], cx.clamp(-SEP_MAX, SEP_MAX), cy.clamp(-SEP_MAX, SEP_MAX));
+                        sep_cx[i] = 0.0;
+                        sep_cy[i] = 0.0;
+                    }
+                }
+            }
+            sep_list.truncate(touched);
+            for &i in sep_list.iter() {
+                let i = i as usize;
+                let (mut cx, mut cy) = (sep_cx[i], sep_cy[i]);
+                let m = (cx * cx + cy * cy).sqrt();
+                if m > SEP_MAX {
+                    cx *= SEP_MAX / m;
+                    cy *= SEP_MAX / m;
+                }
+                live.try_move(&mut a.x[i], &mut a.y[i], cx, cy);
+                sep_cx[i] = 0.0;
+                sep_cy[i] = 0.0;
             }
         }
     }
@@ -1143,6 +1425,7 @@ impl Ctx<'_> {
     /// fortified door switches to BASH.
     #[inline]
     fn mv(&mut self, i: usize, speed: f32, step: f32, fast: bool, look: Option<(f32, f32)>) -> u8 {
+        if speed > 0.0 && self.a.kind[i] != ZOMBIE && self.p.danger_weight > 0.0 { self.steer_around_danger(i); }
         let a = &mut *self.a;
         let brute = a.kind[i] == ZOMBIE && a.variant[i] == variant::BRUTE;
         let speed = if brute { speed * 0.8 } else { speed };
@@ -1150,7 +1433,15 @@ impl Ctx<'_> {
         let mut blocked = 0;
         if speed > 0.0 {
             let (dx, dy) = (a.heading[i].cos() * speed * step, a.heading[i].sin() * speed * step);
-            blocked = self.live.try_move(&mut a.x[i], &mut a.y[i], dx, dy);
+            // Jam (zombies): don't walk into a full cell (counts from this tick's grid).
+            // Hordes pile up; civilian crowds are already bounded by holdout capacity.
+            let jammed = a.kind[i] == ZOMBIE && {
+                let g = &self.live.grid;
+                let here = g.cell_xy(a.x[i], a.y[i]);
+                let there = g.cell_xy(a.x[i] + dx, a.y[i] + dy);
+                here != there && g.cell(there.0, there.1).len() >= JAM_CAP
+            };
+            blocked = if jammed { 3 } else { self.live.try_move(&mut a.x[i], &mut a.y[i], dx, dy) };
             match blocked {
                 3 => a.heading[i] = self.rng.angle(),
                 b => {
@@ -1206,6 +1497,38 @@ impl Ctx<'_> {
         let a = &*self.a;
         a.flags[i] & flag::ARMED != 0 && a.ammo[i] > 0 && a.cool[i] == 0 && a.kind[i] == HUMAN
             && d2 > 16.0 && d2 < self.p.shoot_range * self.p.shoot_range
+    }
+
+    /// Bend a civilian's heading down the danger gradient. Calm and wandering states get the
+    /// full weight, goal-directed ones (evacuating, rallying, following) half, fleeing and
+    /// stationary ones none. Caution gives way when danger is at panic level (the flee
+    /// logic owns that) or the local crowd is too dense to pick a way through.
+    #[inline]
+    fn steer_around_danger(&mut self, i: usize) {
+        let wb = match self.a.behavior[i] {
+            state::H_WANDER | state::H_ALERT | state::H_IDLE => 1.0,
+            state::H_EVAC | state::H_RALLY | state::H_SHELTER | state::H_CONCEAL | state::H_LEAD | state::H_FOLLOW => 0.5,
+            _ => return,
+        };
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        if !self.live.danger_near(x, y) { return; }
+        let d0 = self.live.danger_at(x, y);
+        if d0 < self.p.danger_min || d0 > self.p.danger_panic { return; }
+        let (gx0, gy0) = self.live.grid.cell_xy(x, y);
+        if self.live.grid.cell(gx0, gy0).len() > self.p.dense_override { return; }
+        let (gx, gy) = self.live.danger_grad(x, y);
+        let gm = (gx * gx + gy * gy).sqrt();
+        if gm < 1e-4 { return; }
+        let k = wb * self.p.danger_weight * (d0 / self.p.danger_ref).min(1.0);
+        let (hx, hy) = (self.a.heading[i].cos(), self.a.heading[i].sin());
+        self.a.heading[i] = (hy - gy / gm * k).atan2(hx - gx / gm * k);
+    }
+
+    /// Calm civilians who wander into a strong danger gradient get nervous (fear contagion).
+    #[inline]
+    fn uneasy(&mut self, i: usize) -> bool {
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        self.p.danger_weight > 0.0 && self.live.danger_near(x, y) && self.live.danger_at(x, y) > self.p.danger_alert
     }
 
     #[inline]
@@ -1265,6 +1588,10 @@ impl Ctx<'_> {
     fn h_idle(&mut self, w: u32) {
         if self.h_guard(w) { return; }
         let (i, step, _) = unpack(w);
+        if self.uneasy(i) {
+            self.set(i, state::H_ALERT, 90);
+            return self.h_alert(w);
+        }
         if self.tick_timer(i, step) {
             // Stay in for the night.
             if self.night > 0.5 && self.live.indoor(self.lt(i)) { self.a.state_t[i] = 255; return; }
@@ -1276,6 +1603,10 @@ impl Ctx<'_> {
     fn h_wander(&mut self, w: u32) {
         if self.h_guard(w) { return; }
         let (i, step, _) = unpack(w);
+        if self.uneasy(i) {
+            self.set(i, state::H_ALERT, 90);
+            return self.h_alert(w);
+        }
         if self.night > 0.5 && self.rng.f32() < 0.02 * step {
             if self.live.indoor(self.lt(i)) { return self.set(i, state::H_IDLE, 255); }
             self.set(i, state::H_SHELTER, 0);
@@ -2189,6 +2520,101 @@ mod tests {
         assert!(sim.night() > 0.99);
         for _ in 0..900 { sim.step(); }
         assert!(indoor(&sim) >= 30, "{} of 40 indoors", indoor(&sim));
+    }
+
+    fn min_pair_distance(sim: &Sim, ks: &[usize]) -> f32 {
+        let mut m = f32::MAX;
+        for (n, &i) in ks.iter().enumerate() {
+            for &j in &ks[n + 1..] {
+                m = m.min(((sim.agents.x[i] - sim.agents.x[j]).powi(2) + (sim.agents.y[i] - sim.agents.y[j]).powi(2)).sqrt());
+            }
+        }
+        m
+    }
+
+    #[test]
+    fn separation_resolves_a_pileup_on_and_off_screen() {
+        for lod in [false, true] {
+            let (mut sim, x, y) = lab();
+            sim.lod_enabled = lod;
+            sim.set_view(None); // with LOD on, everything is off-screen (one pass per LOD tick)
+            // Zombies feeding are pinned, so use idle humans on-screen and a wandering horde off-screen.
+            let ks: Vec<usize> = (0..24)
+                .map(|k| {
+                    let kind = if lod { ZOMBIE } else { HUMAN };
+                    let i = sim.agents.push(x, y, kind, 0, 0, 0.0, k as u8) as usize;
+                    sim.agents.behavior[i] = if lod { state::Z_WANDER } else { state::H_IDLE };
+                    sim.agents.state_t[i] = 255;
+                    i
+                })
+                .collect();
+            assert_eq!(min_pair_distance(&sim, &ks), 0.0);
+            for _ in 0..if lod { 160 } else { 40 } { sim.step(); }
+            if lod {
+                // Off-screen dispersal is coarse: it caps density per grid cell.
+                sim.live.grid.rebuild(&sim.agents.x, &sim.agents.y);
+                let g = &sim.live.grid;
+                let worst = (0..g.cw * g.ch).map(|c| (g.start[c + 1] - g.start[c]) as usize).max().unwrap();
+                assert!(worst <= DISPERSE_CAP + 2, "off-screen: {worst} agents still in one cell");
+            } else {
+                let m = min_pair_distance(&sim, &ks);
+                assert!(m > 1.5, "on-screen: closest pair still {m:.2} apart");
+            }
+            for &i in &ks { assert!(sim.live.free(sim.agents.x[i], sim.agents.y[i]), "pushed into a wall"); }
+        }
+    }
+
+    #[test]
+    fn civilians_steer_around_danger() {
+        // Two identical labs; only the danger weight differs.
+        let run = |weight: f32| {
+            let (mut sim, x, y) = lab();
+            sim.params.danger_weight = weight;
+            let (zx, zy) = (x + 40.0, y);
+            let zs: Vec<usize> = (0..12).map(|k| sim.agents.push(zx + (k % 4) as f32 * 3.0, zy + (k / 4) as f32 * 3.0 - 3.0, ZOMBIE, 0, 0, 0.0, k as u8) as usize).collect();
+            let hs: Vec<usize> = (0..30)
+                .map(|k| {
+                    let i = sim.agents.push(x - 40.0 + (k % 10) as f32 * 3.0, y + (k / 10) as f32 * 3.0 - 3.0, HUMAN, 0, 0, 0.0, 40 + k as u8) as usize;
+                    sim.agents.heading[i] = 0.0; // walking toward the horde
+                    i
+                })
+                .collect();
+            let mut alerted = 0;
+            for _ in 0..240 {
+                for &z in &zs { sim.agents.behavior[z] = state::Z_FEED; sim.agents.state_t[z] = 255; } // a static horde
+                sim.step();
+                alerted += hs.iter().filter(|&&h| sim.agents.behavior[h] == state::H_ALERT).count();
+            }
+            let mean = hs.iter().map(|&h| ((sim.agents.x[h] - zx).powi(2) + (sim.agents.y[h] - zy).powi(2)).sqrt()).sum::<f32>() / hs.len() as f32;
+            (mean, alerted, sim.live.danger_at(zx, zy))
+        };
+        let (with, alert_with, d) = run(1.0);
+        let (without, alert_without, _) = run(0.0);
+        assert!(d > 1.0, "the horde deposits danger ({d})");
+        assert!(with > without + 5.0, "mean distance from the horde: {with:.1} with danger vs {without:.1} without");
+        // Steering keeps them out of sight of the horde, so far fewer of them end up panicking.
+        assert!(alert_with < alert_without, "alert-ticks {alert_with} with danger vs {alert_without} without");
+    }
+
+    #[test]
+    fn calm_civilians_catch_fear_from_the_danger_grid() {
+        let (mut sim, x, y) = lab();
+        let h = sim.agents.push(x, y, HUMAN, 0, 0, 0.0, 1) as usize;
+        sim.agents.behavior[h] = state::H_WANDER;
+        sim.agents.state_t[h] = 200;
+        sim.step();
+        assert_eq!(sim.agents.behavior[h], state::H_WANDER, "no danger, no fear");
+        let dw = sim.live.dw;
+        let (cx, cy) = (((x - sim.live.ox as f32 * TILE) / DANGER_CELL) as usize, ((y - sim.live.oy as f32 * TILE) / DANGER_CELL) as usize);
+        for dy in 0..3 {
+            for dx in 0..3 {
+                sim.live.danger[(cy + dy - 1) * dw + cx + dx - 1] = 20.0;
+                sim.live.danger_mask[(cy + dy - 1) * dw + cx + dx - 1] = 1;
+            }
+        }
+        while (sim.tick + 1) % DANGER_EVERY == 0 { sim.tick += 1; } // next step won't rebuild the grid
+        sim.step();
+        assert_eq!(sim.agents.behavior[h], state::H_ALERT, "fear spread through the danger grid");
     }
 
     #[test]
