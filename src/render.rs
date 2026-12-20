@@ -6,13 +6,13 @@
 //!   cities shown as a dithered density of their district buckets.
 //! - Regional (zoom < 0.2): 4×4-tile cells, ordered-dither heatmap from the same slots.
 
-use crate::agents::{flag, HUMAN, INFECTED, ZOMBIE};
+use crate::agents::{flag, state, variant, HUMAN, INFECTED, ZOMBIE};
 use crate::font::{draw_text, fill_rect, text_width};
 use crate::macro_graph::MacroGraph;
 use crate::palette::{slot, PALETTES};
 use crate::rng::hash01;
-use crate::sim::{Sim, SLOW_EVERY};
-use crate::sprites::{SpriteBank, KIND_HUMAN, KIND_ZOMBIE};
+use crate::sim::{NoiseKind, Sim, RIPPLE_TICKS, SLOW_EVERY};
+use crate::sprites::{SpriteBank, KIND_HUMAN, KIND_SCREAMER, KIND_ZOMBIE};
 use crate::world::{tile, World, TILE};
 
 pub const SPRITE_ZOOM: f32 = 1.5;
@@ -204,14 +204,20 @@ impl Renderer {
                         let f = a.flags[j];
                         let ph = a.phase[j] as u32;
                         let cycle = [0usize, 1, 0, 2];
-                        let frame = if zombie {
+                        let b = a.behavior[j];
+                        let frame = if b == state::Z_FEED {
+                            1 + (((tick / 3) + ph) as usize & 1) // gnawing
+                        } else if b == state::Z_SCREAM {
+                            0
+                        } else if zombie {
                             cycle[((tick / if f & flag::FAST != 0 { 2 } else { 5 }) + ph) as usize & 3]
                         } else if f & flag::MOVING != 0 {
                             cycle[((tick / if f & flag::FAST != 0 { 2 } else { 4 }) + ph) as usize & 3]
                         } else {
                             0
                         };
-                        let grid = set.get(if zombie { KIND_ZOMBIE } else { KIND_HUMAN }, frame, a.facing[j] as usize & 3);
+                        let kind = if !zombie { KIND_HUMAN } else if a.variant[j] == variant::SCREAMER { KIND_SCREAMER } else { KIND_ZOMBIE };
+                        let grid = set.get(kind, frame, a.facing[j] as usize & 3);
                         let mut map = if zombie {
                             [0, slot::ZOMBIE_BODY, slot::ZOMBIE_BODY, slot::ZOMBIE_CLAW]
                         } else {
@@ -219,6 +225,8 @@ impl Renderer {
                         };
                         if a.kind[j] == INFECTED && (tick + ph * 7) % 20 < 3 { map[1] = slot::BLOOD; map[3] = slot::BLOOD; }
                         if a.kind[j] != ZOMBIE && a.hit[j] > 0 && tick & 2 != 0 { map[1] = slot::BLOOD; map[3] = slot::BLOOD; }
+                        if b == state::H_GRABBED && tick & 4 != 0 { map[1] = slot::BLOOD; map[3] = slot::BLOOD; }
+                        if b == state::Z_SCREAM && tick & 4 != 0 { map[3] = slot::FLASH; }
                         if a.flash[j] > 0 { map = [0, slot::FLASH, slot::FLASH, slot::FLASH]; }
                         let ox = (x - n as f32 * 0.5).round() as i32 - lx0;
                         let oy = (y - n as f32 * 0.5).round() as i32 - ly0;
@@ -250,6 +258,25 @@ impl Renderer {
         for m in &sim.markers {
             let r = 4.0 + ((90 - m.t.min(90)) % 30) as f32 * 0.6;
             self.ring(m.x - lx0 as f32, m.y - ly0 as f32, r, lw, lh, slot::FLARE);
+        }
+        self.ripples(sim, lx0 as f32, ly0 as f32, 1.0, lw, lh);
+    }
+
+    /// Expanding amber rings: a double ring out to the full radius for screams, a small
+    /// single ring for gunshots.
+    #[allow(clippy::too_many_arguments)]
+    fn ripples(&mut self, sim: &Sim, lx0: f32, ly0: f32, unit: f32, lw: usize, lh: usize) {
+        for r in &sim.ripples {
+            let k = 1.0 - r.t as f32 / RIPPLE_TICKS as f32;
+            let (x, y) = (r.x / unit - lx0, r.y / unit - ly0);
+            match r.kind {
+                NoiseKind::Scream => {
+                    let rad = (r.r * k / unit).max(1.0);
+                    self.ring(x, y, rad, lw, lh, slot::FLARE);
+                    if rad > 4.0 / unit { self.ring(x, y, rad - 3.0 / unit, lw, lh, slot::FLARE); }
+                }
+                _ => self.ring(x, y, (r.r * 0.25 * k / unit).max(1.0), lw, lh, slot::FLARE),
+            }
         }
     }
 
@@ -346,6 +373,7 @@ impl Renderer {
         for f in &sim.flares {
             self.ring(f.x / unit - lx0, f.y / unit - ly0, 2.0, lw, lh, slot::FLARE);
         }
+        self.ripples(sim, lx0, ly0, unit, lw, lh);
     }
 
     fn city_labels(&self, sim: &Sim, cam: &Camera, fb: &mut [u32], fw: usize, fh: usize) {

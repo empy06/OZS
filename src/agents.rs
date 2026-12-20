@@ -30,8 +30,25 @@ pub mod state {
     pub const Z_HUNT: u8 = 7;
     pub const Z_LURED: u8 = 8;
     pub const Z_CHASE: u8 = 9;
-    pub const COUNT: usize = 10;
-    pub const NAMES: [&str; COUNT] = ["IDLE", "WANDER", "ALERT", "FLEE", "AVOID", "EVAC", "Z-WANDER", "HUNT", "LURED", "CHASE"];
+    /// Held by a feeding zombie; can't move until released.
+    pub const H_GRABBED: u8 = 10;
+    /// Walking to the last noise heard.
+    pub const Z_INVESTIGATE: u8 = 11;
+    /// Screamer standing still and shrieking; pulls zombies in from far away.
+    pub const Z_SCREAM: u8 = 12;
+    /// Busy biting a grabbed victim; deaf and blind until done.
+    pub const Z_FEED: u8 = 13;
+    pub const COUNT: usize = 14;
+    pub const NAMES: [&str; COUNT] = [
+        "IDLE", "WANDER", "ALERT", "FLEE", "AVOID", "EVAC", "Z-WANDER", "HUNT", "LURED", "CHASE",
+        "GRABBED", "INVESTIGATE", "SCREAM", "FEED",
+    ];
+}
+
+/// Zombie variants (`Agents::variant`).
+pub mod variant {
+    pub const NORMAL: u8 = 0;
+    pub const SCREAMER: u8 = 1;
 }
 
 #[derive(Default)]
@@ -60,6 +77,13 @@ pub struct Agents {
     pub hit: Vec<u8>,
     /// Exit gate (index into the live city's gate list) when EXITED.
     pub gate: Vec<u8>,
+    /// Zombie variant (see [`variant`]).
+    pub variant: Vec<u8>,
+    /// Remembered target point (INVESTIGATE).
+    pub goal_x: Vec<f32>,
+    pub goal_y: Vec<f32>,
+    /// Special-ability cooldown in ticks (screams).
+    pub ability: Vec<u16>,
 }
 
 macro_rules! each_field {
@@ -68,6 +92,7 @@ macro_rules! each_field {
         $s.heading.$m($($a),*); $s.kind.$m($($a),*); $s.flags.$m($($a),*); $s.timer.$m($($a),*);
         $s.behavior.$m($($a),*); $s.state_t.$m($($a),*); $s.cool.$m($($a),*); $s.ammo.$m($($a),*); $s.facing.$m($($a),*);
         $s.phase.$m($($a),*); $s.flash.$m($($a),*); $s.hit.$m($($a),*); $s.gate.$m($($a),*);
+        $s.variant.$m($($a),*); $s.goal_x.$m($($a),*); $s.goal_y.$m($($a),*); $s.ability.$m($($a),*);
     };
 }
 
@@ -90,6 +115,7 @@ impl Agents {
         self.behavior.push(if kind == ZOMBIE { state::Z_WANDER } else { state::H_WANDER });
         self.state_t.push(phase); self.cool.push(0); self.ammo.push(if flags & flag::ARMED != 0 { 6 } else { 0 });
         self.facing.push(phase & 3); self.phase.push(phase); self.flash.push(0); self.hit.push(0); self.gate.push(255);
+        self.variant.push(variant::NORMAL); self.goal_x.push(x); self.goal_y.push(y); self.ability.push(0);
         i
     }
 

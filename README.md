@@ -10,6 +10,8 @@ cargo run --release --bin bench           # headless benchmark, 1,800 ticks
 cargo run --release --bin bench -- --ticks 10800 --states
 cargo run --release --bin bench -- --shots out/      # PNG at every zoom level
 cargo run --release --bin bench -- --video ozs.mp4   # scripted fly-through (needs ffmpeg)
+cargo run --release --bin bench -- --clip front.mp4   # 20 s street-level clip of the outbreak front
+cargo run --release --example tune                    # A/B outbreak pace across seeds
 cargo test --release
 ```
 
@@ -62,7 +64,16 @@ humans:   IDLE ⇄ WANDER        ALERT ──chance──► EVAC ──gate til
                           ──threat field ≤ 4─► AVOID
 zombies:  WANDER ⇄ HUNT (hunt field has a direction)     LURED (flare within 240 units)
           any zombie state ──human in sight──► CHASE ──lost──► HUNT / WANDER
+          CHASE ──bite──► FEED (victim → GRABBED, both pinned) ──timer──► HUNT
+          WANDER / HUNT / LURED ──hears a noise──► INVESTIGATE ──arrived / timer──► WANDER
+          Screamer variant: sees a human ──► SCREAM (rooted, 140-unit noise, 20 s cooldown) ──► CHASE
 ```
+
+**Noise** is event-driven. Gunshots (70 units), screams (140) and a bitten human's cry (36) are queued during a tick. At the start of the next tick, one grid sweep per noise sends every idle zombie in range to INVESTIGATE. Zombies don't poll for sounds, and every state change still goes through the dispatch pass. Shooting is now a trade-off: each shot also summons the zombies around it.
+
+**Feeding** pins a zombie and its victim for 1–2 s. It gives other survivors a window, and hordes jam up on victims.
+
+**Screamers** are 4% of new zombies. They have their own sprite (taller body, arms thrown wide) and flash while screaming.
 
 **How a tick runs:**
 1. A dispatch pass applies the LOD stride and timers and steps the life cycle.
@@ -72,6 +83,10 @@ zombies:  WANDER ⇄ HUNT (hunt field has a direction)     LURED (flare within 2
 Transitions are Mealy-style: the new state acts in the same tick, so nobody is processed twice. Each state's guard reads one byte of a flow field before running a grid query. A human queries only if the threat field puts a zombie within 8 tiles; a zombie queries only if the hunt field puts a healthy human within 10 tiles.
 
 ## Benchmarks
+
+**Phase 1** (noise, Screamers, Feeding) costs about 13% more per tick over a full outbreak (5.1 ms vs 4.5). That's because far more zombies are on the move: 12–25k are investigating noises at any time. The worst 1% of ticks stays around 7 ms. Survivors' hit chance dropped from 0.55 to 0.35 to keep the old outbreak pace, because noise pulls zombies straight into their range. `examples/tune.rs` is the A/B harness for tuning these.
+
+### FSM conversion
 
 Measured on a 2-core 2.1 GHz Xeon container, single-threaded, with 62k agents in Metro, a 1280×720 view, seed 1 and 12 starting zombies. Runs repeat within about 2%.
 

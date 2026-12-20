@@ -1,7 +1,7 @@
 //! The simulation: one hydrated ("live") city of SoA agents, aggregated buckets for every
 //! other city, and the macro graph between them. Deterministic fixed timestep.
 
-use crate::agents::{flag, state, Agents, HUMAN, INFECTED, POOL, ZOMBIE};
+use crate::agents::{flag, state, variant, Agents, HUMAN, INFECTED, POOL, ZOMBIE};
 use crate::flow::{FlowField, DIR_VEC, NONE, UNREACHED};
 use crate::grid::Grid;
 use crate::lod::{Buckets, DormantParams};
@@ -47,6 +47,20 @@ pub struct Params {
     pub zombie_exit_chance: f32,
     /// Gate zombie grid queries on the hunt field (see HUNT_GATE).
     pub zombie_gate: bool,
+    /// Share of new zombies that are Screamers.
+    pub screamer_frac: f32,
+    pub scream_radius: f32,
+    pub scream_ticks: u8,
+    pub scream_cooldown: u16,
+    /// Noise radius of a gunshot / a bitten human's cry (world units).
+    pub gun_noise: f32,
+    pub bite_noise: f32,
+    /// Feeding (and the victim being held) lasts feed_min + rand(feed_span) ticks.
+    pub feed_min: u8,
+    pub feed_span: u8,
+    /// How long a zombie keeps walking to a noise before giving up.
+    pub investigate_ticks: u8,
+    pub investigate_speed: f32,
 }
 
 impl Default for Params {
@@ -63,11 +77,21 @@ impl Default for Params {
             turn_min: 150,
             turn_span: 120,
             shoot_range: 26.0,
-            hit_chance: 0.55,
+            hit_chance: 0.35,
             armed_frac: 0.1,
             evac_chance: 0.0015,
             zombie_exit_chance: 0.01,
             zombie_gate: true,
+            screamer_frac: 0.04,
+            scream_radius: 140.0,
+            scream_ticks: 45,
+            scream_cooldown: 600,
+            gun_noise: 70.0,
+            bite_noise: 36.0,
+            feed_min: 30,
+            feed_span: 30,
+            investigate_ticks: 150,
+            investigate_speed: 0.6,
         }
     }
 }
@@ -190,6 +214,18 @@ impl Live {
 
 pub struct Tracer { pub x0: f32, pub y0: f32, pub x1: f32, pub y1: f32, pub t: u8 }
 pub struct Marker { pub x: f32, pub y: f32, pub t: u16 }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NoiseKind { Gunshot, Scream, Cry }
+
+/// A sound event. Queued during a tick and heard at the start of the next one, so state
+/// changes it causes are bucketed by the dispatch pass like any other transition.
+#[derive(Clone, Copy, Debug)]
+pub struct Noise { pub x: f32, pub y: f32, pub r: f32, pub kind: NoiseKind }
+
+/// Visual echo of a noise (expanding ring).
+pub struct Ripple { pub x: f32, pub y: f32, pub r: f32, pub t: u8, pub kind: NoiseKind }
+pub const RIPPLE_TICKS: u8 = 24;
 pub struct Flare { pub x: f32, pub y: f32, pub t: u16 }
 pub struct Event { pub tick: u64, pub text: String }
 
@@ -218,6 +254,10 @@ pub struct Sim {
     pub tracers: Vec<Tracer>,
     pub markers: Vec<Marker>,
     pub flares: Vec<Flare>,
+    pub ripples: Vec<Ripple>,
+    pending_noise: Vec<Noise>,
+    /// Noises heard so far, by kind (gunshot, scream, cry).
+    pub noise_count: [u64; 3],
     pub events: Vec<Event>,
     pub timing: Timing,
     /// When false every district runs at full rate (for comparison benchmarks).
@@ -268,6 +308,9 @@ impl Sim {
             tracers: Vec::new(),
             markers: Vec::new(),
             flares: Vec::new(),
+            ripples: Vec::new(),
+            pending_noise: Vec::new(),
+            noise_count: [0; 3],
             events: Vec::new(),
             timing: Timing::default(),
             lod_enabled: true,
@@ -301,7 +344,8 @@ impl Sim {
                 let timer = if kind == INFECTED { self.params.turn_min + self.rng.below(self.params.turn_span as u32) as u16 } else { 0 };
                 let (h, ph) = (self.rng.angle(), self.rng.below(256) as u8);
                 if self.agents.len() < POOL {
-                    self.agents.push(x, y, kind, if armed { flag::ARMED } else { 0 }, timer, h, ph);
+                    let k = self.agents.push(x, y, kind, if armed { flag::ARMED } else { 0 }, timer, h, ph) as usize;
+                    if kind == ZOMBIE && self.rng.f32() < self.params.screamer_frac { self.agents.variant[k] = variant::SCREAMER; }
                 }
                 break;
             }
@@ -448,6 +492,8 @@ impl Sim {
         self.tracers.retain(|t| t.t > 0);
         for m in &mut self.markers { m.t = m.t.saturating_sub(1); }
         self.markers.retain(|m| m.t > 0);
+        for r in &mut self.ripples { r.t = r.t.saturating_sub(1); }
+        self.ripples.retain(|r| r.t > 0);
         for f in &mut self.flares { f.t = f.t.saturating_sub(1); }
         self.flares.retain(|f| f.t > 0);
 
@@ -489,8 +535,9 @@ impl Sim {
     /// tight loop. Transitions are Mealy-style: a handler that changes state also performs
     /// the new state's action this tick, so no agent is processed twice.
     fn update_agents(&mut self) -> usize {
+        self.hear_noises();
         let tick = self.tick;
-        let Sim { agents: a, live, lists, .. } = self;
+        let Sim { agents: a, live, lists, rng, params, .. } = self;
         for l in lists.iter_mut() { l.clear(); }
         for i in 0..a.len() {
             if a.flags[i] & (flag::DEAD | flag::EXITED) != 0 { continue; }
@@ -500,6 +547,7 @@ impl Sim {
             a.flash[i] = a.flash[i].saturating_sub(st);
             a.hit[i] = a.hit[i].saturating_sub(st);
             a.cool[i] = a.cool[i].saturating_sub(st);
+            a.ability[i] = a.ability[i].saturating_sub(st as u16);
             a.flags[i] &= !(flag::MOVING | flag::FAST);
             // Lifecycle FSM: INFECTED → ZOMBIE when the countdown runs out.
             if a.kind[i] == INFECTED {
@@ -508,6 +556,7 @@ impl Sim {
                     a.flash[i] = 6;
                     a.flags[i] &= !flag::ARMED;
                     a.behavior[i] = state::Z_WANDER;
+                    a.variant[i] = if rng.f32() < params.screamer_frac { variant::SCREAMER } else { variant::NORMAL };
                     continue;
                 }
                 a.timer[i] -= st as u16;
@@ -515,8 +564,8 @@ impl Sim {
             lists[a.behavior[i] as usize].push(i as u32 | if full { 0 } else { SLOW_BIT });
         }
 
-        let Sim { agents, live, rng, params, tracers, flares, lists, .. } = self;
-        let mut c = Ctx { a: agents, live, rng, p: params, tracers, flares: &flares[..] };
+        let Sim { agents, live, rng, params, tracers, flares, lists, pending_noise, .. } = self;
+        let mut c = Ctx { a: agents, live, rng, p: params, tracers, flares: &flares[..], noise: pending_noise };
         let mut processed = 0;
         for (s, list) in lists.iter().enumerate() {
             processed += list.len();
@@ -530,10 +579,50 @@ impl Sim {
                 state::Z_WANDER => for &w in list { c.z_wander(w) },
                 state::Z_HUNT => for &w in list { c.z_hunt(w) },
                 state::Z_LURED => for &w in list { c.z_lured(w) },
-                _ => for &w in list { c.z_chase(w) },
+                state::Z_CHASE => for &w in list { c.z_chase(w) },
+                state::H_GRABBED => for &w in list { c.h_grabbed(w) },
+                state::Z_INVESTIGATE => for &w in list { c.z_investigate(w) },
+                state::Z_SCREAM => for &w in list { c.z_scream(w) },
+                state::Z_FEED => for &w in list { c.z_feed(w) },
+                _ => unreachable!("unknown behaviour state {s}"),
             }
         }
         processed
+    }
+
+    /// Deliver last tick's noises: every zombie in range that isn't busy (chasing,
+    /// feeding, screaming) switches to INVESTIGATE with the noise as its goal.
+    /// Event-driven: one grid sweep per noise, instead of every zombie polling every tick.
+    fn hear_noises(&mut self) {
+        if self.pending_noise.is_empty() { return; }
+        let mut noises = std::mem::take(&mut self.pending_noise);
+        let Sim { agents: a, live, rng, params: p, ripples, noise_count, .. } = self;
+        for n in &noises {
+            noise_count[n.kind as usize] += 1;
+            if n.kind != NoiseKind::Cry {
+                ripples.push(Ripple { x: n.x, y: n.y, r: n.r, t: RIPPLE_TICKS, kind: n.kind });
+            }
+            let g = &live.grid;
+            let (cx0, cy0) = g.cell_xy(n.x - n.r, n.y - n.r);
+            let (cx1, cy1) = g.cell_xy(n.x + n.r, n.y + n.r);
+            let r2 = n.r * n.r;
+            for gy in cy0..=cy1 {
+                for gx in cx0..=cx1 {
+                    for &j in g.cell(gx, gy) {
+                        let j = j as usize;
+                        if j >= a.len() || a.kind[j] != ZOMBIE || a.flags[j] & (flag::DEAD | flag::EXITED) != 0 { continue; }
+                        if !matches!(a.behavior[j], state::Z_WANDER | state::Z_HUNT | state::Z_LURED | state::Z_INVESTIGATE) { continue; }
+                        if (a.x[j] - n.x).powi(2) + (a.y[j] - n.y).powi(2) > r2 { continue; }
+                        a.behavior[j] = state::Z_INVESTIGATE;
+                        a.state_t[j] = p.investigate_ticks;
+                        a.goal_x[j] = n.x + (rng.f32() - 0.5) * n.r * 0.15;
+                        a.goal_y[j] = n.y + (rng.f32() - 0.5) * n.r * 0.15;
+                    }
+                }
+            }
+        }
+        noises.clear();
+        self.pending_noise = noises;
     }
 
     /// Soft separation, full-rate districts only (it only matters where sprites are visible).
@@ -543,6 +632,8 @@ impl Sim {
         for i in 0..a.len() {
             let (x, y) = (a.x[i], a.y[i]);
             if !live.full_rate[live.district(x, y)] { continue; }
+            // A feeding zombie and its victim are pinned together.
+            if matches!(a.behavior[i], state::H_GRABBED | state::Z_FEED) { continue; }
             let (mut px, mut py) = (0.0f32, 0.0f32);
             live.grid.for_neighbors(x, y, |j| {
                 let j = j as usize;
@@ -654,6 +745,7 @@ struct Ctx<'a> {
     p: &'a Params,
     tracers: &'a mut Vec<Tracer>,
     flares: &'a [Flare],
+    noise: &'a mut Vec<Noise>,
 }
 
 impl Ctx<'_> {
@@ -752,6 +844,7 @@ impl Ctx<'_> {
         let a = &mut *self.a;
         if a.flags[i] & flag::ARMED != 0 && a.ammo[i] > 0 && a.cool[i] == 0 && !infected && d > 4.0 && d < self.p.shoot_range {
             a.ammo[i] -= 1;
+            self.noise.push(Noise { x: a.x[i], y: a.y[i], r: self.p.gun_noise, kind: NoiseKind::Gunshot });
             a.cool[i] = 36;
             if full { self.tracers.push(Tracer { x0: a.x[i], y0: a.y[i], x1: a.x[j], y1: a.y[j], t: 3 }); }
             if self.rng.f32() < self.p.hit_chance {
@@ -860,11 +953,24 @@ impl Ctx<'_> {
         }
         if self.p.zombie_gate && self.live.hunt.dist[lt] > HUNT_GATE { return false; }
         if let Some(h) = self.nearest(i, HUMAN) {
-            self.set(i, state::Z_CHASE, 0);
-            self.chase(w, h);
+            if self.a.variant[i] == variant::SCREAMER && self.a.ability[i] == 0 {
+                self.start_scream(i, h.0);
+            } else {
+                self.set(i, state::Z_CHASE, 0);
+                self.chase(w, h);
+            }
             return true;
         }
         false
+    }
+
+    fn start_scream(&mut self, i: usize, target: usize) {
+        self.set(i, state::Z_SCREAM, self.p.scream_ticks);
+        self.a.ability[i] = self.p.scream_cooldown;
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        self.noise.push(Noise { x, y, r: self.p.scream_radius, kind: NoiseKind::Scream });
+        let (dx, dy) = (self.a.x[target] - x, self.a.y[target] - y);
+        self.a.facing[i] = facing_from(self.a.facing[i], dx, dy);
     }
 
     fn chase(&mut self, w: u32, (j, d2): (usize, f32)) {
@@ -873,12 +979,20 @@ impl Ctx<'_> {
         let (dx, dy) = (a.x[j] - a.x[i], a.y[j] - a.y[i]);
         a.heading[i] = dy.atan2(dx);
         if d2.sqrt() < self.p.bite_range && a.cool[i] == 0 {
+            // Bite: the victim is infected and held; the zombie feeds and is busy.
+            let hold = self.p.feed_min + self.rng.below(self.p.feed_span as u32) as u8;
             a.kind[j] = INFECTED;
             a.timer[j] = self.p.turn_min + self.rng.below(self.p.turn_span as u32) as u16;
             a.hit[j] = 12;
+            a.behavior[j] = state::H_GRABBED;
+            a.state_t[j] = hold;
+            a.behavior[i] = state::Z_FEED;
+            a.state_t[i] = hold;
             a.cool[i] = 30;
-            if a.behavior[j] == state::H_EVAC { a.behavior[j] = state::H_ALERT; a.state_t[j] = 90; }
-            if full && self.rng.f32() < 0.5 { let (bx, by) = (a.x[j], a.y[j]); self.live.splat(self.rng, bx, by, 1.5); }
+            let (bx, by) = (a.x[j], a.y[j]);
+            self.noise.push(Noise { x: bx, y: by, r: self.p.bite_noise, kind: NoiseKind::Cry });
+            if full { self.live.splat(self.rng, bx, by, 1.5); }
+            return self.mv(i, 0.0, step, false, Some((dx, dy)));
         }
         self.mv(i, self.p.zombie_chase, step, true, Some((dx, dy)));
     }
@@ -931,6 +1045,49 @@ impl Ctx<'_> {
         self.set(i, state::Z_HUNT, 0);
         self.z_hunt(w);
     }
+
+    /// Walk toward the remembered noise. Seeing a human still wins.
+    fn z_investigate(&mut self, w: u32) {
+        if self.z_guard(w) { return; }
+        let (i, step, _) = unpack(w);
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        let (dx, dy) = (self.a.goal_x[i] - x, self.a.goal_y[i] - y);
+        if self.tick_timer(i, step) || dx * dx + dy * dy < 36.0 {
+            self.set(i, state::Z_WANDER, 0);
+            self.a.heading[i] += (self.rng.f32() - 0.5) * 0.5;
+            return self.mv(i, self.p.zombie_wander, step, false, None);
+        }
+        self.a.heading[i] = dy.atan2(dx) + (self.rng.f32() - 0.5) * 0.25;
+        self.mv(i, self.p.investigate_speed, step, true, None);
+    }
+
+    /// Screamer: rooted in place for the scream, then joins the chase.
+    fn z_scream(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        if self.tick_timer(i, step) {
+            self.set(i, state::Z_CHASE, 0);
+            return self.z_chase(w);
+        }
+    }
+
+    /// Feeding: deaf and blind until the timer ends.
+    fn z_feed(&mut self, w: u32) {
+        let (i, step, full) = unpack(w);
+        if full && self.rng.f32() < 0.04 {
+            let (x, y) = (self.a.x[i], self.a.y[i]);
+            self.live.splat(self.rng, x, y, 2.0);
+        }
+        if self.tick_timer(i, step) { self.set(i, state::Z_HUNT, 0); }
+    }
+
+    /// Held by a feeding zombie. Released into ALERT when the feeding ends.
+    fn h_grabbed(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        if self.tick_timer(i, step) {
+            self.set(i, state::H_ALERT, 90);
+            self.h_alert(w);
+        }
+    }
 }
 
 #[inline]
@@ -953,6 +1110,58 @@ mod tests {
         sim.set_focus(0);
         assert!((sim.agents.len() as f32 - before).abs() < 50.0);
     }
+    /// Clear the live city and put agents on Metro's central east-west road.
+    fn lab() -> (Sim, f32, f32) {
+        let mut sim = Sim::new(3);
+        sim.agents.clear();
+        sim.lod_enabled = false;
+        sim.set_view(None);
+        sim.params.zombie_gate = false;
+        sim.params.armed_frac = 0.0;
+        let y = (sim.live.oy + 256) as f32 * TILE + 2.0; // road centre line
+        let x = (sim.live.ox + 100) as f32 * TILE + 2.0;
+        (sim, x, y)
+    }
+
+    #[test]
+    fn screamer_pulls_distant_zombies() {
+        let (mut sim, x, y) = lab();
+        let s = sim.agents.push(x, y, ZOMBIE, 0, 0, 0.0, 0) as usize;
+        sim.agents.variant[s] = variant::SCREAMER;
+        sim.agents.push(x + 9.0, y, HUMAN, 0, 0, 0.0, 1);
+        let far = sim.agents.push(x + 110.0, y, ZOMBIE, 0, 0, 0.0, 2) as usize;
+        let deaf = sim.agents.push(x + 300.0, y, ZOMBIE, 0, 0, 0.0, 3) as usize;
+        sim.step();
+        assert_eq!(sim.agents.behavior[s], state::Z_SCREAM);
+        sim.step();
+        let fb = sim.agents.behavior[far];
+        assert!(fb == state::Z_INVESTIGATE || fb == state::Z_CHASE, "far zombie heard the scream: {fb}");
+        assert_ne!(sim.agents.behavior[deaf], state::Z_INVESTIGATE, "out of range");
+        assert_eq!(sim.noise_count[NoiseKind::Scream as usize], 1);
+        // The investigator closes in on the screamer.
+        let d0 = (sim.agents.x[far] - x).abs();
+        for _ in 0..40 { sim.step(); }
+        assert!((sim.agents.x[far] - x).abs() < d0 - 15.0);
+    }
+
+    #[test]
+    fn bite_starts_feeding_and_holds_victim() {
+        let (mut sim, x, y) = lab();
+        let z = sim.agents.push(x, y, ZOMBIE, 0, 0, 0.0, 0) as usize;
+        let h = sim.agents.push(x + 2.0, y, HUMAN, 0, 0, 0.0, 1) as usize;
+        sim.step();
+        assert_eq!(sim.agents.kind[h], INFECTED);
+        assert_eq!(sim.agents.behavior[h], state::H_GRABBED);
+        assert_eq!(sim.agents.behavior[z], state::Z_FEED);
+        let (hx, zx) = (sim.agents.x[h], sim.agents.x[z]);
+        for _ in 0..40 { sim.step(); }
+        assert_eq!(sim.agents.x[h], hx, "victim is held");
+        assert_eq!(sim.agents.x[z], zx, "feeding zombie stays put");
+        for _ in 0..80 { sim.step(); }
+        assert_ne!(sim.agents.behavior[h], state::H_GRABBED, "released after feeding");
+        assert_ne!(sim.agents.behavior[z], state::Z_FEED);
+    }
+
     #[test]
     fn deterministic() {
         let mut a = Sim::new(9);

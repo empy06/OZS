@@ -16,8 +16,9 @@ pub enum Slot {
 
 pub const KIND_HUMAN: usize = 0;
 pub const KIND_ZOMBIE: usize = 1;
-pub const KINDS: [&str; 2] = ["human", "zombie"];
-pub const FRAMES: [[&str; 3]; 2] = [["idle", "stepA", "stepB"], ["idle", "reachA", "reachB"]];
+pub const KIND_SCREAMER: usize = 2;
+pub const KINDS: [&str; 3] = ["human", "zombie", "screamer"];
+pub const FRAMES: [[&str; 3]; 3] = [["idle", "stepA", "stepB"], ["idle", "reachA", "reachB"], ["idle", "reachA", "reachB"]];
 pub const FACINGS: usize = 4; // N, E, S, W
 
 pub const DEFAULT_TABLE: &str = include_str!("../assets/sprites.txt");
@@ -56,8 +57,8 @@ fn symbol(kind: usize, ch: char) -> Option<u8> {
         (_, '.') => Some(Slot::Empty as u8),
         (KIND_HUMAN, 'H') => Some(Slot::Body as u8),
         (KIND_HUMAN, 'o') => Some(Slot::Head as u8),
-        (KIND_ZOMBIE, 'z') => Some(Slot::Body as u8),
-        (KIND_ZOMBIE, 'c') => Some(Slot::Claw as u8),
+        (KIND_ZOMBIE | KIND_SCREAMER, 'z') => Some(Slot::Body as u8),
+        (KIND_ZOMBIE | KIND_SCREAMER, 'c') => Some(Slot::Claw as u8),
         _ => None,
     }
 }
@@ -164,7 +165,7 @@ pub fn parse(text: &str) -> Result<SpriteBank, Vec<String>> {
     close(&mut cur, &mut errs, &mut out);
 
     for n in [4usize, 3] {
-        for kind in 0..2 {
+        for kind in 0..KINDS.len() {
             for frame in 0..3 {
                 if !out.contains_key(&(n, kind, frame)) {
                     errs.push(format!("missing {n}x{n} {}.{}", KINDS[kind], FRAMES[kind][frame]));
@@ -175,8 +176,8 @@ pub fn parse(text: &str) -> Result<SpriteBank, Vec<String>> {
     if !errs.is_empty() { return Err(errs); }
 
     let bake = |n: usize| {
-        let mut data = Vec::with_capacity(2 * 3 * FACINGS * n * n);
-        for kind in 0..2 {
+        let mut data = Vec::with_capacity(KINDS.len() * 3 * FACINGS * n * n);
+        for kind in 0..KINDS.len() {
             for frame in 0..3 {
                 let mut g = out[&(n, kind, frame)].clone();
                 for _ in 0..FACINGS {
@@ -208,6 +209,13 @@ mod tests {
         let mut g = n4.clone();
         for _ in 0..4 { g = rotate_cw(&g, 4); }
         assert_eq!(g, n4);
+    }
+
+    #[test]
+    fn screamer_frames_exist() {
+        let b = SpriteBank::default_bank();
+        assert_eq!(b.s4.get(KIND_SCREAMER, 0, 0)[0], Slot::Claw as u8);
+        assert_eq!(b.s3.get(KIND_SCREAMER, 2, 0).len(), 9);
     }
 
     #[test]

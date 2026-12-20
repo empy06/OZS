@@ -30,6 +30,10 @@ fn main() {
         video(&mut sim, &path);
         return;
     }
+    if let Some(path) = arg(&args, "--clip") {
+        clip(&mut sim, &path);
+        return;
+    }
 
     let ticks: usize = arg(&args, "--ticks").and_then(|s| s.parse().ok()).unwrap_or(1800);
     sim.lod_enabled = !args.iter().any(|a| a == "--no-lod");
@@ -195,4 +199,41 @@ fn video(sim: &mut Sim, path: &str) {
     drop(stdin);
     ff.wait().unwrap();
     println!("video: {frames} frames, mean render {:.2} ms/frame, sim ended at t+{}s, {}", t_render * 1000.0 / frames as f64, sim.tick / 30, path);
+}
+
+/// Street-level clip of the outbreak front: pre-roll, then follow the busiest spot
+/// (most zombies chasing, feeding or screaming nearby) at 1x for 20 s.
+fn clip(sim: &mut Sim, path: &str) {
+    use ozs::agents::state;
+    let (mx, my) = sim.world.cities[0].center_units();
+    sim.set_view(Some(Camera { cx: mx, cy: my, zoom: 4.0 }.view_rect(FW, FH)));
+    for _ in 0..3300 { sim.step(); }
+    let a = &sim.agents;
+    let mut best = (0usize, mx, my);
+    for i in (0..a.len()).step_by(7) {
+        if !matches!(a.behavior[i], state::Z_SCREAM | state::Z_FEED | state::Z_CHASE) { continue; }
+        let n = (0..a.len()).filter(|&j| (a.x[j] - a.x[i]).abs() < 110.0 && (a.y[j] - a.y[i]).abs() < 60.0
+            && matches!(a.behavior[j], state::Z_SCREAM | state::Z_FEED | state::Z_CHASE | state::H_GRABBED | state::H_FLEE)).count();
+        if n > best.0 { best = (n, a.x[i], a.y[i]); }
+    }
+    let cam = Camera { cx: best.1, cy: best.2, zoom: 5.0 };
+    sim.set_view(Some(cam.view_rect(FW, FH)));
+    let mut ff = std::process::Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", &format!("{FW}x{FH}"), "-r", "30", "-i", "-",
+            "-c:v", "libx264", "-preset", "medium", "-tune", "animation", "-crf", "28", "-pix_fmt", "yuv420p", "-movflags", "+faststart", path])
+        .stdin(std::process::Stdio::piped()).spawn().expect("ffmpeg on PATH");
+    let mut stdin = ff.stdin.take().unwrap();
+    let mut r = Renderer::new(&sim.world, SpriteBank::default_bank());
+    let mut fb = vec![0u32; FW * FH];
+    for _ in 0..600 {
+        sim.step();
+        sim.alpha = 0.0;
+        r.render(sim, &cam, &mut fb, FW, FH);
+        let ev: Vec<String> = sim.events.iter().rev().take(3).rev().map(|e| e.text.clone()).collect();
+        draw_hud(&mut fb, FW, FH, &hud_lines(sim, &cam, 30.0, 1.0, false, 0, 4), &ev);
+        stdin.write_all(&rgb(&fb)).unwrap();
+    }
+    drop(stdin);
+    ff.wait().unwrap();
+    println!("clip: 600 frames around ({:.0}, {:.0}), {} busy agents nearby, screams so far {}", cam.cx, cam.cy, best.0, sim.noise_count[1]);
 }
