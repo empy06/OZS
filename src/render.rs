@@ -11,7 +11,7 @@ use crate::font::{draw_text, fill_rect, text_width};
 use crate::macro_graph::MacroGraph;
 use crate::palette::{slot, PALETTES};
 use crate::rng::hash01;
-use crate::sim::{NoiseKind, Sim, RIPPLE_TICKS, SLOW_EVERY};
+use crate::sim::{NoiseKind, Sim, Weather, RIPPLE_TICKS, SLOW_EVERY};
 use crate::sprites::{SpriteBank, KIND_BRUTE, KIND_HUMAN, KIND_SCREAMER, KIND_ZOMBIE};
 use crate::world::{tile, World, TILE};
 
@@ -65,6 +65,8 @@ pub struct Renderer {
     pub show_agents: bool,
     /// Label landmark buildings.
     pub labels: bool,
+    /// Overlay Bayer-dithered danger heatmap from the coarse danger grid.
+    pub show_danger: bool,
     pub sprite_n: usize,
     pub sprites: SpriteBank,
     low: Vec<u8>,
@@ -126,7 +128,7 @@ impl Renderer {
                 region[(cy * rw + cx) as usize] = if n[slot::WALL as usize] >= 6 { slot::WALL } else { best };
             }
         }
-        Renderer { palette: 0, show_agents: true, labels: true, sprite_n: 4, sprites, low: Vec::new(), colmap: Vec::new(), region, rw, rh, counts: Vec::new() }
+        Renderer { palette: 0, show_agents: true, labels: true, show_danger: false, sprite_n: 4, sprites, low: Vec::new(), colmap: Vec::new(), region, rw, rh, counts: Vec::new() }
     }
 
     pub fn render(&mut self, sim: &Sim, cam: &Camera, fb: &mut [u32], fw: usize, fh: usize) {
@@ -143,6 +145,12 @@ impl Renderer {
             Mode::Sprites => self.fill_sprites(sim, lx0, ly0, lw, lh),
             Mode::Tiles => self.fill_tiles(sim, lx0, ly0, lw, lh),
             Mode::Regional => self.fill_regional(sim, lx0, ly0, lw, lh),
+        }
+        if self.show_danger {
+            self.apply_danger_overlay(sim, lx0, ly0, lw, lh, unit);
+        }
+        if cam.mode() != Mode::Regional {
+            self.apply_weather_fx(sim, lw, lh);
         }
         // Upscale + palette lookup (night is a palette change).
         let pal = &crate::palette::with_night(self.palette, sim.night());
@@ -292,6 +300,7 @@ impl Renderer {
                         if b == state::H_GRABBED && tick & 4 != 0 { map[1] = slot::BLOOD; map[3] = slot::BLOOD; }
                         if b == state::Z_SCREAM && tick & 4 != 0 { map[3] = slot::FLASH; }
                         if zombie && a.hit[j] > 0 && tick & 2 != 0 { map[1] = slot::FLASH; } // brute soaking a hit
+                        if zombie && a.variant[j] == variant::SPRINTER && (tick + ph) & 4 == 0 { map[3] = slot::FLARE; } // sprinter accent
                         if a.flash[j] > 0 { map = [0, slot::FLASH, slot::FLASH, slot::FLASH]; }
                         let ox = (x - n as f32 * 0.5).round() as i32 - lx0;
                         let oy = (y - n as f32 * 0.5).round() as i32 - ly0;
@@ -323,6 +332,15 @@ impl Renderer {
         for m in &sim.markers {
             let r = 4.0 + ((90 - m.t.min(90)) % 30) as f32 * 0.6;
             self.ring(m.x - lx0 as f32, m.y - ly0 as f32, r, lw, lh, slot::FLARE);
+        }
+        for d in &sim.supply_drops {
+            let (sx, sy) = (d.x - lx0 as f32, d.y - ly0 as f32);
+            let on = (sim.tick >> 4) & 1 == 1;
+            self.ring(sx, sy, if on { 5.0 } else { 4.0 }, lw, lh, slot::FLARE);
+            for k in -2i32..=2 {
+                self.put(sx + k as f32, sy, lw, lh, slot::FLASH);
+                self.put(sx, sy + k as f32, lw, lh, slot::FLASH);
+            }
         }
         self.ripples(sim, lx0 as f32, ly0 as f32, 1.0, lw, lh);
     }
@@ -446,7 +464,66 @@ impl Renderer {
         for f in &sim.flares {
             self.ring(f.x / unit - lx0, f.y / unit - ly0, 2.0, lw, lh, slot::FLARE);
         }
+        for d in &sim.supply_drops {
+            let (px, py) = (d.x / unit - lx0, d.y / unit - ly0);
+            self.ring(px, py, 2.5 * ring_scale.max(0.6), lw, lh, slot::FLARE);
+            self.put(px, py, lw, lh, slot::FLASH);
+        }
         self.ripples(sim, lx0, ly0, unit, lw, lh);
+    }
+
+    /// Overlay Bayer-dithered danger heatmap from the live city's coarse danger grid.
+    fn apply_danger_overlay(&mut self, sim: &Sim, lx0: i32, ly0: i32, lw: usize, lh: usize, unit: f32) {
+        let ref_v = sim.params.danger_ref.max(0.1);
+        for ly in 0..lh {
+            let wy = (ly0 + ly as i32) as f32 * unit;
+            for lx in 0..lw {
+                let wx = (lx0 + lx as i32) as f32 * unit;
+                if !sim.live.danger_near(wx, wy) { continue; }
+                let d = sim.live.danger_at(wx, wy);
+                if d <= sim.params.danger_min { continue; }
+                let norm = (d / (ref_v * 6.0)).clamp(0.0, 1.0);
+                let th = (BAYER[(ly & 3) * 4 + (lx & 3)] + 0.5) / 16.0;
+                if norm > th {
+                    let s = if norm > 0.65 { slot::BLOOD } else { slot::FLARE };
+                    self.low[ly * lw + lx] = s;
+                }
+            }
+        }
+    }
+
+    /// Subtle deterministic weather cues in the low-res palette buffer.
+    fn apply_weather_fx(&mut self, sim: &Sim, lw: usize, lh: usize) {
+        let tick = sim.tick as i32;
+        match sim.weather {
+            Weather::Clear => {}
+            Weather::Rain => {
+                for ly in (0..lh).step_by(2) {
+                    for lx in (0..lw).step_by(3) {
+                        let h = hash01(lx as i32 + tick, ly as i32 - tick * 2, 77);
+                        if h < 0.035 {
+                            self.low[ly * lw + lx] = slot::CIVIC;
+                            if ly + 1 < lh && lx > 0 {
+                                self.low[(ly + 1) * lw + (lx - 1)] = slot::CIVIC;
+                            }
+                        }
+                    }
+                }
+            }
+            Weather::Fog => {
+                for ly in 0..lh {
+                    for lx in 0..lw {
+                        let th = (BAYER[(ly & 3) * 4 + (lx & 3)] + 0.5) / 16.0;
+                        if th < 0.14 {
+                            let s = self.low[ly * lw + lx];
+                            if !matches!(s, slot::FLARE | slot::FLASH | slot::BLOOD | slot::ZOMBIE_CLAW) {
+                                self.low[ly * lw + lx] = slot::CIVIC;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn city_labels(&self, sim: &Sim, cam: &Camera, fb: &mut [u32], fw: usize, fh: usize) {
@@ -511,12 +588,16 @@ pub fn hud_lines(sim: &Sim, cam: &Camera, fps: f32, speed: f32, paused: bool, pa
     let t = &sim.timing;
     let hist = sim.agents.state_histogram();
     let states: Vec<String> = crate::agents::state::NAMES.iter().zip(hist).filter(|(_, n)| *n > 0).map(|(n, c)| format!("{n} {c}")).collect();
+    let mut extras = format!("{} {} {}", sim.clock(), sim.weather.name(), if sim.night() > 0.5 { "NIGHT" } else { "DAY" });
+    if !sim.supply_drops.is_empty() {
+        extras.push_str(&format!("  {} DROPS", sim.supply_drops.len()));
+    }
     vec![
         format!("WORLD {:.0} OK  {:.0} BITTEN  {:.0} ZOMBIES  {} IN TRANSIT", h, i, z, th + ti + tz),
         format!("{} LIVE: {} AGENTS  {} UPDATED THIS TICK", sim.world.cities[sim.live.city].name, sim.agents.len(), t.processed),
         format!("TICK {:.2} MS (GRID {:.2} FIELDS {:.2} AGENTS {:.2} SEP {:.2})", t.total, t.grid, t.fields, t.agents, t.separation),
-        format!("{} VIEW  {}X{} SPRITES  {}  SPEED {}X{}  {:.0} FPS  {}{}", cam.mode().name(), sprite_n, sprite_n, PALETTES[palette].name,
-            speed, if paused { " PAUSED" } else { "" }, fps, sim.clock(), if sim.night() > 0.5 { " NIGHT" } else { "" }),
+        format!("{} VIEW  {}X{} SPRITES  {}  SPEED {}X{}  {:.0} FPS  {}", cam.mode().name(), sprite_n, sprite_n, PALETTES[palette].name,
+            speed, if paused { " PAUSED" } else { "" }, fps, extras),
         format!("FSM: {}", states.join("  ")),
     ]
 }

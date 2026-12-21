@@ -217,6 +217,26 @@ Measured on a 2-core 2.1 GHz Xeon container, single-threaded, with 62k agents in
 
 Every push builds `OpenZombieSandbox.exe` on GitHub Actions (`.github/workflows/build.yml`) and runs the tests on Windows. The zip is under **Artifacts** on the run's page. The exe isn't code-signed, so SmartScreen will ask for confirmation.
 
+## Fork additions (PlayG)
+
+This local fork (`upstream`: `https://github.com/empy06/OZS.git`) adds:
+
+- **Dynamic weather (`CLEAR` / `RAIN` / `FOG`)**: cycles automatically or locks via API/CLI. Rain dampens noise (`0.65×`) and slightly slows outdoor movement (`0.92×`); fog reduces sight range (`0.65×`). Both draw subtle deterministic visual cues in sprite/tile views.
+- **Sprinter zombie variant (`variant::SPRINTER`)**: 5% of new zombies move at `1.35×` speed with faster walk cycles and an accent visual cue.
+- **Supply drops & sandbox god-tools**: `Sim::drop_supply(x, y)` drops a crate that arms/resupplies nearby humans (and emits loud noise that attracts zombies); `Sim::spawn_outbreak(x, y, count)` spawns a zombie cluster on walkable tiles; `Sim::airstrike(x, y)` clears agents and barricades in a blast radius.
+- **Danger heatmap overlay**: toggles a Bayer-dithered overlay of the live danger grid in the renderer.
+- **Headless telemetry**: `bench` supports `--weather <clear|rain|fog|auto>`, `--supply-every <secs>`, `--no-sprinters`, `--danger-overlay`, `--csv <path>`, and `--json <path>`.
+
+Additional viewer hotkeys:
+
+| Key | Action |
+|---|---|
+| C | drop supply crate at cursor |
+| Z | spawn outbreak (5 zombies) at cursor |
+| X | call airstrike at cursor |
+| R | cycle weather (CLEAR → RAIN → FOG) |
+| H | toggle danger heatmap overlay |
+
 ## Licence
 
 MIT, see [LICENSE](LICENSE).
