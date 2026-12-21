@@ -46,6 +46,12 @@ pub mod tile {
     pub const SEWER: u8 = 22;
     /// Mycelium fungal carpet (walkable, destructible; slows & panics visitors).
     pub const MYCELIUM: u8 = 23;
+    /// Active fire hazard (walkable; damages non-Hazmat agents, extinguishable).
+    pub const FIRE: u8 = 24;
+    /// Temporary Hazmat quarantine barrier (solid, destructible; triggers flow-field updates).
+    pub const QUARANTINE: u8 = 25;
+    /// Scavenger safehouse stash (walkable, destructible).
+    pub const SAFEHOUSE: u8 = 26;
 }
 
 /// Per-tile property bitflags for destructibility, harvesting, road surface,
@@ -72,6 +78,9 @@ pub const fn default_tile_flags(t: u8) -> u8 {
         tile::GATE => tile_flag::ROAD | tile_flag::PROTECTED,
         tile::SEWER => tile_flag::ROAD | tile_flag::PROTECTED,
         tile::MYCELIUM => tile_flag::DESTRUCTIBLE,
+        tile::FIRE => tile_flag::DESTRUCTIBLE,
+        tile::QUARANTINE => tile_flag::DESTRUCTIBLE | tile_flag::STRUCTURE,
+        tile::SAFEHOUSE => tile_flag::DESTRUCTIBLE | tile_flag::STRUCTURE,
         _ => 0,
     }
 }
@@ -81,7 +90,7 @@ pub const fn default_tile_flags(t: u8) -> u8 {
 pub fn walkable(t: u8) -> bool {
     !matches!(
         t,
-        tile::LAND | tile::WALL | tile::BARRICADE | tile::HIGHWAY_H | tile::HIGHWAY_V | tile::TREE | tile::FURNITURE | tile::FORT
+        tile::LAND | tile::WALL | tile::BARRICADE | tile::HIGHWAY_H | tile::HIGHWAY_V | tile::TREE | tile::FURNITURE | tile::FORT | tile::QUARANTINE
     )
 }
 

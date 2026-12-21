@@ -1,7 +1,7 @@
 //! The simulation: one hydrated ("live") city of SoA agents, aggregated buckets for every
 //! other city, and the macro graph between them. Deterministic fixed timestep.
 
-use crate::agents::{faction, flag, state, variant, Agents, ALIEN, ARMY, BLOB, CULTIST, HUMAN, INFECTED, MYCELIUM, NO_AGENT, POOL, ROBOT, TENTACLE, ZOMBIE};
+use crate::agents::{faction, flag, state, variant, Agents, ALIEN, ARMY, BLOB, CULTIST, HAZMAT, HUMAN, INFECTED, MYCELIUM, NO_AGENT, POOL, RIOT_POLICE, ROBOT, SCAVENGER, TENTACLE, WILDLIFE, ZOMBIE};
 use crate::buildings::{Door, Kind};
 use std::collections::HashMap;
 use crate::flow::{DirtyTracker, FlowField, DIR_VEC, NONE, UNREACHED};
@@ -27,6 +27,12 @@ pub const TENTACLE_SEGS: usize = 6;
 pub const MYCELIUM_EVERY: u64 = 30;
 /// Cap on tracked biological corpses awaiting potential mycelium reanimation.
 pub const MAX_CORPSES: usize = 256;
+/// Update interval for active fire/quarantine hazards and coarse wildlife scent (0.5s at 30 Hz).
+pub const HAZARD_EVERY: u64 = 15;
+pub const SCENT_EVERY: u64 = 15;
+/// Caps on active fires and temporary quarantine barrier tiles.
+pub const MAX_FIRES: usize = 256;
+pub const MAX_QUARANTINES: usize = 256;
 /// Flow-field node visits per field per tick.
 pub const FIELD_BUDGET: usize = 32_000;
 /// Healthy humans only run the local zombie query when the threat field says a zombie
@@ -240,6 +246,64 @@ pub struct Params {
     pub spore_speed: f32,
     pub spore_hp: u8,
     pub spore_attack_range: f32,
+    /// Configurable per-faction hostility matrix (defaults to `faction::HOSTILITY_MASK`).
+    pub hostility: [u32; faction::COUNT],
+    /// Hazmat / Fire Crew (GOAP + FSM: rescue vs. containment).
+    pub hazmat_speed: f32,
+    pub hazmat_replan_ticks: u16,
+    pub hazmat_rescue_weight: f32,
+    pub hazmat_contain_weight: f32,
+    pub hazmat_sense_fire: f32,
+    pub fire_ttl: u16,
+    pub quarantine_ttl: u16,
+    pub hazmat_hp: u8,
+    /// Scavengers (GOAP + FSM: stealth/cover looting, safehouse hoarding).
+    pub scav_speed: f32,
+    pub scav_flee_speed: f32,
+    pub scav_replan_ticks: u16,
+    pub scav_loot_ticks: u8,
+    pub scav_carry_cap: u8,
+    pub max_safehouses: usize,
+    pub scav_hp: u8,
+    /// Riot Police (FSM: chokepoint hold & crowd-push suppression).
+    pub riot_speed: f32,
+    pub riot_push_range: f32,
+    pub riot_push_force: f32,
+    pub riot_panic_suppress: f32,
+    pub riot_crush_density: usize,
+    pub riot_hp: u8,
+    /// Wild Dogs / Rats (FSM: lightweight pack-flankers + coarse scent).
+    pub wildlife_speed: f32,
+    pub wildlife_flank_speed: f32,
+    pub wildlife_flee_speed: f32,
+    pub wildlife_scent_thresh: f32,
+    pub wildlife_hp: u8,
+}
+
+impl Params {
+    #[inline]
+    pub fn hostile_mask(&self, f: u8) -> u32 {
+        self.hostility[f as usize]
+    }
+
+    #[inline]
+    pub fn is_hostile(&self, a: u8, b: u8) -> bool {
+        (self.hostility[a as usize] & (1u32 << b)) != 0
+    }
+
+    #[inline]
+    pub fn set_hostile(&mut self, a: u8, b: u8, hostile: bool) {
+        faction::set_hostile_pair(&mut self.hostility, a, b, hostile);
+    }
+
+    /// Toggle pure all-vs-all chaos (true) vs. default faction alliances (false).
+    pub fn set_all_vs_all_chaos(&mut self, enabled: bool) {
+        self.hostility = if enabled {
+            faction::ALL_VS_ALL_MASK
+        } else {
+            faction::HOSTILITY_MASK
+        };
+    }
 }
 
 impl Default for Params {
@@ -372,6 +436,33 @@ impl Default for Params {
             spore_speed: 0.24,
             spore_hp: 2,
             spore_attack_range: 4.5,
+            hostility: faction::HOSTILITY_MASK,
+            hazmat_speed: 0.42,
+            hazmat_replan_ticks: 30,
+            hazmat_rescue_weight: 1.4,
+            hazmat_contain_weight: 1.2,
+            hazmat_sense_fire: 72.0,
+            fire_ttl: 900,
+            quarantine_ttl: 900,
+            hazmat_hp: 4,
+            scav_speed: 0.48,
+            scav_flee_speed: 0.78,
+            scav_replan_ticks: 30,
+            scav_loot_ticks: 36,
+            scav_carry_cap: 6,
+            max_safehouses: 8,
+            scav_hp: 3,
+            riot_speed: 0.34,
+            riot_push_range: 8.5,
+            riot_push_force: 2.2,
+            riot_panic_suppress: 2.5,
+            riot_crush_density: 16,
+            riot_hp: 5,
+            wildlife_speed: 0.62,
+            wildlife_flank_speed: 0.76,
+            wildlife_flee_speed: 0.85,
+            wildlife_scent_thresh: 0.08,
+            wildlife_hp: 2,
         }
     }
 }
@@ -575,6 +666,32 @@ pub struct Corpse {
     pub ttl: u16,
 }
 
+/// Active fire tile burning in the live city.
+#[derive(Clone, Copy, Debug)]
+pub struct FireCell {
+    pub li: u32,
+    pub ttl: u16,
+    pub prev_tile: u8,
+}
+
+/// Temporary Hazmat quarantine barrier placed on a chokepoint/road tile.
+#[derive(Clone, Copy, Debug)]
+pub struct QuarantineCell {
+    pub li: u32,
+    pub ttl: u16,
+    pub prev_tile: u8,
+}
+
+/// Scavenger safehouse where loot is hoarded.
+#[derive(Clone, Copy, Debug)]
+pub struct Safehouse {
+    pub tx: i32,
+    pub ty: i32,
+    pub x: f32,
+    pub y: f32,
+    pub stash: u16,
+}
+
 #[inline]
 fn blob_chassis_from_mass(mass: f32, speed: f32) -> Chassis {
     let radius = (2.0 + mass * 0.25).clamp(2.2, 6.0);
@@ -675,8 +792,18 @@ pub struct Live {
     mycelium_coarse_b: Vec<f32>,
     /// Count of world tiles currently converted to `tile::MYCELIUM`.
     pub mycelium_tiles: usize,
-    /// Biological corpses eligible for mycelium reanimation.
+    /// Biological corpses eligible for mycelium reanimation and wildlife scavenging.
     pub corpses: Vec<Corpse>,
+    /// Active fire tiles and temporary Hazmat quarantine barriers.
+    pub fires: Vec<FireCell>,
+    pub quarantines: Vec<QuarantineCell>,
+    /// Scavenger safehouses holding hoarded loot.
+    pub safehouses: Vec<Safehouse>,
+    /// Coarse scent grid (same `dw × dw` layout as `danger`) for wildlife pack scavenging.
+    pub scent: Vec<f32>,
+    scent_b: Vec<f32>,
+    /// Count of crowd-crush injury/death events triggered by Riot Police pushes.
+    pub riot_crush_events: u64,
 }
 
 impl Live {
@@ -818,6 +945,12 @@ impl Live {
             mycelium_coarse_b: vec![0.0; dw * dw],
             mycelium_tiles: 0,
             corpses: Vec::new(),
+            fires: Vec::new(),
+            quarantines: Vec::new(),
+            safehouses: Vec::new(),
+            scent: vec![0.0; dw * dw],
+            scent_b: vec![0.0; dw * dw],
+            riot_crush_events: 0,
         }
     }
 
@@ -1709,6 +1842,110 @@ impl Sim {
         stamped
     }
 
+    /// Spawn Hazmat / Fire Crew agents (GOAP + FSM: rescue vs. containment).
+    pub fn spawn_hazmat(&mut self, x: f32, y: f32, count: usize) -> usize {
+        let mut spawned = 0usize;
+        for _ in 0..count {
+            if self.agents.len() >= POOL { break; }
+            let ox = (self.rng.f32() - 0.5) * 10.0;
+            let oy = (self.rng.f32() - 0.5) * 10.0;
+            if let Some((sx, sy)) = self.nearest_walkable(x + ox, y + oy) {
+                let h = self.rng.angle();
+                let ph = self.rng.below(256) as u8;
+                let idx = self.agents.push(sx, sy, HAZMAT, 0, 0, h, ph) as usize;
+                self.agents.behavior[idx] = state::HZ_PATROL;
+                self.agents.ammo[idx] = self.params.hazmat_hp;
+                self.agents.goal_x[idx] = sx;
+                self.agents.goal_y[idx] = sy;
+                spawned += 1;
+            }
+        }
+        spawned
+    }
+
+    /// Spawn Scavengers (GOAP + FSM: stealth/cover looting & safehouse hoarding).
+    pub fn spawn_scavengers(&mut self, x: f32, y: f32, count: usize) -> usize {
+        let mut spawned = 0usize;
+        for _ in 0..count {
+            if self.agents.len() >= POOL { break; }
+            let ox = (self.rng.f32() - 0.5) * 10.0;
+            let oy = (self.rng.f32() - 0.5) * 10.0;
+            if let Some((sx, sy)) = self.nearest_walkable(x + ox, y + oy) {
+                let h = self.rng.angle();
+                let ph = self.rng.below(256) as u8;
+                let idx = self.agents.push(sx, sy, SCAVENGER, 0, 0, h, ph) as usize;
+                self.agents.behavior[idx] = state::SC_SCOUT;
+                self.agents.ammo[idx] = self.params.scav_hp;
+                self.agents.goal_x[idx] = sx;
+                self.agents.goal_y[idx] = sy;
+                spawned += 1;
+            }
+        }
+        spawned
+    }
+
+    /// Spawn Riot Police holding a chokepoint at `(x, y)`.
+    pub fn spawn_riot_police(&mut self, x: f32, y: f32, count: usize) -> usize {
+        let mut spawned = 0usize;
+        for k in 0..count {
+            if self.agents.len() >= POOL { break; }
+            let spread = (k as f32 - (count.saturating_sub(1) as f32 * 0.5)) * 3.5;
+            if let Some((sx, sy)) = self.nearest_walkable(x + spread, y) {
+                let h = self.rng.angle();
+                let ph = self.rng.below(256) as u8;
+                let idx = self.agents.push(sx, sy, RIOT_POLICE, flag::ARMED, 0, h, ph) as usize;
+                self.agents.behavior[idx] = state::RP_HOLD;
+                self.agents.ammo[idx] = self.params.riot_hp;
+                self.agents.goal_x[idx] = sx;
+                self.agents.goal_y[idx] = sy;
+                spawned += 1;
+            }
+        }
+        spawned
+    }
+
+    /// Spawn a pack of Wild Dogs / Rats (lightweight boids + coarse scent scavengers).
+    pub fn spawn_wildlife(&mut self, x: f32, y: f32, count: usize) -> usize {
+        let mut spawned = 0usize;
+        for _ in 0..count {
+            if self.agents.len() >= POOL { break; }
+            let ox = (self.rng.f32() - 0.5) * 10.0;
+            let oy = (self.rng.f32() - 0.5) * 10.0;
+            if let Some((sx, sy)) = self.nearest_walkable(x + ox, y + oy) {
+                let h = self.rng.angle();
+                let ph = self.rng.below(256) as u8;
+                let idx = self.agents.push(sx, sy, WILDLIFE, 0, 0, h, ph) as usize;
+                self.agents.behavior[idx] = state::WL_ROAM;
+                self.agents.ammo[idx] = self.params.wildlife_hp;
+                self.agents.goal_x[idx] = sx;
+                self.agents.goal_y[idx] = sy;
+                spawned += 1;
+            }
+        }
+        spawned
+    }
+
+    /// Ignite a fire hazard patch centered on `(x, y)` (walkable, non-protected tiles only).
+    pub fn ignite_fire(&mut self, x: f32, y: f32, radius_tiles: i32) -> usize {
+        let (tx0, ty0) = ((x * 0.25).floor() as i32, (y * 0.25).floor() as i32);
+        let mut ignited = 0usize;
+        let r2 = radius_tiles * radius_tiles;
+        for dy in -radius_tiles..=radius_tiles {
+            for dx in -radius_tiles..=radius_tiles {
+                if self.live.fires.len() >= MAX_FIRES { return ignited; }
+                if dx * dx + dy * dy > r2 { continue; }
+                let Some(li) = self.live.local_index(tx0 + dx, ty0 + dy) else { continue; };
+                if self.live.walk[li] == 0 || self.live.tiles[li] == tile::FIRE { continue; }
+                if self.live.tile_flags[li] & tile_flag::PROTECTED != 0 { continue; }
+                let prev = self.live.tiles[li];
+                self.live.set_tile(li, tile::FIRE);
+                self.live.fires.push(FireCell { li: li as u32, ttl: self.params.fire_ttl, prev_tile: prev });
+                ignited += 1;
+            }
+        }
+        ignited
+    }
+
     pub fn seed_same_city_bases(&mut self) {
         const BASE_SEP: f32 = 96.0;
         let c = self.world.cities[self.live.city].clone();
@@ -1836,7 +2073,7 @@ impl Sim {
         self.live.grid.rebuild(&self.agents.x, &self.agents.y);
     }
 
-    /// Live agent counts per faction: `[CIVILIAN, ZOMBIE, CULT, ALIEN, ROBOT, ARMY]`.
+    /// Live agent counts per faction (17 factions indexed by `faction::*`).
     pub fn faction_counts(&self) -> [usize; faction::COUNT] {
         let mut c = [0usize; faction::COUNT];
         for i in 0..self.agents.len() {
@@ -1845,6 +2082,16 @@ impl Sim {
             }
         }
         c
+    }
+
+    /// Toggle all-vs-all chaos hostility matrix on the live simulation.
+    pub fn set_all_vs_all_chaos(&mut self, enabled: bool) {
+        self.params.set_all_vs_all_chaos(enabled);
+        self.log(if enabled {
+            "HOSTILITY: ALL-VS-ALL CHAOS ENABLED".into()
+        } else {
+            "HOSTILITY: DEFAULT ALLIANCES RESTORED".into()
+        });
     }
 
     /// Call an airstrike on `(x, y)`: kills live agents in `airstrike_radius`, damages
@@ -1963,6 +2210,8 @@ impl Sim {
 
         self.update_structures();
         self.update_mycelium();
+        self.update_hazards();
+        self.update_scent();
         self.update_weather();
         self.update_supply_drops();
 
@@ -2118,6 +2367,130 @@ impl Sim {
         if reanimated > 0 {
             self.log(format!("MYCELIUM REANIMATED {reanimated} SPORE-WALKER(S)"));
         }
+    }
+
+    /// Active fire TTL/spread/damage and temporary Hazmat quarantine barrier expiry.
+    /// Zero allocations; runs every `HAZARD_EVERY` ticks.
+    fn update_hazards(&mut self) {
+        if self.tick % HAZARD_EVERY != 0 { return; }
+        let s = self.live.s as i32;
+        let (ox, oy) = (self.live.ox as f32 * TILE, self.live.oy as f32 * TILE);
+        // 1. Decay & extinguish expired fires, burn non-Hazmat agents standing on fire,
+        //    and occasionally spread to one adjacent walkable tile.
+        let mut idx = 0usize;
+        let mut spread_li: Option<usize> = None;
+        while idx < self.live.fires.len() {
+            let fc = self.live.fires[idx];
+            if fc.ttl <= HAZARD_EVERY as u16 {
+                self.live.fires.swap_remove(idx);
+                if self.live.tiles[fc.li as usize] == tile::FIRE {
+                    self.live.set_tile(fc.li as usize, fc.prev_tile);
+                }
+                continue;
+            }
+            self.live.fires[idx].ttl -= HAZARD_EVERY as u16;
+            let li = fc.li as usize;
+            let lx = (li % self.live.s) as i32;
+            let ly = (li / self.live.s) as i32;
+            let fx = ox + (lx as f32 + 0.5) * TILE;
+            let fy = oy + (ly as f32 + 0.5) * TILE;
+            // Light contact damage for non-Hazmat agents directly on the burning tile.
+            let g = &self.live.grid;
+            let (gx, gy) = g.cell_xy(fx, fy);
+            let a = &mut self.agents;
+            for &j in g.cell(gx, gy) {
+                let j = j as usize;
+                if j >= a.len() || a.flags[j] & (flag::DEAD | flag::EXITED) != 0 { continue; }
+                let k = a.kind[j];
+                if k == HAZMAT || k == TENTACLE { continue; }
+                if (a.x[j] - fx).abs() <= TILE * 0.65 && (a.y[j] - fy).abs() <= TILE * 0.65 {
+                    if a.hit[j] == 0 {
+                        a.hit[j] = 8;
+                        if matches!(k, ALIEN | ROBOT | MYCELIUM | SCAVENGER | RIOT_POLICE | WILDLIFE) {
+                            if a.ammo[j] > 1 { a.ammo[j] -= 1; } else { a.flags[j] |= flag::DEAD; }
+                        } else if self.rng.f32() < 0.08 {
+                            a.flags[j] |= flag::DEAD;
+                        }
+                    }
+                }
+            }
+            // Occasional slow spread (at most 1 new tile per hazard tick).
+            if spread_li.is_none() && self.live.fires.len() < MAX_FIRES && self.rng.f32() < 0.012 {
+                let dir = self.rng.below(4) as usize;
+                const D4: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
+                let (nx, ny) = (lx + D4[dir].0, ly + D4[dir].1);
+                if nx >= 0 && ny >= 0 && nx < s && ny < s {
+                    let nli = (ny * s + nx) as usize;
+                    let nt = self.live.tiles[nli];
+                    if self.live.walk[nli] != 0 && nt != tile::FIRE && nt != tile::SEWER && nt != tile::GATE
+                        && self.live.tile_flags[nli] & tile_flag::PROTECTED == 0
+                    {
+                        spread_li = Some(nli);
+                    }
+                }
+            }
+            idx += 1;
+        }
+        if let Some(nli) = spread_li {
+            let prev = self.live.tiles[nli];
+            self.live.set_tile(nli, tile::FIRE);
+            self.live.fires.push(FireCell { li: nli as u32, ttl: self.params.fire_ttl, prev_tile: prev });
+        }
+
+        // 2. Expire temporary Hazmat quarantine barriers and trigger localized flow-field update.
+        let mut qidx = 0usize;
+        while qidx < self.live.quarantines.len() {
+            let qc = self.live.quarantines[qidx];
+            if qc.ttl <= HAZARD_EVERY as u16 {
+                self.live.quarantines.swap_remove(qidx);
+                if self.live.tiles[qc.li as usize] == tile::QUARANTINE {
+                    self.live.set_tile(qc.li as usize, qc.prev_tile);
+                }
+                continue;
+            }
+            self.live.quarantines[qidx].ttl -= HAZARD_EVERY as u16;
+            qidx += 1;
+        }
+    }
+
+    /// Coarse scent grid for wildlife pack scavenging (corpses + wounded/bleeding prey).
+    /// Zero allocations; runs every `SCENT_EVERY` ticks.
+    fn update_scent(&mut self) {
+        if self.tick % SCENT_EVERY != 0 { return; }
+        let w = self.live.dw;
+        let has_scent = !self.live.corpses.is_empty() || self.live.scent.iter().any(|&v| v > 0.02);
+        if !has_scent { return; }
+        {
+            let (src, dst) = (&self.live.scent, &mut self.live.scent_b);
+            for y in 0..w {
+                for x in 0..w {
+                    let c = y * w + x;
+                    let v = src[c];
+                    let l = if x > 0 { src[c - 1] } else { v };
+                    let r = if x + 1 < w { src[c + 1] } else { v };
+                    let u = if y > 0 { src[c - w] } else { v };
+                    let dn = if y + 1 < w { src[c + w] } else { v };
+                    dst[c] = (v * 0.62 + (l + r + u + dn) * 0.095) * 0.92;
+                }
+            }
+        }
+        let (ox, oy) = (self.live.ox as f32 * TILE, self.live.oy as f32 * TILE);
+        let inv = 1.0 / DANGER_CELL;
+        let m = w as i32 - 1;
+        for corpse in &self.live.corpses {
+            let cx = (((corpse.x - ox) * inv) as i32).clamp(0, m) as usize;
+            let cy = (((corpse.y - oy) * inv) as i32).clamp(0, m) as usize;
+            self.live.scent_b[cy * w + cx] = (self.live.scent_b[cy * w + cx] + 1.5).min(6.0);
+        }
+        let a = &self.agents;
+        for k in 0..a.len() {
+            if a.hit[k] == 0 || a.flags[k] & (flag::DEAD | flag::EXITED) != 0 { continue; }
+            if !matches!(a.kind[k], HUMAN | INFECTED | ZOMBIE | CULTIST | ARMY | SCAVENGER | HAZMAT | RIOT_POLICE) { continue; }
+            let cx = (((a.x[k] - ox) * inv) as i32).clamp(0, m) as usize;
+            let cy = (((a.y[k] - oy) * inv) as i32).clamp(0, m) as usize;
+            self.live.scent_b[cy * w + cx] = (self.live.scent_b[cy * w + cx] + 0.35).min(6.0);
+        }
+        std::mem::swap(&mut self.live.scent, &mut self.live.scent_b);
     }
 
     fn update_weather(&mut self) {
@@ -2366,6 +2739,22 @@ impl Sim {
                 state::S_SHAMBLE => for &w in list { c.s_shamble(w) },
                 state::S_INFECT => for &w in list { c.s_infect(w) },
                 state::S_BLOOM => for &w in list { c.s_bloom(w) },
+                state::HZ_PATROL => for &w in list { c.hz_patrol(w) },
+                state::HZ_EXTINGUISH => for &w in list { c.hz_extinguish(w) },
+                state::HZ_QUARANTINE => for &w in list { c.hz_quarantine(w) },
+                state::HZ_RESCUE => for &w in list { c.hz_rescue(w) },
+                state::HZ_RETREAT => for &w in list { c.hz_retreat(w) },
+                state::SC_SCOUT => for &w in list { c.sc_scout(w) },
+                state::SC_LOOT => for &w in list { c.sc_loot(w) },
+                state::SC_HOARD => for &w in list { c.sc_hoard(w) },
+                state::SC_FLEE => for &w in list { c.sc_flee(w) },
+                state::RP_HOLD => for &w in list { c.rp_hold(w) },
+                state::RP_PUSH => for &w in list { c.rp_push(w) },
+                state::RP_REFORM => for &w in list { c.rp_reform(w) },
+                state::WL_ROAM => for &w in list { c.wl_roam(w) },
+                state::WL_SCAVENGE => for &w in list { c.wl_scavenge(w) },
+                state::WL_FLANK => for &w in list { c.wl_flank(w) },
+                state::WL_FLEE => for &w in list { c.wl_flee(w) },
                 _ => unreachable!("unknown behaviour state {s}"),
             }
         }
@@ -2444,6 +2833,15 @@ impl Sim {
                             }
                             continue;
                         }
+                        if a.kind[j] == WILDLIFE {
+                            if a.behavior[j] == state::WL_ROAM {
+                                a.behavior[j] = state::WL_SCAVENGE;
+                                a.goal_x[j] = n.x;
+                                a.goal_y[j] = n.y;
+                                a.state_t[j] = 90;
+                            }
+                            continue;
+                        }
                         if a.kind[j] != ZOMBIE { continue; }
                         if !matches!(a.behavior[j], state::Z_WANDER | state::Z_HUNT | state::Z_LURED | state::Z_INVESTIGATE | state::Z_SIEGE) { continue; }
                         a.behavior[j] = state::Z_INVESTIGATE;
@@ -2493,6 +2891,8 @@ impl Sim {
                 (TENTACLE, _) => 1.5,
                 (BLOB, _) => 2.0,
                 (MYCELIUM, _) => 0.8,
+                (WILDLIFE, _) => 0.5,
+                (HAZMAT | SCAVENGER | RIOT_POLICE, _) => 0.0,
                 (ZOMBIE | CULTIST | ALIEN | ROBOT, _) => 1.0,
                 (ARMY, _) => 0.0,
                 (_, state::H_FLEE | state::H_AVOID | state::H_GRABBED | state::H_CAPTURED) => 0.4,
@@ -2509,6 +2909,22 @@ impl Sim {
             let mv = live.mycelium_coarse[c];
             if mv > 0.05 {
                 live.danger_b[c] += mv * myc_panic;
+            }
+        }
+        for fc in &live.fires {
+            let lx = (fc.li as usize % live.s) as f32;
+            let ly = (fc.li as usize / live.s) as f32;
+            let cx = ((lx * TILE * inv) as i32).clamp(0, m) as usize;
+            let cy = ((ly * TILE * inv) as i32).clamp(0, m) as usize;
+            live.danger_b[cy * w + cx] += 1.5;
+        }
+        let rp_sup = self.params.riot_panic_suppress;
+        for k in 0..a.len() {
+            if a.kind[k] == RIOT_POLICE && matches!(a.behavior[k], state::RP_HOLD | state::RP_PUSH) {
+                let cx = (((a.x[k] - ox) * inv) as i32).clamp(0, m) as usize;
+                let cy = (((a.y[k] - oy) * inv) as i32).clamp(0, m) as usize;
+                let cell = &mut live.danger_b[cy * w + cx];
+                *cell = (*cell - rp_sup).max(0.0);
             }
         }
         std::mem::swap(&mut live.danger, &mut live.danger_b);
@@ -2553,6 +2969,7 @@ impl Sim {
         let inv_mass = |k: usize| -> f32 {
             if pinned(k) { 0.0 }
             else if a.kind[k] == BLOB { 1.0 / 6.0 }
+            else if a.kind[k] == RIOT_POLICE { 1.0 / 3.0 }
             else if a.kind[k] == ZOMBIE && a.variant[k] == variant::BRUTE { 1.0 / 3.0 }
             else { 1.0 }
         };
@@ -2865,7 +3282,7 @@ impl Ctx<'_> {
                     ch.alive = false;
                 }
             }
-        } else if matches!(self.a.kind[j], ALIEN | ROBOT | TENTACLE | MYCELIUM) {
+        } else if matches!(self.a.kind[j], ALIEN | ROBOT | TENTACLE | MYCELIUM | HAZMAT | SCAVENGER | RIOT_POLICE | WILDLIFE) {
             let d = dmg.min(u8::MAX as u16) as u8;
             if self.a.ammo[j] > d {
                 self.a.ammo[j] -= d;
@@ -2897,7 +3314,7 @@ impl Ctx<'_> {
                 self.a.state_t[p as usize] = 60;
             }
             self.a.partner[j] = NO_AGENT;
-        } else if matches!(dead_kind, HUMAN | INFECTED | ZOMBIE | CULTIST | ALIEN | ARMY) {
+        } else if matches!(dead_kind, HUMAN | INFECTED | ZOMBIE | CULTIST | ALIEN | ARMY | HAZMAT | SCAVENGER | RIOT_POLICE | WILDLIFE) {
             self.corpses_out.push((tx, ty));
         }
         self.a.flags[j] |= flag::DEAD;
@@ -2943,7 +3360,7 @@ impl Ctx<'_> {
     /// Nearest hostile agent according to the 5-faction bitmask hostility table.
     #[inline]
     fn nearest_hostile(&self, i: usize) -> Option<(usize, f32)> {
-        let mask = faction::hostile_mask(faction::of_kind(self.a.kind[i]));
+        let mask = self.p.hostile_mask(faction::of_kind(self.a.kind[i]));
         self.nearest_mask(i, mask, u8::MAX)
     }
 
@@ -2951,7 +3368,7 @@ impl Ctx<'_> {
     /// mechanics remain intact).
     #[inline]
     fn nearest_zombie_target(&self, i: usize) -> Option<(usize, f32)> {
-        let mask = faction::hostile_mask(faction::ZOMBIE);
+        let mask = self.p.hostile_mask(faction::ZOMBIE);
         self.nearest_mask(i, mask, INFECTED)
     }
 
@@ -4765,7 +5182,7 @@ impl Ctx<'_> {
             let r = ch.radius + 1.5;
             let r2 = r * r;
             let my_faction = faction::of_kind(self.a.kind[i]);
-            let hostile_mask = faction::hostile_mask(my_faction);
+            let hostile_mask = self.p.hostile_mask(my_faction);
             let ram_dmg = ((ch.mass * ch.speed).ceil() as u16).max(2);
             let mut rammed = false;
             let mut victims: [usize; 4] = [usize::MAX; 4];
@@ -4820,7 +5237,7 @@ impl Ctx<'_> {
         let a = &*self.a;
         let (x, y) = (a.x[i], a.y[i]);
         let r2 = r * r;
-        let mask = faction::hostile_mask(faction::of_kind(a.kind[i]));
+        let mask = self.p.hostile_mask(faction::of_kind(a.kind[i]));
         let vk = a.kind[i];
         let check_stealth = vk == ARMY || vk == ROBOT || (vk == HUMAN && a.flags[i] & flag::ARMED != 0);
         let mut count = 0usize;
@@ -5224,7 +5641,7 @@ impl Ctx<'_> {
 
         let gr = self.p.tentacle_grapple_range;
         let gr2 = gr * gr;
-        let mask = faction::hostile_mask(faction::TENTACLE);
+        let mask = self.p.hostile_mask(faction::TENTACLE);
         let mut victim = usize::MAX;
         let mut bd = gr2;
         let mut seen = 0usize;
@@ -5339,7 +5756,7 @@ impl Ctx<'_> {
         let (x, y) = (self.a.x[i], self.a.y[i]);
         let r_eng = radius + 2.5;
         let r_eng2 = r_eng * r_eng;
-        let mask = faction::hostile_mask(faction::BLOB);
+        let mask = self.p.hostile_mask(faction::BLOB);
         let mut prey = false;
         let mut seen = 0usize;
         self.live.grid.for_within(x, y, r_eng, |j| {
@@ -5396,7 +5813,7 @@ impl Ctx<'_> {
         let (x, y) = (self.a.x[i], self.a.y[i]);
         let r = self.live.chassis[ci].radius + 2.5;
         let r2 = r * r;
-        let mask = faction::hostile_mask(faction::BLOB);
+        let mask = self.p.hostile_mask(faction::BLOB);
         let mut victims = [usize::MAX; 3];
         let mut vc = 0usize;
         let mut seen = 0usize;
@@ -5556,6 +5973,698 @@ impl Ctx<'_> {
             self.live.mycelium_coarse[cy * dw + cx] = (self.live.mycelium_coarse[cy * dw + cx] + 0.35).min(1.0);
             self.a.ability[i] = 180;
             self.a.behavior[i] = state::S_SHAMBLE;
+        }
+    }
+
+    // -------------------------------------------------------- Hazmat / Fire Crew (GOAP + FSM)
+
+    /// Fixed-priority zero-alloc GOAP planner for Hazmat crews weighing rescue vs. containment.
+    fn hazmat_replan(&mut self, i: usize) {
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        // 1. Retreat if injured or outnumbered by close hostiles.
+        if let Some((hj, d2)) = self.nearest_hostile(i) {
+            let near_cnt = self.count_hostiles_near(i, 8.0);
+            if d2 < 6.0 * 6.0 && (self.a.hit[i] > 0 || near_cnt >= 2) {
+                self.a.goal_x[i] = self.a.x[hj];
+                self.a.goal_y[i] = self.a.y[hj];
+                self.a.behavior[i] = state::HZ_RETREAT;
+                self.a.state_t[i] = 36;
+                self.a.ability[i] = self.p.hazmat_replan_ticks;
+                return;
+            }
+        }
+        // 2. Score nearest fire within hazmat_sense_fire.
+        let (ox, oy) = (self.live.ox as f32 * TILE, self.live.oy as f32 * TILE);
+        let s = self.live.s;
+        let max_f2 = self.p.hazmat_sense_fire * self.p.hazmat_sense_fire;
+        let mut best_fire: Option<(usize, f32, f32, f32)> = None;
+        for (fi, fc) in self.live.fires.iter().enumerate() {
+            let lx = (fc.li as usize % s) as f32;
+            let ly = (fc.li as usize / s) as f32;
+            let fx = ox + (lx + 0.5) * TILE;
+            let fy = oy + (ly + 0.5) * TILE;
+            let d2 = (fx - x).powi(2) + (fy - y).powi(2);
+            if d2 <= max_f2 && best_fire.map_or(true, |b| d2 < b.3) {
+                best_fire = Some((fi, fx, fy, d2));
+            }
+        }
+        // 3. Score nearest threatened/panicked civilian within SENSE.
+        let mut best_civ: Option<(usize, f32)> = None;
+        let a = &*self.a;
+        let mut bd = SENSE * SENSE;
+        let mut seen = 0u32;
+        self.live.grid.for_within(x, y, SENSE, |j| {
+            let j = j as usize;
+            seen += 1;
+            if j != i
+                && j < a.len()
+                && a.kind[j] == HUMAN
+                && a.flags[j] & (flag::DEAD | flag::EXITED) == 0
+                && matches!(a.behavior[j], state::H_FLEE | state::H_AVOID | state::H_ALERT | state::H_GRABBED)
+            {
+                let d2 = (a.x[j] - x).powi(2) + (a.y[j] - y).powi(2);
+                if d2 < bd { bd = d2; best_civ = Some((j, d2)); }
+            }
+            seen < SENSE_BUDGET
+        });
+
+        let rescue_score = best_civ
+            .map(|(_, d2)| self.p.hazmat_rescue_weight * (1.0 - (d2.sqrt() / SENSE).min(1.0) + 0.25))
+            .unwrap_or(0.0);
+        let contain_score = best_fire
+            .map(|(_, _, _, d2)| self.p.hazmat_contain_weight * (1.0 - (d2.sqrt() / self.p.hazmat_sense_fire).min(1.0) + 0.35))
+            .unwrap_or(0.0);
+
+        if rescue_score > contain_score && rescue_score > 0.0 {
+            if let Some((cj, _)) = best_civ {
+                self.a.partner[i] = cj as u32;
+                self.a.behavior[i] = state::HZ_RESCUE;
+                self.a.state_t[i] = 45;
+                self.a.ability[i] = self.p.hazmat_replan_ticks;
+                return;
+            }
+        }
+        if let Some((_, fx, fy, _)) = best_fire {
+            // Alternate between extinguishing fires and erecting a temporary quarantine barrier nearby.
+            if self.a.cool[i] == 0
+                && self.live.quarantines.len() < MAX_QUARANTINES
+                && (self.a.phase[i] & 3) == 0
+            {
+                self.a.goal_x[i] = fx;
+                self.a.goal_y[i] = fy;
+                self.a.behavior[i] = state::HZ_QUARANTINE;
+                self.a.state_t[i] = 40;
+            } else {
+                self.a.goal_x[i] = fx;
+                self.a.goal_y[i] = fy;
+                self.a.behavior[i] = state::HZ_EXTINGUISH;
+                self.a.state_t[i] = 60;
+            }
+            self.a.ability[i] = self.p.hazmat_replan_ticks;
+            return;
+        }
+        // Fallback: if standing near mycelium or elevated danger with barrier budget, quarantine a road tile.
+        if self.a.cool[i] == 0 && self.live.quarantines.len() < MAX_QUARANTINES {
+            let li = self.live.local_tile(x, y);
+            let danger_here = self.live.danger_at(x, y);
+            if self.live.tiles[li] == tile::MYCELIUM || danger_here > 1.5 {
+                self.a.goal_x[i] = x;
+                self.a.goal_y[i] = y;
+                self.a.behavior[i] = state::HZ_QUARANTINE;
+                self.a.state_t[i] = 30;
+                self.a.ability[i] = self.p.hazmat_replan_ticks;
+                return;
+            }
+        }
+        self.a.behavior[i] = state::HZ_PATROL;
+        self.a.ability[i] = self.p.hazmat_replan_ticks;
+    }
+
+    fn hz_patrol(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        if self.a.ability[i] == 0 {
+            self.hazmat_replan(i);
+            if self.a.behavior[i] != state::HZ_PATROL { return; }
+        }
+        self.a.heading[i] += (self.rng.f32() - 0.5) * 0.22;
+        self.mv(i, self.p.hazmat_speed * 0.75, step, false, None);
+    }
+
+    fn hz_extinguish(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        let (gx, gy) = (self.a.goal_x[i], self.a.goal_y[i]);
+        let dx = gx - x;
+        let dy = gy - y;
+        let d2 = dx * dx + dy * dy;
+        if d2 <= 5.5 * 5.5 {
+            let li = self.live.local_tile(gx, gy) as u32;
+            if let Some(pos) = self.live.fires.iter().position(|f| f.li == li) {
+                let fc = self.live.fires.swap_remove(pos);
+                self.live.set_tile(fc.li as usize, fc.prev_tile);
+                self.a.flash[i] = 5;
+                // Reduce local danger after extinguishing the fire.
+                let (ox, oy) = (self.live.ox as f32 * TILE, self.live.oy as f32 * TILE);
+                let dw = self.live.dw;
+                let cx = (((gx - ox) / DANGER_CELL) as i32).clamp(0, dw as i32 - 1) as usize;
+                let cy = (((gy - oy) / DANGER_CELL) as i32).clamp(0, dw as i32 - 1) as usize;
+                self.live.danger[cy * dw + cx] = (self.live.danger[cy * dw + cx] - 2.0).max(0.0);
+            }
+            self.a.behavior[i] = state::HZ_PATROL;
+            self.a.ability[i] = 10;
+            return;
+        }
+        if self.tick_timer(i, step) {
+            self.a.behavior[i] = state::HZ_PATROL;
+            return;
+        }
+        self.a.heading[i] = dy.atan2(dx);
+        self.mv(i, self.p.hazmat_speed, step, false, Some((gx, gy)));
+    }
+
+    fn hz_quarantine(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        let (tx, ty) = ((x * 0.25).floor() as i32, (y * 0.25).floor() as i32);
+        // Place barrier on an adjacent road/walkable tile so Hazmat doesn't trap itself inside.
+        let mut placed = false;
+        if self.live.quarantines.len() < MAX_QUARANTINES {
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let Some(li) = self.live.local_index(tx + dx, ty + dy) else { continue; };
+                let t = self.live.tiles[li];
+                if self.live.walk[li] == 0 || t == tile::QUARANTINE || t == tile::FIRE || t == tile::GATE || t == tile::SEWER {
+                    continue;
+                }
+                if self.live.tile_flags[li] & tile_flag::PROTECTED != 0 { continue; }
+                let is_road = matches!(t, tile::ROAD | tile::DASH_H | tile::DASH_V | tile::SIDEWALK);
+                if !is_road { continue; }
+                let prev = t;
+                // set_tile calls mark_dirty_region -> triggers localized flow-field updates.
+                self.live.set_tile(li, tile::QUARANTINE);
+                self.live.quarantines.push(QuarantineCell {
+                    li: li as u32,
+                    ttl: self.p.quarantine_ttl,
+                    prev_tile: prev,
+                });
+                self.a.cool[i] = 120;
+                self.a.flash[i] = 5;
+                placed = true;
+                break;
+            }
+        }
+        if placed || self.tick_timer(i, step) {
+            self.a.behavior[i] = state::HZ_PATROL;
+            self.a.ability[i] = self.p.hazmat_replan_ticks;
+        }
+    }
+
+    fn hz_rescue(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let p = self.a.partner[i] as usize;
+        if self.a.partner[i] == NO_AGENT
+            || p >= self.a.len()
+            || self.a.flags[p] & (flag::DEAD | flag::EXITED) != 0
+        {
+            self.a.partner[i] = NO_AGENT;
+            self.a.behavior[i] = state::HZ_PATROL;
+            return;
+        }
+        let (px, py) = (self.a.x[p], self.a.y[p]);
+        let (dx, dy) = (px - self.a.x[i], py - self.a.y[i]);
+        let d2 = dx * dx + dy * dy;
+        if d2 <= 5.5 * 5.5 {
+            // Calm the civilian and nudge them toward lower danger.
+            if matches!(self.a.behavior[p], state::H_FLEE | state::H_AVOID | state::H_ALERT) {
+                self.a.behavior[p] = state::H_EVAC;
+                self.a.state_t[p] = 60;
+            }
+            self.a.flash[i] = 3;
+            self.a.partner[i] = NO_AGENT;
+            self.a.behavior[i] = state::HZ_PATROL;
+            self.a.ability[i] = self.p.hazmat_replan_ticks;
+            return;
+        }
+        if self.tick_timer(i, step) {
+            self.a.partner[i] = NO_AGENT;
+            self.a.behavior[i] = state::HZ_PATROL;
+            return;
+        }
+        self.a.heading[i] = dy.atan2(dx);
+        self.mv(i, self.p.hazmat_speed, step, false, Some((px, py)));
+    }
+
+    fn hz_retreat(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let h = self.steer_cult_cover(i, Some((self.a.goal_x[i], self.a.goal_y[i])));
+        self.a.heading[i] = h;
+        self.mv(i, self.p.hazmat_speed * 1.15, step, true, None);
+        if self.tick_timer(i, step) {
+            self.a.behavior[i] = state::HZ_PATROL;
+            self.a.ability[i] = 15;
+        }
+    }
+
+    // -------------------------------------------------------- Scavengers (GOAP + FSM)
+
+    fn nearest_safehouse(&self, x: f32, y: f32) -> Option<(usize, f32)> {
+        let mut best: Option<(usize, f32)> = None;
+        for (idx, sh) in self.live.safehouses.iter().enumerate() {
+            let d2 = (sh.x - x).powi(2) + (sh.y - y).powi(2);
+            if best.map_or(true, |b| d2 < b.1) {
+                best = Some((idx, d2));
+            }
+        }
+        best
+    }
+
+    /// Fixed-priority zero-alloc GOAP planner for Scavengers (stealth/cover loot & hoard).
+    fn scav_replan(&mut self, i: usize) {
+        // Always flee active combat or visible hostiles.
+        if self.a.hit[i] > 0 {
+            if let Some((hj, _)) = self.nearest_hostile(i) {
+                self.a.goal_x[i] = self.a.x[hj];
+                self.a.goal_y[i] = self.a.y[hj];
+            } else {
+                self.a.goal_x[i] = self.a.x[i] - self.a.heading[i].cos() * 8.0;
+                self.a.goal_y[i] = self.a.y[i] - self.a.heading[i].sin() * 8.0;
+            }
+            self.a.behavior[i] = state::SC_FLEE;
+            self.a.state_t[i] = 45;
+            self.a.ability[i] = self.p.scav_replan_ticks;
+            return;
+        }
+        if let Some((hj, _)) = self.nearest_hostile(i) {
+            self.a.goal_x[i] = self.a.x[hj];
+            self.a.goal_y[i] = self.a.y[hj];
+            self.a.behavior[i] = state::SC_FLEE;
+            self.a.state_t[i] = 40;
+            self.a.ability[i] = self.p.scav_replan_ticks;
+            return;
+        }
+        if self.a.cargo[i] >= self.p.scav_carry_cap {
+            self.a.behavior[i] = state::SC_HOARD;
+            self.a.ability[i] = self.p.scav_replan_ticks;
+            return;
+        }
+        let li = self.live.local_tile(self.a.x[i], self.a.y[i]);
+        if self.live.indoor(li) && self.live.tiles[li] != tile::SAFEHOUSE {
+            self.a.behavior[i] = state::SC_LOOT;
+            self.a.state_t[i] = self.p.scav_loot_ticks;
+            self.a.ability[i] = self.p.scav_replan_ticks;
+            return;
+        }
+        self.a.behavior[i] = state::SC_SCOUT;
+        self.a.ability[i] = self.p.scav_replan_ticks;
+    }
+
+    fn sc_scout(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        if self.a.ability[i] == 0 {
+            self.scav_replan(i);
+            if self.a.behavior[i] != state::SC_SCOUT { return; }
+        }
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        let li = self.live.local_tile(x, y);
+        if self.live.indoor(li) && self.live.tiles[li] != tile::SAFEHOUSE {
+            self.a.behavior[i] = state::SC_LOOT;
+            self.a.state_t[i] = self.p.scav_loot_ticks;
+            return;
+        }
+        // Blend shelter flow-field direction (leads to buildings) with cover-hugging heuristic.
+        let sdir = self.live.shelter.dir[li];
+        if sdir != NONE {
+            let (vx, vy) = DIR_VEC[sdir as usize];
+            let base = vy.atan2(vx);
+            self.a.heading[i] = base;
+        }
+        let cover_h = self.steer_cult_cover(i, None);
+        self.a.heading[i] = cover_h;
+        self.mv(i, self.p.scav_speed, step, false, None);
+    }
+
+    fn sc_loot(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        if let Some((hj, _)) = self.nearest_hostile(i) {
+            self.a.goal_x[i] = self.a.x[hj];
+            self.a.goal_y[i] = self.a.y[hj];
+            self.a.behavior[i] = state::SC_FLEE;
+            self.a.state_t[i] = 45;
+            return;
+        }
+        if self.tick_timer(i, step) {
+            self.a.cargo[i] = self.a.cargo[i].saturating_add(2).min(self.p.scav_carry_cap);
+            self.a.flash[i] = 3;
+            if self.a.cargo[i] >= self.p.scav_carry_cap {
+                self.a.behavior[i] = state::SC_HOARD;
+            } else {
+                self.a.behavior[i] = state::SC_SCOUT;
+                self.a.ability[i] = self.p.scav_replan_ticks;
+            }
+        }
+    }
+
+    fn sc_hoard(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        if let Some((hj, _)) = self.nearest_hostile(i) {
+            self.a.goal_x[i] = self.a.x[hj];
+            self.a.goal_y[i] = self.a.y[hj];
+            self.a.behavior[i] = state::SC_FLEE;
+            self.a.state_t[i] = 45;
+            return;
+        }
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        let sh = self.nearest_safehouse(x, y);
+        if sh.is_none() {
+            let li = self.live.local_tile(x, y);
+            if self.live.safehouses.len() < self.p.max_safehouses
+                && self.live.walk[li] != 0
+                && self.live.tile_flags[li] & tile_flag::PROTECTED == 0
+            {
+                let (tx, ty) = ((x * 0.25).floor() as i32, (y * 0.25).floor() as i32);
+                self.live.set_tile(li, tile::SAFEHOUSE);
+                self.live.safehouses.push(Safehouse {
+                    tx,
+                    ty,
+                    x,
+                    y,
+                    stash: self.a.cargo[i] as u16,
+                });
+                self.a.cargo[i] = 0;
+                self.a.flash[i] = 6;
+                self.a.behavior[i] = state::SC_SCOUT;
+                self.a.ability[i] = self.p.scav_replan_ticks;
+                return;
+            }
+        }
+        if let Some((si, d2)) = sh {
+            let (sx, sy) = (self.live.safehouses[si].x, self.live.safehouses[si].y);
+            if d2 <= 6.0 * 6.0 {
+                self.live.safehouses[si].stash = self.live.safehouses[si].stash.saturating_add(self.a.cargo[i] as u16);
+                self.a.cargo[i] = 0;
+                self.a.flash[i] = 5;
+                self.a.behavior[i] = state::SC_SCOUT;
+                self.a.ability[i] = self.p.scav_replan_ticks;
+                return;
+            }
+            self.a.heading[i] = (sy - y).atan2(sx - x);
+            self.mv(i, self.p.scav_speed, step, false, Some((sx, sy)));
+        } else {
+            self.a.behavior[i] = state::SC_SCOUT;
+        }
+    }
+
+    fn sc_flee(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let h = self.steer_cult_cover(i, Some((self.a.goal_x[i], self.a.goal_y[i])));
+        self.a.heading[i] = h;
+        self.mv(i, self.p.scav_flee_speed, step, true, None);
+        if self.tick_timer(i, step) {
+            self.a.behavior[i] = state::SC_SCOUT;
+            self.a.ability[i] = 15;
+        }
+    }
+
+    // -------------------------------------------------------- Riot Police (FSM)
+
+    fn rp_hold(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        let (gx, gy) = (self.a.goal_x[i], self.a.goal_y[i]);
+        if (x - gx).powi(2) + (y - gy).powi(2) > 16.0 * 16.0 {
+            self.a.behavior[i] = state::RP_REFORM;
+            self.a.state_t[i] = 60;
+            return;
+        }
+        // Check for hostiles or dense/panicking crowd pressing the chokepoint.
+        let pr2 = self.p.riot_push_range * self.p.riot_push_range;
+        let my_f = faction::RIOT_POLICE;
+        let mask = self.p.hostile_mask(my_f);
+        let a = &*self.a;
+        let mut trigger = false;
+        let mut seen = 0u32;
+        self.live.grid.for_within(x, y, self.p.riot_push_range, |j| {
+            let j = j as usize;
+            seen += 1;
+            if j != i && j < a.len() && a.flags[j] & (flag::DEAD | flag::EXITED) == 0 {
+                let d2 = (a.x[j] - x).powi(2) + (a.y[j] - y).powi(2);
+                if d2 <= pr2 {
+                    let f = faction::of_kind(a.kind[j]);
+                    if (mask & faction::bit(f)) != 0
+                        || (a.kind[j] == HUMAN && matches!(a.behavior[j], state::H_FLEE | state::H_ALERT))
+                    {
+                        trigger = true;
+                        return false;
+                    }
+                }
+            }
+            seen < SENSE_BUDGET
+        });
+        if trigger {
+            self.a.behavior[i] = state::RP_PUSH;
+            self.a.state_t[i] = 20;
+            return;
+        }
+        let _ = step;
+    }
+
+    fn rp_push(&mut self, w: u32) {
+        let (i, step, full) = unpack(w);
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        let pr = self.p.riot_push_range;
+        let pr2 = pr * pr;
+        let force = self.p.riot_push_force;
+        let mask = self.p.hostile_mask(faction::RIOT_POLICE);
+        let crush_th = self.p.riot_crush_density;
+        let mut pushed = 0u32;
+        let mut first_target: Option<(usize, f32)> = None;
+        let mut targets = [(0usize, 0.0f32, false); 6];
+        let mut tcount = 0usize;
+        {
+            let g = &self.live.grid;
+            let (cx0, cy0) = g.cell_xy(x - pr, y - pr);
+            let (cx1, cy1) = g.cell_xy(x + pr, y + pr);
+            for gy in cy0..=cy1 {
+                for gx in cx0..=cx1 {
+                    if tcount >= 6 { break; }
+                    for &j in g.cell(gx, gy) {
+                        if tcount >= 6 { break; }
+                        let j = j as usize;
+                        if j == i || j >= self.a.len() || self.a.flags[j] & (flag::DEAD | flag::EXITED) != 0 {
+                            continue;
+                        }
+                        let fk = faction::of_kind(self.a.kind[j]);
+                        // Never shove allied Army/Hazmat/Riot Police.
+                        if fk == faction::RIOT_POLICE || fk == faction::ARMY || fk == faction::HAZMAT {
+                            continue;
+                        }
+                        let is_hostile = (mask & faction::bit(fk)) != 0;
+                        let dx = self.a.x[j] - x;
+                        let dy = self.a.y[j] - y;
+                        let d2 = dx * dx + dy * dy;
+                        if d2 > pr2 { continue; }
+                        targets[tcount] = (j, d2, is_hostile);
+                        tcount += 1;
+                    }
+                }
+            }
+        }
+        for &(j, d2, is_hostile) in &targets[..tcount] {
+            let dx = self.a.x[j] - x;
+            let dy = self.a.y[j] - y;
+            let d = d2.sqrt().max(0.1);
+            let (nx, ny) = (dx / d, dy / d);
+            let (mut px, mut py) = (self.a.x[j], self.a.y[j]);
+            self.live.try_move(&mut px, &mut py, nx * force, ny * force);
+            self.a.x[j] = px;
+            self.a.y[j] = py;
+            if !is_hostile && self.a.kind[j] == HUMAN && matches!(self.a.behavior[j], state::H_FLEE | state::H_ALERT) {
+                self.a.behavior[j] = state::H_AVOID;
+                self.a.state_t[j] = 15;
+            }
+            if is_hostile && first_target.is_none() {
+                first_target = Some((j, d2));
+            }
+            // Crush pileup risk: if pushed into a densely packed cell, inflict crush damage.
+            let (tcx, tcy) = self.live.grid.cell_xy(px, py);
+            if self.live.grid.cell(tcx, tcy).len() >= crush_th {
+                self.live.riot_crush_events += 1;
+                self.damage_agent(j, 1, full);
+            }
+            pushed += 1;
+        }
+        // Baton / shield strike on closest hostile.
+        if let Some((tj, d2)) = first_target {
+            if d2 <= 5.5 * 5.5 && self.a.cool[i] == 0 {
+                self.a.cool[i] = 18;
+                self.a.heading[i] = (self.a.y[tj] - y).atan2(self.a.x[tj] - x);
+                self.damage_agent(tj, 1, full);
+            }
+        }
+        if pushed > 0 {
+            self.a.flash[i] = 2;
+        }
+        if self.tick_timer(i, step) || pushed == 0 {
+            self.a.behavior[i] = state::RP_HOLD;
+        }
+    }
+
+    fn rp_reform(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let (gx, gy) = (self.a.goal_x[i], self.a.goal_y[i]);
+        let (dx, dy) = (gx - self.a.x[i], gy - self.a.y[i]);
+        if dx * dx + dy * dy <= 4.0 * 4.0 || self.tick_timer(i, step) {
+            self.a.behavior[i] = state::RP_HOLD;
+            return;
+        }
+        self.a.heading[i] = dy.atan2(dx);
+        self.mv(i, self.p.riot_speed, step, false, Some((gx, gy)));
+    }
+
+    // -------------------------------------------------------- Wild Dogs / Rats (FSM + boids + scent)
+
+    /// Cheap zero-alloc boids steering over up to 12 nearby packmates.
+    fn wildlife_boids(&self, i: usize) -> (f32, f32) {
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        let (mut sep_x, mut sep_y) = (0.0f32, 0.0f32);
+        let (mut ali_x, mut ali_y) = (0.0f32, 0.0f32);
+        let (mut coh_x, mut coh_y) = (0.0f32, 0.0f32);
+        let mut cnt = 0u32;
+        self.live.grid.for_within(x, y, 10.0, |j| {
+            let j = j as usize;
+            if j != i && j < self.a.len() && self.a.kind[j] == WILDLIFE && self.a.flags[j] & (flag::DEAD | flag::EXITED) == 0 {
+                let dx = self.a.x[j] - x;
+                let dy = self.a.y[j] - y;
+                let d2 = dx * dx + dy * dy;
+                if d2 > 0.001 && d2 < 20.0 {
+                    let inv = 1.0 / d2;
+                    sep_x -= dx * inv;
+                    sep_y -= dy * inv;
+                }
+                ali_x += self.a.heading[j].cos();
+                ali_y += self.a.heading[j].sin();
+                coh_x += self.a.x[j];
+                coh_y += self.a.y[j];
+                cnt += 1;
+            }
+            cnt < 12
+        });
+        if cnt == 0 { return (0.0, 0.0); }
+        let inv = 1.0 / cnt as f32;
+        let sx = sep_x * 1.4 + ali_x * inv * 0.4 + (coh_x * inv - x) * 0.08;
+        let sy = sep_y * 1.4 + ali_y * inv * 0.4 + (coh_y * inv - y) * 0.08;
+        (sx, sy)
+    }
+
+    /// O(1) 4-neighbor scent gradient on the coarse scent grid.
+    #[inline]
+    fn sample_scent_grad(&self, x: f32, y: f32) -> (f32, f32, f32) {
+        let w = self.live.dw;
+        let (ox, oy) = (self.live.ox as f32 * TILE, self.live.oy as f32 * TILE);
+        let cx = (((x - ox) / DANGER_CELL) as i32).clamp(1, w as i32 - 2) as usize;
+        let cy = (((y - oy) / DANGER_CELL) as i32).clamp(1, w as i32 - 2) as usize;
+        let c = cy * w + cx;
+        let val = self.live.scent[c];
+        let gx = self.live.scent[c + 1] - self.live.scent[c - 1];
+        let gy = self.live.scent[c + w] - self.live.scent[c - w];
+        (val, gx, gy)
+    }
+
+    fn wl_roam(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        // Drawn to corpses within 24 units.
+        for corpse in &self.live.corpses {
+            let d2 = (corpse.x - x).powi(2) + (corpse.y - y).powi(2);
+            if d2 <= 24.0 * 24.0 {
+                self.a.goal_x[i] = corpse.x;
+                self.a.goal_y[i] = corpse.y;
+                self.a.behavior[i] = state::WL_SCAVENGE;
+                self.a.state_t[i] = 90;
+                return;
+            }
+        }
+        if let Some((hj, _)) = self.nearest_hostile(i) {
+            self.a.partner[i] = hj as u32;
+            self.a.behavior[i] = state::WL_FLANK;
+            self.a.state_t[i] = 60;
+            return;
+        }
+        let (bx, by) = self.wildlife_boids(i);
+        let (sval, sgx, sgy) = self.sample_scent_grad(x, y);
+        let mut vx = self.a.heading[i].cos() * 0.4 + bx;
+        let mut vy = self.a.heading[i].sin() * 0.4 + by;
+        if sval >= self.p.wildlife_scent_thresh && (sgx.abs() + sgy.abs()) > 0.01 {
+            vx += sgx * 2.5;
+            vy += sgy * 2.5;
+        } else {
+            let j = (self.rng.f32() - 0.5) * 0.5;
+            let h = self.a.heading[i] + j;
+            vx += h.cos() * 0.5;
+            vy += h.sin() * 0.5;
+        }
+        self.a.heading[i] = vy.atan2(vx);
+        self.mv(i, self.p.wildlife_speed, step, false, None);
+    }
+
+    fn wl_scavenge(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        if self.a.hit[i] > 0 {
+            self.a.behavior[i] = state::WL_FLEE;
+            self.a.state_t[i] = 30;
+            return;
+        }
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        let (gx, gy) = (self.a.goal_x[i], self.a.goal_y[i]);
+        let (dx, dy) = (gx - x, gy - y);
+        let d2 = dx * dx + dy * dy;
+        if d2 <= 4.5 * 4.5 {
+            // Feed on nearest corpse if present.
+            if let Some(pos) = self.live.corpses.iter().position(|c| (c.x - x).powi(2) + (c.y - y).powi(2) <= 6.0 * 6.0) {
+                if self.live.corpses[pos].ttl > 120 {
+                    self.live.corpses[pos].ttl -= 120;
+                } else {
+                    self.live.corpses.swap_remove(pos);
+                }
+                self.a.flash[i] = 2;
+            }
+            self.a.behavior[i] = state::WL_ROAM;
+            return;
+        }
+        if self.tick_timer(i, step) {
+            self.a.behavior[i] = state::WL_ROAM;
+            return;
+        }
+        let (bx, by) = self.wildlife_boids(i);
+        self.a.heading[i] = (dy + by * 2.0).atan2(dx + bx * 2.0);
+        self.mv(i, self.p.wildlife_speed, step, false, Some((gx, gy)));
+    }
+
+    fn wl_flank(&mut self, w: u32) {
+        let (i, step, full) = unpack(w);
+        if self.a.hit[i] > 0 && self.a.ammo[i] <= 1 {
+            self.a.partner[i] = NO_AGENT;
+            self.a.behavior[i] = state::WL_FLEE;
+            self.a.state_t[i] = 36;
+            return;
+        }
+        let p = self.a.partner[i] as usize;
+        if self.a.partner[i] == NO_AGENT || p >= self.a.len() || self.a.flags[p] & (flag::DEAD | flag::EXITED) != 0 {
+            self.a.partner[i] = NO_AGENT;
+            self.a.behavior[i] = state::WL_ROAM;
+            return;
+        }
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        let (tx, ty) = (self.a.x[p], self.a.y[p]);
+        let (dx, dy) = (tx - x, ty - y);
+        let d2 = dx * dx + dy * dy;
+        if d2 <= 3.5 * 3.5 && self.a.cool[i] == 0 {
+            self.a.cool[i] = 16;
+            self.damage_agent(p, 1, full);
+            self.a.flash[i] = 2;
+        }
+        if d2 > 22.0 * 22.0 || self.tick_timer(i, step) {
+            self.a.partner[i] = NO_AGENT;
+            self.a.behavior[i] = state::WL_ROAM;
+            return;
+        }
+        // Tangential flank offset: phase bit picks left or right flank arc.
+        let side = if self.a.phase[i] & 1 == 0 { 1.0 } else { -1.0 };
+        let flank_w = if d2 > 5.0 * 5.0 { 0.45 * side } else { 0.0 };
+        let (bx, by) = self.wildlife_boids(i);
+        let vx = dx - dy * flank_w + bx * 2.0;
+        let vy = dy + dx * flank_w + by * 2.0;
+        self.a.heading[i] = vy.atan2(vx);
+        self.mv(i, self.p.wildlife_flank_speed, step, true, Some((tx, ty)));
+    }
+
+    fn wl_flee(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        if let Some((hj, _)) = self.nearest_hostile(i) {
+            self.a.heading[i] = (self.a.y[i] - self.a.y[hj]).atan2(self.a.x[i] - self.a.x[hj]);
+        }
+        self.mv(i, self.p.wildlife_flee_speed, step, true, None);
+        if self.tick_timer(i, step) {
+            self.a.behavior[i] = state::WL_ROAM;
         }
     }
 }
@@ -6557,5 +7666,114 @@ mod tests {
         assert!(sim.live.mycelium_tiles > init_tiles, "mycelium should spread over walkable tiles");
         assert!(sim.live.danger_at(x, y) > 0.0, "mycelium should deposit panic/danger pressure");
         assert!(end_spores > init_spores, "mycelium should reanimate corpse into a spore-walker ({init_spores} -> {end_spores})");
+    }
+
+    #[test]
+    fn configurable_hostility_matrix_toggles_chaos() {
+        let (mut sim, _, _) = lab();
+        assert!(!sim.params.is_hostile(faction::ARMY, faction::RIOT_POLICE));
+        assert!(!sim.params.is_hostile(faction::CIVILIAN, faction::HAZMAT));
+        assert!(!sim.params.is_hostile(faction::HAZMAT, faction::RIOT_POLICE));
+        sim.set_all_vs_all_chaos(true);
+        for a in 0..faction::COUNT as u8 {
+            assert!(!sim.params.is_hostile(a, a));
+            for b in 0..faction::COUNT as u8 {
+                if a != b {
+                    assert!(sim.params.is_hostile(a, b), "chaos mode should make {a} hostile to {b}");
+                }
+            }
+        }
+        sim.set_all_vs_all_chaos(false);
+        assert!(!sim.params.is_hostile(faction::ARMY, faction::RIOT_POLICE));
+        sim.params.set_hostile(faction::ARMY, faction::RIOT_POLICE, true);
+        assert!(sim.params.is_hostile(faction::ARMY, faction::RIOT_POLICE));
+        assert!(sim.params.is_hostile(faction::RIOT_POLICE, faction::ARMY));
+    }
+
+    #[test]
+    fn hazmat_extinguishes_fire_and_erects_quarantine_updating_flow_fields() {
+        let (mut sim, x, y) = lab();
+        assert!(sim.ignite_fire(x + 8.0, y, 0) > 0);
+        assert_eq!(sim.live.fires.len(), 1);
+        let h_cnt = sim.spawn_hazmat(x, y, 2);
+        assert_eq!(h_cnt, 2);
+        // Set first Hazmat directly to extinguish the nearby fire, second to quarantine.
+        sim.agents.goal_x[0] = x + 8.0;
+        sim.agents.goal_y[0] = y;
+        sim.agents.behavior[0] = state::HZ_EXTINGUISH;
+        sim.agents.state_t[0] = 60;
+        sim.agents.cool[1] = 0;
+        sim.agents.behavior[1] = state::HZ_QUARANTINE;
+        sim.agents.state_t[1] = 30;
+        sim.live.rally_dirty = false;
+        for _ in 0..45 {
+            sim.step();
+        }
+        assert!(sim.live.fires.is_empty(), "hazmat should extinguish the nearby fire");
+        assert!(sim.live.quarantines.len() >= 1 || sim.live.rally_dirty || sim.live.evac_stale,
+            "quarantine placement should record a barrier or mark flow fields dirty");
+    }
+
+    #[test]
+    fn scavenger_loots_hoards_and_flees_combat() {
+        let (mut sim, x, y) = lab();
+        assert_eq!(sim.spawn_scavengers(x, y, 1), 1);
+        let si = 0usize;
+        // Simulate looting completion to fill cargo and hoard at a safehouse.
+        sim.agents.cargo[si] = sim.params.scav_carry_cap;
+        sim.agents.behavior[si] = state::SC_HOARD;
+        for _ in 0..5 {
+            sim.step();
+        }
+        assert!(!sim.live.safehouses.is_empty(), "scavenger should establish a safehouse when hoarding");
+        assert!(sim.live.safehouses[0].stash >= sim.params.scav_carry_cap as u16, "safehouse stash should receive cargo");
+
+        // Introduce a nearby hostile zombie and verify scavenger flees combat.
+        let _z = sim.agents.push(sim.agents.x[si] + 5.0, sim.agents.y[si], ZOMBIE, 0, 0, 0.0, 1);
+        sim.agents.ability[si] = 0;
+        sim.step();
+        assert_eq!(sim.agents.behavior[si], state::SC_FLEE, "scavenger must flee active combat");
+    }
+
+    #[test]
+    fn riot_police_holds_chokepoint_pushes_crowd_and_risks_crush() {
+        let (mut sim, x, y) = lab();
+        sim.params.riot_crush_density = 4;
+        assert_eq!(sim.spawn_riot_police(x, y, 1), 1);
+        let mut init_dists = Vec::new();
+        for k in 0..8 {
+            let ang = (k as f32) * std::f32::consts::TAU / 8.0;
+            let cx = x + ang.cos() * 3.0;
+            let cy = y + ang.sin() * 3.0;
+            let h = sim.agents.push(cx, cy, HUMAN, 0, 0, ang, k as u8) as usize;
+            sim.agents.behavior[h] = state::H_FLEE;
+            sim.agents.state_t[h] = 60;
+            init_dists.push(((cx - x).powi(2) + (cy - y).powi(2)).sqrt());
+        }
+        for _ in 0..10 {
+            sim.step();
+        }
+        let max_d = (1..sim.agents.len())
+            .filter(|&k| sim.agents.kind[k] == HUMAN)
+            .map(|k| ((sim.agents.x[k] - x).powi(2) + (sim.agents.y[k] - y).powi(2)).sqrt())
+            .fold(0.0f32, f32::max);
+        assert!(max_d > 3.5, "riot police should push panicking crowd back (max_d={max_d:.2})");
+        assert!(sim.live.riot_crush_events > 0, "dense push should risk crowd crush events");
+    }
+
+    #[test]
+    fn wildlife_follows_scent_to_corpse_and_flanks_in_pack() {
+        let (mut sim, x, y) = lab();
+        sim.live.corpses.push(Corpse { x: x + 12.0, y, ttl: 600 });
+        assert_eq!(sim.spawn_wildlife(x, y, 4), 4);
+        for _ in 0..SCENT_EVERY + 2 {
+            sim.step();
+        }
+        let max_scent = sim.live.scent.iter().copied().fold(0.0f32, f32::max);
+        assert!(max_scent > 0.0, "corpse should emit scent on coarse scent grid");
+        let scav_or_moved = (0..sim.agents.len()).any(|i| {
+            sim.agents.kind[i] == WILDLIFE && (sim.agents.behavior[i] == state::WL_SCAVENGE || sim.agents.x[i] > x + 1.0)
+        });
+        assert!(scav_or_moved, "wildlife pack should react to corpse/scent");
     }
 }

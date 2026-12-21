@@ -80,6 +80,36 @@ pub mod faction {
     /// Flat hostility bitmask table: default all-vs-all hostile with explicit overrides.
     pub const HOSTILITY_MASK: [u32; COUNT] = build_hostility_matrix();
 
+    /// Build a pure all-vs-all hostility matrix (every faction hostile to every other, irreflexive).
+    pub const fn build_all_vs_all_matrix() -> [u32; COUNT] {
+        let mut m = [0u32; COUNT];
+        let mut i = 0usize;
+        while i < COUNT {
+            m[i] = ALL_MASK & !(1u32 << i);
+            i += 1;
+        }
+        m
+    }
+
+    /// Flat all-vs-all chaos hostility bitmask table.
+    pub const ALL_VS_ALL_MASK: [u32; COUNT] = build_all_vs_all_matrix();
+
+    /// Symmetrically toggle hostility between factions `a` and `b` in a configurable matrix.
+    /// No-op if `a == b` or out of bounds.
+    #[inline]
+    pub fn set_hostile_pair(matrix: &mut [u32; COUNT], a: u8, b: u8, hostile: bool) {
+        if a == b || a as usize >= COUNT || b as usize >= COUNT {
+            return;
+        }
+        if hostile {
+            matrix[a as usize] |= 1u32 << b;
+            matrix[b as usize] |= 1u32 << a;
+        } else {
+            matrix[a as usize] &= !(1u32 << b);
+            matrix[b as usize] &= !(1u32 << a);
+        }
+    }
+
     /// Maps compact agent `kind` IDs to their faction ID. `HUMAN` and `INFECTED` share `CIVILIAN`.
     pub const KIND_TO_FACTION: [u8; 18] = [
         CIVILIAN, CIVILIAN, ZOMBIE, CULT, ALIEN, ROBOT, ARMY,
@@ -256,7 +286,27 @@ pub mod state {
     pub const S_SHAMBLE: u8 = 62;
     pub const S_INFECT: u8 = 63;
     pub const S_BLOOM: u8 = 64;
-    pub const COUNT: usize = 65;
+    /// Hazmat / Fire Crew (GOAP + FSM: rescue vs. containment).
+    pub const HZ_PATROL: u8 = 65;
+    pub const HZ_EXTINGUISH: u8 = 66;
+    pub const HZ_QUARANTINE: u8 = 67;
+    pub const HZ_RESCUE: u8 = 68;
+    pub const HZ_RETREAT: u8 = 69;
+    /// Scavengers (GOAP + FSM: stealth/cover looting, safehouse hoarding).
+    pub const SC_SCOUT: u8 = 70;
+    pub const SC_LOOT: u8 = 71;
+    pub const SC_HOARD: u8 = 72;
+    pub const SC_FLEE: u8 = 73;
+    /// Riot Police (FSM: chokepoint hold & crowd-push suppression).
+    pub const RP_HOLD: u8 = 74;
+    pub const RP_PUSH: u8 = 75;
+    pub const RP_REFORM: u8 = 76;
+    /// Wild Dogs / Rats (FSM: lightweight pack-flankers + scent scavenging).
+    pub const WL_ROAM: u8 = 77;
+    pub const WL_SCAVENGE: u8 = 78;
+    pub const WL_FLANK: u8 = 79;
+    pub const WL_FLEE: u8 = 80;
+    pub const COUNT: usize = 81;
     pub const NAMES: [&str; COUNT] = [
         "IDLE", "WANDER", "ALERT", "FLEE", "AVOID", "EVAC", "Z-WANDER", "HUNT", "LURED", "CHASE",
         "GRABBED", "INVESTIGATE", "SCREAM", "FEED", "RALLY", "HOLD", "FORTIFY", "LEAD", "FOLLOW", "SIEGE", "BASH",
@@ -271,6 +321,10 @@ pub mod state {
         "T-DORMANT", "T-SENSE", "T-ERUPT", "T-SWEEP", "T-DRAG", "T-RETRACT",
         "B-OOZE", "B-ENGULF", "B-DIGEST", "B-SPLIT",
         "S-SHAMBLE", "S-INFECT", "S-BLOOM",
+        "HZ-PATROL", "HZ-EXTING", "HZ-QUARAN", "HZ-RESCUE", "HZ-RETREAT",
+        "SC-SCOUT", "SC-LOOT", "SC-HOARD", "SC-FLEE",
+        "RP-HOLD", "RP-PUSH", "RP-REFORM",
+        "WL-ROAM", "WL-SCAV", "WL-FLANK", "WL-FLEE",
     ];
 }
 
@@ -379,6 +433,10 @@ impl Agents {
             TENTACLE => state::T_DORMANT,
             BLOB => state::B_OOZE,
             MYCELIUM => state::S_SHAMBLE,
+            HAZMAT => state::HZ_PATROL,
+            SCAVENGER => state::SC_SCOUT,
+            RIOT_POLICE => state::RP_HOLD,
+            WILDLIFE => state::WL_ROAM,
             _ => state::H_WANDER,
         };
         let init_ammo = match kind {
@@ -387,6 +445,10 @@ impl Agents {
             ROBOT => 4,
             TENTACLE => 6,
             MYCELIUM => 2,
+            HAZMAT => 4,
+            SCAVENGER => 3,
+            RIOT_POLICE => 5,
+            WILDLIFE => 2,
             _ if flags & flag::ARMED != 0 => 6,
             _ => 0,
         };

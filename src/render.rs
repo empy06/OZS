@@ -6,15 +6,15 @@
 //!   cities shown as a dithered density of their district buckets.
 //! - Regional (zoom < 0.2): 4×4-tile cells, ordered-dither heatmap from the same slots.
 
-use crate::agents::{flag, state, variant, ALIEN, ARMY, BLOB, CULTIST, HUMAN, INFECTED, MYCELIUM, ROBOT, TENTACLE, ZOMBIE};
+use crate::agents::{flag, state, variant, ALIEN, ARMY, BLOB, CULTIST, HAZMAT, HUMAN, INFECTED, MYCELIUM, RIOT_POLICE, ROBOT, SCAVENGER, TENTACLE, WILDLIFE, ZOMBIE};
 use crate::font::{draw_text, fill_rect, text_width};
 use crate::macro_graph::MacroGraph;
 use crate::palette::{slot, PALETTES};
 use crate::rng::hash01;
 use crate::sim::{NoiseKind, Sim, Weather, RIPPLE_TICKS, SLOW_EVERY};
 use crate::sprites::{
-    SpriteBank, KIND_ALIEN, KIND_ARMY, KIND_BLOB, KIND_BRUTE, KIND_CULTIST, KIND_HUMAN, KIND_ROBOT, KIND_SCREAMER,
-    KIND_SPORE, KIND_ZOMBIE,
+    SpriteBank, KIND_ALIEN, KIND_ARMY, KIND_BLOB, KIND_BRUTE, KIND_CULTIST, KIND_HAZMAT, KIND_HUMAN, KIND_RIOT,
+    KIND_ROBOT, KIND_SCAVENGER, KIND_SCREAMER, KIND_SPORE, KIND_WILDLIFE, KIND_ZOMBIE,
 };
 use crate::world::{tile, World, TILE};
 
@@ -100,6 +100,9 @@ fn tile_slot(t: u8) -> u8 {
         tile::OUTPOST => slot::OUTPOST_TILE,
         tile::SEWER => slot::SEWER_TILE,
         tile::MYCELIUM => slot::MYCELIUM_TILE,
+        tile::FIRE => slot::FIRE_TILE,
+        tile::QUARANTINE => slot::QUARANTINE_TILE,
+        tile::SAFEHOUSE => slot::SAFEHOUSE_TILE,
         _ => slot::ASPHALT,
     }
 }
@@ -133,6 +136,13 @@ fn tile_pattern(t: u8, sx: i32, sy: i32, tx: i32, ty: i32) -> u8 {
         tile::SEWER if sy == 1 && (sx == 0 || sx == 3) => slot::WALL,
         // Mycelium carpet: mottled dark violet with glowing spore specks.
         tile::MYCELIUM if ((sx + tx * 3) & 3 == 1) && ((sy + ty * 5) & 3 == 2) => slot::SPORE_CAP,
+        // Fire hazard: flickering orange/yellow flame flecks.
+        tile::FIRE if ((sx + sy + tx) & 1 == 0) && sy < 3 => slot::FLARE,
+        tile::FIRE if (sx == 1 || sx == 2) && (sy == 1 || sy == 2) => slot::BLOOD,
+        // Quarantine barrier: caution-yellow & dark-wall diagonal hazard stripes.
+        tile::QUARANTINE if (sx + sy + tx + ty) & 1 == 0 => slot::WALL,
+        // Safehouse stash: crate/box corner border.
+        tile::SAFEHOUSE if (sx == 1 || sx == 2) && (sy == 1 || sy == 2) => slot::SCAV_HOOD,
         _ => tile_slot(t),
     }
 }
@@ -142,7 +152,7 @@ fn rank(s: u8) -> u8 {
     match s {
         slot::HUMAN_BODY | slot::COP_BODY => 1,
         slot::BLOOD => 2,
-        slot::CULT_BODY | slot::ROBOT_BODY | slot::ALIEN_BODY | slot::ARMY_BODY | slot::ARMY_VEH | slot::SPORE_BODY | slot::BLOB_BODY | slot::TENTACLE_BODY => 3,
+        slot::CULT_BODY | slot::ROBOT_BODY | slot::ALIEN_BODY | slot::ARMY_BODY | slot::ARMY_VEH | slot::SPORE_BODY | slot::BLOB_BODY | slot::TENTACLE_BODY | slot::HAZMAT_BODY | slot::SCAV_BODY | slot::RIOT_BODY | slot::WILDLIFE_BODY => 3,
         slot::ZOMBIE_BODY => 4,
         _ => 0,
     }
@@ -374,6 +384,10 @@ impl Renderer {
                             ARMY => KIND_ARMY,
                             BLOB => KIND_BLOB,
                             MYCELIUM => KIND_SPORE,
+                            HAZMAT => KIND_HAZMAT,
+                            SCAVENGER => KIND_SCAVENGER,
+                            RIOT_POLICE => KIND_RIOT,
+                            WILDLIFE => KIND_WILDLIFE,
                             _ => KIND_HUMAN,
                         };
                         let grid = set.get(kind, frame, a.facing[j] as usize & 3);
@@ -385,6 +399,10 @@ impl Renderer {
                             ARMY => [0, slot::ARMY_BODY, slot::ARMY_ACCENT, slot::ARMY_BODY],
                             BLOB => [0, slot::BLOB_BODY, slot::BLOB_CORE, slot::BLOB_CORE],
                             MYCELIUM => [0, slot::SPORE_BODY, slot::SPORE_BODY, slot::SPORE_CAP],
+                            HAZMAT => [0, slot::HAZMAT_BODY, slot::HAZMAT_VISOR, slot::HAZMAT_BODY],
+                            SCAVENGER => [0, slot::SCAV_BODY, slot::SCAV_HOOD, slot::SCAV_BODY],
+                            RIOT_POLICE => [0, slot::RIOT_BODY, slot::HUMAN_HEAD, slot::RIOT_SHIELD],
+                            WILDLIFE => [0, slot::WILDLIFE_BODY, slot::WILDLIFE_BODY, slot::WILDLIFE_EYE],
                             _ => {
                                 let body = if f & flag::ARMED != 0 { slot::COP_BODY } else { slot::HUMAN_BODY };
                                 [0, body, slot::HUMAN_HEAD, body]
@@ -398,6 +416,9 @@ impl Renderer {
                         if b == state::C_SCATTER && tick & 2 != 0 { map[1] = slot::CIVIC; }
                         if matches!(b, state::A_CARRY | state::A_DELIVER) && tick & 4 != 0 { map[3] = slot::FLASH; }
                         if b == state::R_HARVEST && tick & 2 != 0 { map[3] = slot::FLARE; }
+                        if b == state::HZ_EXTINGUISH && tick & 2 != 0 { map[2] = slot::FLASH; }
+                        if b == state::RP_PUSH && tick & 2 != 0 { map[3] = slot::FLASH; }
+                        if b == state::SC_LOOT && tick & 2 != 0 { map[2] = slot::FLARE; }
                         if b == state::Z_SCREAM && tick & 4 != 0 { map[3] = slot::FLASH; }
                         if zombie && a.hit[j] > 0 && tick & 2 != 0 { map[1] = slot::FLASH; } // brute soaking a hit
                         if zombie && a.variant[j] == variant::SPRINTER && (tick + ph) & 4 == 0 { map[3] = slot::FLARE; } // sprinter accent
@@ -521,6 +542,10 @@ impl Renderer {
                 TENTACLE => slot::TENTACLE_TIP,
                 BLOB => slot::BLOB_BODY,
                 MYCELIUM => slot::SPORE_CAP,
+                HAZMAT => slot::HAZMAT_BODY,
+                SCAVENGER => slot::SCAV_BODY,
+                RIOT_POLICE => slot::RIOT_BODY,
+                WILDLIFE => slot::WILDLIFE_BODY,
                 _ => slot::ZOMBIE_BODY,
             };
             let p = &mut self.low[ly as usize * lw + lx as usize];

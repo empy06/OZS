@@ -32,6 +32,7 @@ fn main() {
     let (cx, cy) = sim.world.cities[0].center_units();
     let mut cam = Camera { cx, cy, zoom: 3.0 };
     let (mut paused, mut speed_i) = (false, 1usize);
+    let mut chaos_mode = false;
     let mut last = Instant::now();
     let mut drag: Option<(f32, f32)> = None;
     let (mut fps, mut fps_acc, mut fps_n) = (60.0f32, 0.0f32, 0u32);
@@ -122,6 +123,30 @@ fn main() {
         if win.is_key_pressed(Key::N, KeyRepeat::No) {
             let (wx, wy) = cam.to_world(mx, my, fw, fh);
             sim.seed_mycelium(wx, wy, 2);
+        }
+        if win.is_key_pressed(Key::F, KeyRepeat::No) {
+            let (wx, wy) = cam.to_world(mx, my, fw, fh);
+            sim.ignite_fire(wx, wy, 1);
+        }
+        if win.is_key_pressed(Key::Y, KeyRepeat::No) {
+            let (wx, wy) = cam.to_world(mx, my, fw, fh);
+            sim.spawn_hazmat(wx, wy, 4);
+        }
+        if win.is_key_pressed(Key::U, KeyRepeat::No) {
+            let (wx, wy) = cam.to_world(mx, my, fw, fh);
+            sim.spawn_scavengers(wx, wy, 5);
+        }
+        if win.is_key_pressed(Key::I, KeyRepeat::No) {
+            let (wx, wy) = cam.to_world(mx, my, fw, fh);
+            sim.spawn_riot_police(wx, wy, 5);
+        }
+        if win.is_key_pressed(Key::J, KeyRepeat::No) {
+            let (wx, wy) = cam.to_world(mx, my, fw, fh);
+            sim.spawn_wildlife(wx, wy, 6);
+        }
+        if win.is_key_pressed(Key::Tab, KeyRepeat::No) {
+            chaos_mode = !chaos_mode;
+            sim.set_all_vs_all_chaos(chaos_mode);
         }
         if win.is_key_pressed(Key::R, KeyRepeat::No) { sim.cycle_weather(); }
         if win.is_key_pressed(Key::H, KeyRepeat::No) { r.show_danger = !r.show_danger; }

@@ -68,6 +68,10 @@ fn main() {
     let danger_overlay = args.iter().any(|a| a == "--danger-overlay");
 
     let (cx, cy) = sim.world.cities[0].center_units();
+    if args.iter().any(|a| a == "--chaos") {
+        sim.set_all_vs_all_chaos(true);
+        println!("hostility: ALL-VS-ALL CHAOS enabled");
+    }
     if args.iter().any(|a| a == "--factions") {
         let (sx, sy) = sim.live.shrines.first().map(|b| (b.x, b.y)).unwrap_or((cx - 24.0, cy - 16.0));
         let (hx, hy) = sim.live.hives.first().map(|b| (b.x, b.y)).unwrap_or((cx + 24.0, cy - 16.0));
@@ -80,7 +84,12 @@ fn main() {
         let st = sim.spawn_tentacle(cx + 36.0, cy).is_some() as usize;
         let sb = sim.spawn_blob(cx - 36.0, cy, sim.params.blob_init_mass).is_some() as usize;
         let smy = sim.seed_mycelium(cx, cy + 36.0, 2);
-        println!("spawned extra factions near bases: {sc} cultists, {sa} aliens, {sr} robots, {sm} army, {st} tentacle, {sb} blob, {smy} myc tiles");
+        let shz = sim.spawn_hazmat(cx - 20.0, cy - 36.0, 6);
+        let ssc = sim.spawn_scavengers(cx + 20.0, cy - 36.0, 8);
+        let srp = sim.spawn_riot_police(cx, cy - 20.0, 6);
+        let swl = sim.spawn_wildlife(cx + 40.0, cy + 28.0, 8);
+        let sfi = sim.ignite_fire(cx - 12.0, cy - 36.0, 1);
+        println!("spawned extra factions near bases: {sc} cultists, {sa} aliens, {sr} robots, {sm} army, {st} tentacle, {sb} blob, {smy} myc tiles, {shz} hazmat, {ssc} scav, {srp} riot, {swl} wildlife, {sfi} fires");
     }
     let cam = Camera { cx, cy, zoom: 3.0 };
     sim.set_view(Some(cam.view_rect(FW, FH)));
@@ -180,8 +189,9 @@ fn main() {
     let veh_alive = sim.live.chassis.iter().filter(|c| c.alive).count();
     if fc[2] + fc[3] + fc[4] + fc[5] + sim.live.shrines.len() + sim.live.hives.len() + sim.live.factories.len() + sim.live.outposts.len() > 0 {
         println!(
-            "factions: civ {}  zombie {}  cult {} (shrines {})  alien {} (hives {})  robot {} (factories {})  army {} (outposts {}, vehicles {})  tent {}  blob {}  myc {} (tiles {})",
-            fc[0], fc[1], fc[2], sim.live.shrines.len(), fc[3], sim.live.hives.len(), fc[4], sim.live.factories.len(), fc[5], sim.live.outposts.len(), veh_alive, fc[6], fc[7], fc[16], sim.live.mycelium_tiles
+            "factions: civ {}  zombie {}  cult {} (shrines {})  alien {} (hives {})  robot {} (factories {})  army {} (outposts {}, vehicles {})  tent {}  blob {}  myc {} (tiles {})  hazmat {} (fires {}, quar {})  scav {} (safe {})  riot {} (crush {})  wildlife {}",
+            fc[0], fc[1], fc[2], sim.live.shrines.len(), fc[3], sim.live.hives.len(), fc[4], sim.live.factories.len(), fc[5], sim.live.outposts.len(), veh_alive, fc[6], fc[7], fc[16], sim.live.mycelium_tiles,
+            fc[8], sim.live.fires.len(), sim.live.quarantines.len(), fc[9], sim.live.safehouses.len(), fc[10], sim.live.riot_crush_events, fc[11]
         );
         println!(
             "early-match survival: cult {}->{} (min {})  alien {}->{}  robot {}->{}  army {}->{}",

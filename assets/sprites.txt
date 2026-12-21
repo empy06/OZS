@@ -374,3 +374,139 @@ z z .
 . c c
 . z .
 . z z
+
+# Hazmat / Fire Crew: bright sealed suit (H) with cyan visor (o).
+[4x4 hazmat.idle]
+. o o .
+H H H H
+. H H .
+H . . H
+
+[4x4 hazmat.stepA]
+. o o .
+H H H .
+. H H H
+. H . .
+
+[4x4 hazmat.stepB]
+. o o .
+. H H H
+H H H .
+. . H .
+
+[3x3 hazmat.idle]
+. o .
+H H H
+H . H
+
+[3x3 hazmat.stepA]
+. o .
+H H .
+. H .
+
+[3x3 hazmat.stepB]
+. o .
+. H H
+. H .
+
+# Scavenger: hooded figure (o) carrying pack/crouching low (H).
+[4x4 scavenger.idle]
+. o . .
+. H H .
+H H H .
+. H . H
+
+[4x4 scavenger.stepA]
+. o . .
+H H H .
+. H . .
+H . H .
+
+[4x4 scavenger.stepB]
+. . o .
+. H H H
+. . H .
+. H . H
+
+[3x3 scavenger.idle]
+. o .
+H H .
+. H H
+
+[3x3 scavenger.stepA]
+. o .
+H H .
+H . .
+
+[3x3 scavenger.stepB]
+. o .
+. H H
+. . H
+
+# Riot Police: helmet (o), armored torso (H), forward shield bar (c).
+[4x4 riot.idle]
+c c c c
+. o o .
+H H H H
+. H H .
+
+[4x4 riot.stepA]
+c c c .
+. o o .
+H H H .
+. H . H
+
+[4x4 riot.stepB]
+. c c c
+. o o .
+. H H H
+H . H .
+
+[3x3 riot.idle]
+c c c
+. o .
+H H H
+
+[3x3 riot.stepA]
+c c .
+. o .
+H . H
+
+[3x3 riot.stepB]
+. c c
+. o .
+H . H
+
+# Wild Dog / Rat: low quadruped pack-flanker (z) with snout/eyes (c).
+[4x4 wildlife.idle]
+. c . .
+z z z .
+. z z z
+z . . z
+
+[4x4 wildlife.reachA]
+. c c .
+. z z .
+z z z .
+. z . z
+
+[4x4 wildlife.reachB]
+. . c .
+. z z z
+z z z .
+z . z .
+
+[3x3 wildlife.idle]
+. c .
+z z z
+z . z
+
+[3x3 wildlife.reachA]
+c . .
+z z z
+. z .
+
+[3x3 wildlife.reachB]
+. c .
+z z z
+z . .
