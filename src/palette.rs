@@ -32,7 +32,9 @@ pub mod slot {
     pub const HIVE_TILE: u8 = 24;
     pub const FACTORY_TILE: u8 = 25;
     pub const SHRINE_TILE: u8 = 26;
-    pub const COUNT: usize = 27;
+    /// Alien blood: acid green.
+    pub const ALIEN_BLOOD: u8 = 27;
+    pub const COUNT: usize = 28;
 }
 
 pub struct Palette {
@@ -71,6 +73,7 @@ pub const URBAN_TRIAGE: Palette = Palette {
         0x115e59, // hive tile (organic resin)
         0x334155, // factory tile (industrial pad)
         0x78350f, // shrine tile (ritual stone)
+        0x22c55e, // alien blood (acid green)
     ],
 };
 
@@ -81,7 +84,7 @@ pub const TWO_BIT: Palette = Palette {
     name: "2-BIT",
     rgb: [
         T[1], T[1], T[1], T[1], T[1], T[2], T[2], T[0], T[0], T[3], T[3], T[3], T[0], T[0], T[1], T[1], T[0],
-        T[2], T[0], T[3], T[0], T[2], T[0], T[1], T[3], T[2], T[2],
+        T[2], T[0], T[3], T[0], T[2], T[0], T[1], T[3], T[2], T[2], T[3],
     ],
 };
 
@@ -103,8 +106,8 @@ pub fn with_night(p: usize, night: f32) -> [u32; slot::COUNT] {
     if night <= 0.0 { return base; }
     if p == 1 {
         if night < 0.5 { return base; }
-        //            empty land  asph  side  floor wall  barr  hbody hhead zbody zclaw blood flare flash civic park  cop   cbody cacc  abody aclaw rbody reye  harv  hive  fact  shrn
-        let map = [2usize, 2, 2, 2, 2, 3, 3, 0, 0, 1, 1, 3, 0, 0, 2, 2, 0, 1, 0, 1, 0, 1, 0, 2, 3, 3, 3];
+        //            empty land  asph  side  floor wall  barr  hbody hhead zbody zclaw blood flare flash civic park  cop   cbody cacc  abody aclaw rbody reye  harv  hive  fact  shrn  ablood
+        let map = [2usize, 2, 2, 2, 2, 3, 3, 0, 0, 1, 1, 3, 0, 0, 2, 2, 0, 1, 0, 1, 0, 1, 0, 2, 3, 3, 3, 3];
         let mut out = base;
         for (k, m) in map.iter().enumerate() { out[k] = T[*m]; }
         return out;

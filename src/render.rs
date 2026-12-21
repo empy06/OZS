@@ -254,6 +254,7 @@ impl Renderer {
                         0 => {}
                         decal::OIL => s = slot::FACTORY_TILE,
                         decal::SCRAP => s = slot::ROBOT_BODY,
+                        decal::ACID => s = slot::ALIEN_BLOOD,
                         _ => s = slot::BLOOD,
                     }
                 } else if (1..=2).contains(&sx) && (1..=2).contains(&sy) {
@@ -333,7 +334,10 @@ impl Renderer {
                         };
                         // Visible bites pulse red; hidden ones show nothing.
                         if akind == INFECTED && a.flags[j] & flag::CONCEALED == 0 && (tick + ph * 7) % 20 < 3 { map[1] = slot::BLOOD; map[3] = slot::BLOOD; }
-                        if akind != ZOMBIE && akind != ROBOT && a.hit[j] > 0 && tick & 2 != 0 { map[1] = slot::BLOOD; map[3] = slot::BLOOD; }
+                        if akind != ZOMBIE && akind != ROBOT && a.hit[j] > 0 && tick & 2 != 0 {
+                            let b = if akind == ALIEN { slot::ALIEN_BLOOD } else { slot::BLOOD };
+                            map[1] = b; map[3] = b;
+                        }
                         if matches!(b, state::H_GRABBED | state::H_CAPTURED) && tick & 4 != 0 { map[1] = slot::BLOOD; map[3] = slot::BLOOD; }
                         if b == state::C_CONVERT && tick & 2 != 0 { map[2] = slot::FLASH; }
                         if matches!(b, state::A_CARRY | state::A_DELIVER) && tick & 4 != 0 { map[3] = slot::FLASH; }
