@@ -86,10 +86,33 @@ pub const CHECK_ZONE: u16 = 8;
 
 /// Per-faction spawn toggles and relative weights so the same binary can run
 /// pure outbreak, 5-way war, or full 17-faction chaos.
+/// Default per-faction live population caps (0 = uncapped, bounded only by `POOL`).
+pub const DEFAULT_FACTION_CAPS: [usize; faction::COUNT] = [
+    60_000, // CIVILIAN
+    60_000, // ZOMBIE
+    2_500,  // CULT
+    2_000,  // ALIEN
+    2_000,  // ROBOT
+    2_500,  // ARMY
+    256,    // TENTACLE
+    32,     // BLOB
+    1_000,  // HAZMAT
+    1_500,  // SCAVENGER
+    1_500,  // RIOT_POLICE
+    2_000,  // WILDLIFE
+    512,    // ROGUE_TRAFFIC
+    2_000,  // PIGEONS
+    64,     // TOURIST_BUS
+    512,    // MIMES
+    2_500,  // MYCELIUM
+];
+
 #[derive(Clone, Copy, Debug)]
 pub struct FactionConfig {
     pub enabled: [bool; faction::COUNT],
     pub weights: [f32; faction::COUNT],
+    /// Per-faction live population budget (0 = uncapped, bounded only by `POOL`).
+    pub caps: [usize; faction::COUNT],
 }
 
 impl FactionConfig {
@@ -98,7 +121,7 @@ impl FactionConfig {
         let mut enabled = [false; faction::COUNT];
         enabled[faction::CIVILIAN as usize] = true;
         enabled[faction::ZOMBIE as usize] = true;
-        Self { enabled, weights: [1.0; faction::COUNT] }
+        Self { enabled, weights: [1.0; faction::COUNT], caps: DEFAULT_FACTION_CAPS }
     }
 
     /// Classic 5-way war: Civilians, Zombies, Cult, Alien, Robot, Army.
@@ -112,7 +135,7 @@ impl FactionConfig {
 
     /// All 17 factions enabled at weight 1.0.
     pub fn full_chaos() -> Self {
-        Self { enabled: [true; faction::COUNT], weights: [1.0; faction::COUNT] }
+        Self { enabled: [true; faction::COUNT], weights: [1.0; faction::COUNT], caps: DEFAULT_FACTION_CAPS }
     }
 
     /// Resolve preset name: `"outbreak"|"pure"`, `"5way"|"five"`, `"chaos"|"17"|"full"`.
@@ -171,6 +194,24 @@ impl FactionConfig {
     pub fn set_weight(&mut self, f: u8, w: f32) {
         if (f as usize) < faction::COUNT {
             self.weights[f as usize] = w.max(0.0);
+        }
+    }
+
+    /// Set the live population cap for faction `f` (`0` = uncapped).
+    #[inline]
+    pub fn set_cap(&mut self, f: u8, cap: usize) {
+        if (f as usize) < faction::COUNT {
+            self.caps[f as usize] = cap;
+        }
+    }
+
+    /// Configured live population cap for faction `f` (`0` = uncapped).
+    #[inline]
+    pub fn cap(&self, f: u8) -> usize {
+        if (f as usize) < faction::COUNT {
+            self.caps[f as usize]
+        } else {
+            0
         }
     }
 
@@ -455,6 +496,25 @@ impl Params {
         } else {
             faction::HOSTILITY_MASK
         };
+    }
+
+    /// Effective live population cap for faction `f` (never exceeds `POOL`).
+    /// For `BLOB`, combines `factions.caps[BLOB]` with `max_blobs` so whichever non-zero limit is smaller wins.
+    #[inline]
+    pub fn effective_faction_cap(&self, f: u8) -> usize {
+        let cap = self.factions.cap(f);
+        if f == faction::BLOB {
+            match (cap, self.max_blobs) {
+                (0, 0) => POOL,
+                (0, m) => m.min(POOL),
+                (c, 0) => c.min(POOL),
+                (c, m) => c.min(m).min(POOL),
+            }
+        } else if cap == 0 {
+            POOL
+        } else {
+            cap.min(POOL)
+        }
     }
 }
 
@@ -1889,6 +1949,8 @@ impl Sim {
     /// Spawn `count` zombies near `(x, y)` on walkable tiles inside the live city.
     pub fn spawn_outbreak(&mut self, x: f32, y: f32, count: usize) -> usize {
         if !self.world.cities[self.live.city].contains_unit(x, y) || count == 0 { return 0; }
+        let count = count.min(self.remaining_faction_budget(faction::ZOMBIE));
+        if count == 0 { return 0; }
         let mut spawned = 0;
         for _ in 0..count {
             if self.agents.len() >= POOL { break; }
@@ -1917,6 +1979,8 @@ impl Sim {
 
     fn spawn_faction_near(&mut self, x: f32, y: f32, count: usize, kind: u8, label: &str) -> usize {
         if !self.world.cities[self.live.city].contains_unit(x, y) || count == 0 { return 0; }
+        let count = count.min(self.remaining_faction_budget(faction::of_kind(kind)));
+        if count == 0 { return 0; }
         let mut spawned = 0;
         for _ in 0..count {
             if self.agents.len() >= POOL { break; }
@@ -1961,9 +2025,10 @@ impl Sim {
             let db = (b.1.x - x).powi(2) + (b.1.y - y).powi(2);
             da.partial_cmp(&db).unwrap()
         }).map(|(i, _)| i as u16).unwrap_or(0);
+        let mut budget = self.remaining_faction_budget(faction::ARMY);
         let mut spawned = 0usize;
         for _ in 0..infantry {
-            if self.agents.len() >= POOL { break; }
+            if budget == 0 || self.agents.len() >= POOL { break; }
             for _try in 0..16 {
                 let ox = (self.rng.f32() - 0.5) * 16.0;
                 let oy = (self.rng.f32() - 0.5) * 16.0;
@@ -1976,12 +2041,13 @@ impl Sim {
                     self.agents.home[idx] = outpost_idx.saturating_add(1);
                     self.agents.behavior[idx] = state::M_PATROL;
                     spawned += 1;
+                    budget -= 1;
                     break;
                 }
             }
         }
         for _ in 0..vehicles {
-            if self.agents.len() >= POOL || self.live.chassis.len() >= u16::MAX as usize { break; }
+            if budget == 0 || self.agents.len() >= POOL || self.live.chassis.len() >= u16::MAX as usize { break; }
             for _try in 0..24 {
                 let ox = (self.rng.f32() - 0.5) * 20.0;
                 let oy = (self.rng.f32() - 0.5) * 20.0;
@@ -2021,6 +2087,7 @@ impl Sim {
                         op.vehicles = op.vehicles.saturating_add(1);
                     }
                     spawned += 1;
+                    budget -= 1;
                     break;
                 }
             }
@@ -2077,7 +2144,7 @@ impl Sim {
     /// Spawn a sewer-anchored Tentacle chain at `(x, y)` (snapped to the nearest walkable tile).
     pub fn spawn_tentacle(&mut self, x: f32, y: f32) -> Option<usize> {
         let (sx, sy) = self.nearest_walkable(x, y)?;
-        if self.agents.len() >= POOL { return None; }
+        if self.remaining_faction_budget(faction::TENTACLE) == 0 { return None; }
         let li = self.live.local_tile(sx, sy);
         self.live.set_tile(li, tile::SEWER);
         let ang = self.rng.angle();
@@ -2096,11 +2163,7 @@ impl Sim {
     /// Spawn a Blob Monster backed by a reusable [`Chassis`] sized to `mass`.
     pub fn spawn_blob(&mut self, x: f32, y: f32, mass: f32) -> Option<usize> {
         let (sx, sy) = self.nearest_walkable(x, y)?;
-        if self.agents.len() >= POOL { return None; }
-        let blob_count = (0..self.agents.len())
-            .filter(|&i| self.agents.kind[i] == BLOB && self.agents.flags[i] & (flag::DEAD | flag::EXITED) == 0)
-            .count();
-        if blob_count >= self.params.max_blobs { return None; }
+        if self.remaining_faction_budget(faction::BLOB) == 0 { return None; }
         let ci = self.live.chassis.len();
         if ci >= u16::MAX as usize { return None; }
         self.live.chassis.push(blob_chassis_from_mass(mass.max(1.5), self.params.blob_speed));
@@ -2137,8 +2200,9 @@ impl Sim {
         let cx = (((x - ox) / DANGER_CELL) as i32).clamp(0, w as i32 - 1) as usize;
         let cy = (((y - oy) / DANGER_CELL) as i32).clamp(0, w as i32 - 1) as usize;
         self.live.mycelium_coarse[cy * w + cx] = self.live.mycelium_coarse[cy * w + cx].max(0.8);
+        let mut myc_budget = self.remaining_faction_budget(faction::MYCELIUM);
         for _ in 0..2 {
-            if self.agents.len() >= POOL { break; }
+            if myc_budget == 0 || self.agents.len() >= POOL { break; }
             let ox = (self.rng.f32() - 0.5) * 8.0;
             let oy = (self.rng.f32() - 0.5) * 8.0;
             if let Some((sx, sy)) = self.nearest_walkable(x + ox, y + oy) {
@@ -2147,6 +2211,7 @@ impl Sim {
                 let idx = self.agents.push(sx, sy, MYCELIUM, 0, 0, h, ph) as usize;
                 self.agents.behavior[idx] = state::S_SHAMBLE;
                 self.agents.ammo[idx] = self.params.spore_hp;
+                myc_budget -= 1;
             }
         }
         stamped
@@ -2154,6 +2219,7 @@ impl Sim {
 
     /// Spawn Hazmat / Fire Crew agents (GOAP + FSM: rescue vs. containment).
     pub fn spawn_hazmat(&mut self, x: f32, y: f32, count: usize) -> usize {
+        let count = count.min(self.remaining_faction_budget(faction::HAZMAT));
         let mut spawned = 0usize;
         for _ in 0..count {
             if self.agents.len() >= POOL { break; }
@@ -2175,6 +2241,7 @@ impl Sim {
 
     /// Spawn Scavengers (GOAP + FSM: stealth/cover looting & safehouse hoarding).
     pub fn spawn_scavengers(&mut self, x: f32, y: f32, count: usize) -> usize {
+        let count = count.min(self.remaining_faction_budget(faction::SCAVENGER));
         let mut spawned = 0usize;
         for _ in 0..count {
             if self.agents.len() >= POOL { break; }
@@ -2196,6 +2263,7 @@ impl Sim {
 
     /// Spawn Riot Police holding a chokepoint at `(x, y)`.
     pub fn spawn_riot_police(&mut self, x: f32, y: f32, count: usize) -> usize {
+        let count = count.min(self.remaining_faction_budget(faction::RIOT_POLICE));
         let mut spawned = 0usize;
         for k in 0..count {
             if self.agents.len() >= POOL { break; }
@@ -2217,6 +2285,7 @@ impl Sim {
     /// Spawn a pack of Wild Dogs / Rats (lightweight boids + coarse scent scavengers).
     pub fn spawn_wildlife(&mut self, x: f32, y: f32, count: usize) -> usize {
         if !self.world.cities[self.live.city].contains_unit(x, y) { return 0; }
+        let count = count.min(self.remaining_faction_budget(faction::WILDLIFE));
         let mut spawned = 0usize;
         for _ in 0..count {
             if self.agents.len() >= POOL { break; }
@@ -2239,6 +2308,7 @@ impl Sim {
     /// Spawn Sentient Traffic / Rogue Cars on road tiles near `(x, y)` reusing `Live::chassis`.
     pub fn spawn_rogue_traffic(&mut self, x: f32, y: f32, count: usize) -> usize {
         if !self.world.cities[self.live.city].contains_unit(x, y) { return 0; }
+        let count = count.min(self.remaining_faction_budget(faction::ROGUE_TRAFFIC));
         let mut spawned = 0usize;
         for _ in 0..count {
             if self.agents.len() >= POOL || self.live.chassis.len() >= u16::MAX as usize { break; }
@@ -2289,6 +2359,7 @@ impl Sim {
         if !c.contains_unit(x, y) { return 0; }
         let (x0, y0) = (c.x as f32 * TILE + 8.0, c.y as f32 * TILE + 8.0);
         let (x1, y1) = ((c.x + c.s) as f32 * TILE - 8.0, (c.y + c.s) as f32 * TILE - 8.0);
+        let count = count.min(self.remaining_faction_budget(faction::PIGEONS));
         let mut spawned = 0usize;
         for _ in 0..count {
             if self.agents.len() >= POOL { break; }
@@ -2309,6 +2380,7 @@ impl Sim {
     pub fn spawn_tourist_bus(&mut self, x: f32, y: f32, count: usize) -> usize {
         if !self.world.cities[self.live.city].contains_unit(x, y) { return 0; }
         let goal = self.live.landmarks.first().copied().unwrap_or((x, y));
+        let count = count.min(self.remaining_faction_budget(faction::TOURIST_BUS));
         let mut spawned = 0usize;
         for _ in 0..count {
             if self.agents.len() >= POOL || self.live.chassis.len() >= u16::MAX as usize { break; }
@@ -2359,6 +2431,7 @@ impl Sim {
     /// Spawn Clowns / Mime Syndicate operatives near `(x, y)`.
     pub fn spawn_mimes(&mut self, x: f32, y: f32, count: usize) -> usize {
         if !self.world.cities[self.live.city].contains_unit(x, y) { return 0; }
+        let count = count.min(self.remaining_faction_budget(faction::MIMES));
         let mut spawned = 0usize;
         for _ in 0..count {
             if self.agents.len() >= POOL { break; }
@@ -2554,6 +2627,29 @@ impl Sim {
         c
     }
 
+    /// Live agent count for a single faction (zero allocations).
+    #[inline]
+    pub fn faction_count(&self, f: u8) -> usize {
+        let mut c = 0usize;
+        for i in 0..self.agents.len() {
+            if self.agents.flags[i] & (flag::DEAD | flag::EXITED) == 0
+                && faction::of_kind(self.agents.kind[i]) == f
+            {
+                c += 1;
+            }
+        }
+        c
+    }
+
+    /// Remaining spawn budget for faction `f`, bounded by both its cap and `POOL`.
+    #[inline]
+    pub fn remaining_faction_budget(&self, f: u8) -> usize {
+        self.params
+            .effective_faction_cap(f)
+            .saturating_sub(self.faction_count(f))
+            .min(POOL.saturating_sub(self.agents.len()))
+    }
+
     /// Toggle all-vs-all chaos hostility matrix on the live simulation.
     pub fn set_all_vs_all_chaos(&mut self, enabled: bool) {
         self.params.set_all_vs_all_chaos(enabled);
@@ -2693,24 +2789,29 @@ impl Sim {
 
     fn update_structures(&mut self) {
         if self.live.hives.is_empty() && self.live.factories.is_empty() { return; }
+        let mut pop = self.faction_counts();
+        let alien_cap = self.params.effective_faction_cap(faction::ALIEN);
+        let robot_cap = self.params.effective_faction_cap(faction::ROBOT);
         let mut new_aliens = 0usize;
         let mut new_robots = 0usize;
         let gest = self.params.alien_gestation_ticks;
         for i in 0..self.live.hives.len() {
             let h = &mut self.live.hives[i];
             if h.hosts == 0 { continue; }
-            h.gestation = h.gestation.saturating_add(1);
-            if h.gestation >= gest {
+            h.gestation = h.gestation.saturating_add(1).min(gest);
+            if h.gestation >= gest
+                && pop[faction::ALIEN as usize] < alien_cap
+                && self.agents.len() < POOL
+            {
                 h.gestation = 0;
                 h.hosts -= 1;
-                if self.agents.len() < POOL {
-                    let (hx, hy) = (h.x, h.y);
-                    let ang = self.rng.angle();
-                    let ph = self.rng.below(256) as u8;
-                    let idx = self.agents.push(hx, hy, ALIEN, 0, 0, ang, ph) as usize;
-                    self.agents.flash[idx] = 6;
-                    new_aliens += 1;
-                }
+                let (hx, hy) = (h.x, h.y);
+                let ang = self.rng.angle();
+                let ph = self.rng.below(256) as u8;
+                let idx = self.agents.push(hx, hy, ALIEN, 0, 0, ang, ph) as usize;
+                self.agents.flash[idx] = 6;
+                pop[faction::ALIEN as usize] += 1;
+                new_aliens += 1;
             }
         }
         let cost = self.params.robot_build_cost;
@@ -2718,18 +2819,20 @@ impl Sim {
         for i in 0..self.live.factories.len() {
             let f = &mut self.live.factories[i];
             if f.materials < cost { continue; }
-            f.progress = f.progress.saturating_add(1);
-            if f.progress >= bticks {
+            f.progress = f.progress.saturating_add(1).min(bticks);
+            if f.progress >= bticks
+                && pop[faction::ROBOT as usize] < robot_cap
+                && self.agents.len() < POOL
+            {
                 f.progress = 0;
                 f.materials -= cost;
-                if self.agents.len() < POOL {
-                    let (fx, fy) = (f.x, f.y);
-                    let ang = self.rng.angle();
-                    let ph = self.rng.below(256) as u8;
-                    let idx = self.agents.push(fx, fy, ROBOT, 0, 0, ang, ph) as usize;
-                    self.agents.flash[idx] = 6;
-                    new_robots += 1;
-                }
+                let (fx, fy) = (f.x, f.y);
+                let ang = self.rng.angle();
+                let ph = self.rng.below(256) as u8;
+                let idx = self.agents.push(fx, fy, ROBOT, 0, 0, ang, ph) as usize;
+                self.agents.flash[idx] = 6;
+                pop[faction::ROBOT as usize] += 1;
+                new_robots += 1;
             }
         }
         if new_aliens > 0 { self.log(format!("HIVE INCUBATED {new_aliens} ALIEN(S)")); }
@@ -2805,6 +2908,8 @@ impl Sim {
         }
 
         // 3. Decay corpses and reanimate those resting on mycelium into spore-walkers.
+        let mut myc_pop = self.faction_count(faction::MYCELIUM);
+        let myc_cap = self.params.effective_faction_cap(faction::MYCELIUM);
         let (ox, oy) = (self.live.ox as f32 * TILE, self.live.oy as f32 * TILE);
         let inv = 1.0 / DANGER_CELL;
         let m = w as i32 - 1;
@@ -2820,7 +2925,7 @@ impl Sim {
             let cy = (((corpse.y - oy) * inv) as i32).clamp(0, m) as usize;
             let li = self.live.local_tile(corpse.x, corpse.y);
             let on_myc = self.live.tiles[li] == tile::MYCELIUM || self.live.mycelium_coarse[cy * w + cx] >= 0.25;
-            if on_myc && self.agents.len() < POOL {
+            if on_myc && myc_pop < myc_cap && self.agents.len() < POOL {
                 self.live.corpses.swap_remove(idx);
                 let h = self.rng.angle();
                 let ph = self.rng.below(256) as u8;
@@ -2828,6 +2933,7 @@ impl Sim {
                 self.agents.behavior[ni] = state::S_SHAMBLE;
                 self.agents.ammo[ni] = self.params.spore_hp;
                 self.agents.flash[ni] = 6;
+                myc_pop += 1;
                 reanimated += 1;
                 continue;
             }
@@ -3150,12 +3256,13 @@ impl Sim {
 
         let night = self.night();
         let weather = self.weather;
+        let faction_pop = self.faction_counts();
         let Sim { agents, live, rng, params, tracers, flares, lists, pending_noise, pending_events, pending_deploys, pending_blob_splits, pending_corpses, pending_tourists, .. } = self;
         pending_deploys.clear();
         pending_blob_splits.clear();
         pending_corpses.clear();
         pending_tourists.clear();
-        let mut c = Ctx { a: agents, live, rng, p: params, tracers, flares: &flares[..], noise: pending_noise, events: pending_events, deploys: pending_deploys, blob_splits: pending_blob_splits, corpses_out: pending_corpses, tourists_out: pending_tourists, tick, night, weather };
+        let mut c = Ctx { a: agents, live, rng, p: params, tracers, flares: &flares[..], noise: pending_noise, events: pending_events, deploys: pending_deploys, blob_splits: pending_blob_splits, corpses_out: pending_corpses, tourists_out: pending_tourists, faction_pop, tick, night, weather };
         let mut processed = 0;
         for (s, list) in lists.iter().enumerate() {
             processed += list.len();
@@ -3260,9 +3367,11 @@ impl Sim {
         }
         // Apply deferred infantry deployments from Army vehicles (outside the borrow of Ctx).
         if !self.pending_deploys.is_empty() {
+            let mut army_budget = self.remaining_faction_budget(faction::ARMY);
             let mut deploys = std::mem::take(&mut self.pending_deploys);
             for (dx, dy, home) in deploys.drain(..) {
-                if self.agents.len() < POOL && self.live.free(dx, dy) {
+                if army_budget == 0 || self.agents.len() >= POOL { break; }
+                if self.live.free(dx, dy) {
                     let h = self.rng.angle();
                     let ph = self.rng.below(256) as u8;
                     let idx = self.agents.push(dx, dy, ARMY, flag::ARMED, 0, h, ph) as usize;
@@ -3270,6 +3379,7 @@ impl Sim {
                     self.agents.ammo[idx] = self.params.army_ammo;
                     self.agents.home[idx] = home;
                     self.agents.behavior[idx] = state::M_ADVANCE;
+                    army_budget -= 1;
                 }
             }
             self.pending_deploys = deploys;
@@ -3293,16 +3403,17 @@ impl Sim {
             self.pending_corpses = new_corpses;
         }
         if !self.pending_tourists.is_empty() {
+            let mut civ_budget = self.remaining_faction_budget(faction::CIVILIAN);
             let mut new_tourists = std::mem::take(&mut self.pending_tourists);
             for (tx, ty) in new_tourists.drain(..) {
-                if self.agents.len() < POOL {
-                    if let Some((sx, sy)) = self.nearest_walkable(tx, ty) {
-                        let h = self.rng.angle();
-                        let ph = self.rng.below(256) as u8;
-                        let idx = self.agents.push(sx, sy, HUMAN, 0, 0, h, ph) as usize;
-                        self.agents.behavior[idx] = state::H_WANDER;
-                        self.agents.state_t[idx] = 90;
-                    }
+                if civ_budget == 0 || self.agents.len() >= POOL { break; }
+                if let Some((sx, sy)) = self.nearest_walkable(tx, ty) {
+                    let h = self.rng.angle();
+                    let ph = self.rng.below(256) as u8;
+                    let idx = self.agents.push(sx, sy, HUMAN, 0, 0, h, ph) as usize;
+                    self.agents.behavior[idx] = state::H_WANDER;
+                    self.agents.state_t[idx] = 90;
+                    civ_budget -= 1;
                 }
             }
             self.pending_tourists = new_tourists;
@@ -3716,6 +3827,7 @@ struct Ctx<'a> {
     blob_splits: &'a mut Vec<(f32, f32, f32)>,
     corpses_out: &'a mut Vec<(f32, f32)>,
     tourists_out: &'a mut Vec<(f32, f32)>,
+    faction_pop: [usize; faction::COUNT],
     tick: u64,
     /// 0 day … 1 night.
     night: f32,
@@ -6422,6 +6534,11 @@ impl Ctx<'_> {
             self.a.flags[i] |= flag::DEAD;
             return;
         }
+        let blob_cap = self.p.effective_faction_cap(faction::BLOB);
+        if self.faction_pop[faction::BLOB as usize] + self.blob_splits.len() >= blob_cap {
+            self.a.behavior[i] = state::B_OOZE;
+            return;
+        }
         let child_mass = {
             let ch = &mut self.live.chassis[ci];
             let half = (ch.mass * 0.5).max(self.p.blob_init_mass * 0.75);
@@ -8414,6 +8531,7 @@ mod tests {
             blob_splits: &mut sim.pending_blob_splits,
             corpses_out: &mut sim.pending_corpses,
             tourists_out: &mut sim.pending_tourists,
+            faction_pop: [0; faction::COUNT],
             tick: 0,
             night: 0.0,
             weather: Weather::Clear,
@@ -8667,6 +8785,7 @@ mod tests {
                 events: &mut sim.pending_events, deploys: &mut sim.pending_deploys,
                 blob_splits: &mut sim.pending_blob_splits, corpses_out: &mut sim.pending_corpses,
                 tourists_out: &mut sim.pending_tourists,
+                faction_pop: [0; faction::COUNT],
                 tick: 0, night: 0.0, weather: Weather::Clear,
             };
             c_myc.mv(h, 0.5, 1.0, false, None);
@@ -8678,6 +8797,7 @@ mod tests {
                 events: &mut sim_clean.pending_events, deploys: &mut sim_clean.pending_deploys,
                 blob_splits: &mut sim_clean.pending_blob_splits, corpses_out: &mut sim_clean.pending_corpses,
                 tourists_out: &mut sim_clean.pending_tourists,
+                faction_pop: [0; faction::COUNT],
                 tick: 0, night: 0.0, weather: Weather::Clear,
             };
             c_ok.mv(hc, 0.5, 1.0, false, None);
@@ -8928,5 +9048,99 @@ mod tests {
         assert_eq!(FactionConfig::from_preset_name("chaos").unwrap().preset_label(), "17-CHAOS");
         assert_eq!(FactionConfig::faction_id_by_name("mimes"), Some(faction::MIMES));
         assert_eq!(FactionConfig::faction_id_by_name("rogue"), Some(faction::ROGUE_TRAFFIC));
+    }
+
+    #[test]
+    fn faction_spawn_caps_bound_blob_mycelium_hive_and_factory() {
+        let mut sim = Sim::new(42);
+        sim.agents.clear();
+        sim.live.chassis.clear();
+        sim.live.hives.clear();
+        sim.live.factories.clear();
+        sim.live.corpses.clear();
+        sim.live.mycelium_tiles = 0;
+        sim.live.mycelium_coarse.fill(0.0);
+
+        let (cx, cy) = sim.world.cities[sim.live.city].center_units();
+        let (x, y) = sim.nearest_walkable(cx, cy).expect("walkable center");
+
+        // 1. Blob splits stop at caps[BLOB] without shrinking the parent Blob when capped.
+        sim.params.factions.set_cap(faction::BLOB, 2);
+        sim.params.max_blobs = 10;
+        let b0 = sim.spawn_blob(x, y, 12.0).expect("first blob");
+        assert!(sim.spawn_blob(x + 6.0, y, 6.0).is_some());
+        assert!(sim.spawn_blob(x + 12.0, y, 6.0).is_none(), "spawn_blob respects cap");
+        let ch0 = sim.agents.chassis[b0] as usize;
+        let mass_before = sim.live.chassis[ch0].mass;
+        sim.agents.behavior[b0] = state::B_SPLIT;
+        sim.pending_blob_splits.clear();
+        {
+            let mut ctx = Ctx {
+                a: &mut sim.agents, live: &mut sim.live, rng: &mut sim.rng, p: &sim.params,
+                tracers: &mut sim.tracers, flares: &sim.flares, noise: &mut sim.pending_noise,
+                events: &mut sim.pending_events, deploys: &mut sim.pending_deploys,
+                blob_splits: &mut sim.pending_blob_splits, corpses_out: &mut sim.pending_corpses,
+                tourists_out: &mut sim.pending_tourists,
+                faction_pop: {
+                    let mut fp = [0; faction::COUNT];
+                    fp[faction::BLOB as usize] = 2;
+                    fp
+                },
+                tick: 0, night: 0.0, weather: Weather::Clear,
+            };
+            ctx.b_split(b0 as u32);
+        }
+        assert!(sim.pending_blob_splits.is_empty(), "capped blob must not queue split");
+        assert_eq!(sim.live.chassis[ch0].mass, mass_before, "capped blob must not halve mass");
+        assert_eq!(sim.agents.behavior[b0], state::B_OOZE, "capped blob returns to B_OOZE");
+
+        // 2. Mycelium corpse reanimation stops at caps[MYCELIUM].
+        sim.params.factions.set_cap(faction::MYCELIUM, 2);
+        let _ = sim.seed_mycelium(x, y, 2);
+        assert_eq!(sim.faction_count(faction::MYCELIUM), 2);
+        sim.live.corpses.push(Corpse { x, y, ttl: sim.params.corpse_ttl });
+        sim.tick = MYCELIUM_EVERY;
+        sim.update_mycelium();
+        assert_eq!(sim.faction_count(faction::MYCELIUM), 2, "mycelium reanimation respects cap");
+        assert_eq!(sim.live.corpses.len(), 1, "corpse remains un-reanimated when capped");
+
+        // 3. Alien Hive incubation stops at caps[ALIEN], preserves hosts, and resumes when one dies.
+        sim.params.factions.set_cap(faction::ALIEN, 1);
+        sim.params.alien_gestation_ticks = 2;
+        sim.live.hives.push(Hive { tx: 0, ty: 0, x, y, hosts: 2, gestation: 0 });
+        assert_eq!(sim.spawn_aliens(x, y, 3), 1, "spawn_aliens respects cap");
+        sim.update_structures();
+        sim.update_structures();
+        assert_eq!(sim.faction_count(faction::ALIEN), 1);
+        assert_eq!(sim.live.hives[0].hosts, 2, "hive preserves hosts when capped");
+        assert_eq!(sim.live.hives[0].gestation, 2, "hive clamps gestation at ready when capped");
+        // Kill the existing alien; next update should incubate immediately.
+        let a_idx = (0..sim.agents.len()).find(|&i| sim.agents.kind[i] == ALIEN).unwrap();
+        sim.agents.flags[a_idx] |= flag::DEAD;
+        sim.update_structures();
+        assert_eq!(sim.faction_count(faction::ALIEN), 1, "hive resumes once slot opens");
+        assert_eq!(sim.live.hives[0].hosts, 1);
+
+        // 4. Robot Factory production stops at caps[ROBOT], preserves materials, and resumes when one dies.
+        sim.params.factions.set_cap(faction::ROBOT, 1);
+        sim.params.robot_build_cost = 2;
+        sim.params.robot_build_ticks = 2;
+        sim.live.factories.push(Factory { tx: 0, ty: 0, x, y, materials: 4, progress: 0 });
+        assert_eq!(sim.spawn_robots(x, y, 3), 1, "spawn_robots respects cap");
+        sim.update_structures();
+        sim.update_structures();
+        assert_eq!(sim.faction_count(faction::ROBOT), 1);
+        assert_eq!(sim.live.factories[0].materials, 4, "factory preserves materials when capped");
+        assert_eq!(sim.live.factories[0].progress, 2, "factory clamps progress at ready when capped");
+        let r_idx = (0..sim.agents.len()).find(|&i| sim.agents.kind[i] == ROBOT).unwrap();
+        sim.agents.flags[r_idx] |= flag::DEAD;
+        sim.update_structures();
+        assert_eq!(sim.faction_count(faction::ROBOT), 1, "factory resumes once slot opens");
+        assert_eq!(sim.live.factories[0].materials, 2);
+
+        // 5. Setting cap to 0 means uncapped (bounded only by POOL).
+        sim.params.factions.set_cap(faction::ROBOT, 0);
+        assert_eq!(sim.params.effective_faction_cap(faction::ROBOT), POOL);
+        assert_eq!(sim.spawn_robots(x, y, 3), 3, "cap=0 allows spawning freely");
     }
 }

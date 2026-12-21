@@ -25,7 +25,8 @@ fn parse_faction_config(args: &[String]) -> Option<FactionConfig> {
     let enable = arg(args, "--enable");
     let disable = arg(args, "--disable");
     let weight = arg(args, "--weight");
-    if preset.is_none() && enable.is_none() && disable.is_none() && weight.is_none() {
+    let cap = arg(args, "--cap");
+    if preset.is_none() && enable.is_none() && disable.is_none() && weight.is_none() && cap.is_none() {
         return None;
     }
     let mut cfg = if let Some(name) = preset {
@@ -57,6 +58,17 @@ fn parse_faction_config(args: &[String]) -> Option<FactionConfig> {
             let w: f32 = val.parse()
                 .unwrap_or_else(|_| panic!("invalid weight '{val}' for faction '{name}'"));
             cfg.set_weight(f, w);
+        }
+    }
+    if let Some(list) = cap {
+        for pair in list.split(',') {
+            let (name, val) = pair.split_once('=')
+                .unwrap_or_else(|| panic!("invalid --cap '{pair}' (expected FACTION=N)"));
+            let f = FactionConfig::faction_id_by_name(name)
+                .unwrap_or_else(|| panic!("unknown faction '{name}' in --cap"));
+            let n: usize = val.parse()
+                .unwrap_or_else(|_| panic!("invalid cap '{val}' for faction '{name}'"));
+            cfg.set_cap(f, n);
         }
     }
     Some(cfg)
