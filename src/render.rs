@@ -110,7 +110,7 @@ fn tile_pattern(t: u8, sx: i32, sy: i32, tx: i32, ty: i32) -> u8 {
 
 #[inline]
 fn rank(s: u8) -> u8 {
-    match s { slot::HUMAN_BODY => 1, slot::BLOOD => 2, slot::ZOMBIE_BODY => 3, _ => 0 }
+    match s { slot::HUMAN_BODY | slot::COP_BODY => 1, slot::BLOOD => 2, slot::ZOMBIE_BODY => 3, _ => 0 }
 }
 
 impl Renderer {
@@ -283,7 +283,8 @@ impl Renderer {
                         let mut map = if zombie {
                             [0, slot::ZOMBIE_BODY, slot::ZOMBIE_BODY, slot::ZOMBIE_CLAW]
                         } else {
-                            [0, slot::HUMAN_BODY, slot::HUMAN_HEAD, slot::HUMAN_BODY]
+                            let body = if f & flag::ARMED != 0 { slot::COP_BODY } else { slot::HUMAN_BODY };
+                            [0, body, slot::HUMAN_HEAD, body]
                         };
                         // Visible bites pulse red; hidden ones show nothing.
                         if a.kind[j] == INFECTED && a.flags[j] & flag::CONCEALED == 0 && (tick + ph * 7) % 20 < 3 { map[1] = slot::BLOOD; map[3] = slot::BLOOD; }
@@ -375,7 +376,12 @@ impl Renderer {
             let lx = (a.x[j] * 0.25) as i32 - lx0;
             let ly = (a.y[j] * 0.25) as i32 - ly0;
             if lx < 0 || ly < 0 || lx >= lw as i32 || ly >= lh as i32 { continue; }
-            let s = match a.kind[j] { HUMAN => slot::HUMAN_BODY, INFECTED => slot::BLOOD, _ => slot::ZOMBIE_BODY };
+            let s = match a.kind[j] {
+                HUMAN if a.flags[j] & flag::ARMED != 0 => slot::COP_BODY,
+                HUMAN => slot::HUMAN_BODY,
+                INFECTED => slot::BLOOD,
+                _ => slot::ZOMBIE_BODY,
+            };
             let p = &mut self.low[ly as usize * lw + lx as usize];
             if rank(s) > rank(*p) { *p = s; }
         }

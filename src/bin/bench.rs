@@ -43,12 +43,13 @@ fn main() {
     let ticks: usize = arg(&args, "--ticks").and_then(|s| s.parse().ok()).unwrap_or(1800);
     sim.lod_enabled = !args.iter().any(|a| a == "--no-lod");
     sim.params.zombie_gate = !args.iter().any(|a| a == "--no-zombie-gate");
+    if args.iter().any(|a| a == "--no-danger") { sim.params.danger_weight = 0.0; }
     let (cx, cy) = sim.world.cities[0].center_units();
     let cam = Camera { cx, cy, zoom: 3.0 };
     sim.set_view(Some(cam.view_rect(FW, FH)));
 
     let mut totals = Vec::with_capacity(ticks);
-    let mut sums = [0.0f64; 5];
+    let mut sums = [0.0f64; 6];
     let mut processed = 0usize;
     let mut window = 0.0f64;
     let wall = Instant::now();
@@ -61,6 +62,7 @@ fn main() {
         sums[2] += tm.agents;
         sums[3] += tm.separation;
         sums[4] += tm.slow;
+        sums[5] += tm.danger;
         processed += tm.processed;
         window += tm.total;
         if (k + 1) % 1800 == 0 {
@@ -85,7 +87,7 @@ fn main() {
     let pct = |p: f64| totals[((totals.len() as f64 - 1.0) * p) as usize];
     println!("\nLOD {}  ·  {} ticks in {:.2} s  ({:.0} ticks/s, {:.1}x real time at 30 Hz)", if sim.lod_enabled { "on" } else { "off" }, ticks, secs, n / secs, n / secs / 30.0);
     println!("tick ms: mean {:.3}  p50 {:.3}  p99 {:.3}  max {:.3}", totals.iter().sum::<f64>() / n, pct(0.5), pct(0.99), pct(1.0));
-    println!("per system (mean ms): grid {:.3}  fields {:.3}  agents {:.3}  separation {:.3}  slow {:.3}", sums[0] / n, sums[1] / n, sums[2] / n, sums[3] / n, sums[4] / n);
+    println!("per system (mean ms): grid {:.3}  fields {:.3}  danger {:.3}  agents {:.3}  separation {:.3}  slow {:.3}", sums[0] / n, sums[1] / n, sums[5] / n, sums[2] / n, sums[3] / n, sums[4] / n);
     if args.iter().any(|a| a == "--crowd") {
         let g = &sim.live.grid;
         let (mut tot, mut n) = (0usize, 0usize);
