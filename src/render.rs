@@ -309,35 +309,48 @@ impl Renderer {
                             0
                         };
                         let akind = a.kind[j];
-                        if akind == ARMY && a.variant[j] == variant::ARMY_VEHICLE {
-                            let ox = x.round() as i32 - lx0;
-                            let oy = y.round() as i32 - ly0;
-                            let (fx, fy) = match a.facing[j] & 3 {
-                                0 => (0, -1),
-                                1 => (1, 0),
-                                2 => (0, 1),
-                                _ => (-1, 0),
-                            };
-                            for sy in -3i32..=2 {
-                                let py = oy + sy;
-                                if py < 0 || py >= lh as i32 { continue; }
-                                for sx in -3i32..=2 {
-                                    let px = ox + sx;
-                                    if px < 0 || px >= lw as i32 { continue; }
-                                    let border = sy == -3 || sy == 2 || sx == -3 || sx == 2;
-                                    let s = if sx == fx * 2 && sy == fy * 2 {
-                                        slot::FLARE
-                                    } else if sx >= -1 && sx <= 0 && sy >= -1 && sy <= 0 {
-                                        slot::ARMY_ACCENT
-                                    } else if border {
-                                        slot::WALL
-                                    } else {
-                                        slot::ARMY_VEH
+                        let ch_idx = a.chassis[j];
+                        if ch_idx != u16::MAX {
+                            if let Some(ch) = sim.live.chassis.get(ch_idx as usize) {
+                                if ch.alive {
+                                    let scale = ch.sprite_scale.max(0.5);
+                                    let half_n = n as f32 * 0.5;
+                                    let r = (half_n * scale * std::f32::consts::SQRT_2).ceil() as i32;
+                                    let (sin_h, cos_h) = a.heading[j].sin_cos();
+                                    let ox = x.round() as i32 - lx0;
+                                    let oy = y.round() as i32 - ly0;
+                                    let grid = set.get(ch.sprite_kind.min(crate::sprites::KINDS.len() - 1), frame, 0);
+                                    let map = match akind {
+                                        ARMY => [0, slot::ARMY_VEH, slot::ARMY_ACCENT, slot::FLARE],
+                                        CULTIST => [0, slot::CULT_BODY, slot::CULT_ACCENT, slot::FLARE],
+                                        ALIEN => [0, slot::ALIEN_BODY, slot::ALIEN_CLAW, slot::FLASH],
+                                        ROBOT => [0, slot::ROBOT_BODY, slot::ROBOT_EYE, slot::FLARE],
+                                        ZOMBIE => [0, slot::ZOMBIE_BODY, slot::ZOMBIE_CLAW, slot::BLOOD],
+                                        _ => [0, slot::COP_BODY, slot::HUMAN_HEAD, slot::FLARE],
                                     };
-                                    self.low[py as usize * lw + px as usize] = s;
+                                    for dy in -r..=r {
+                                        let py = oy + dy;
+                                        if py < 0 || py >= lh as i32 { continue; }
+                                        let dyf = dy as f32;
+                                        for dx in -r..=r {
+                                            let px = ox + dx;
+                                            if px < 0 || px >= lw as i32 { continue; }
+                                            let dxf = dx as f32;
+                                            // Inverse rotate world offset into sprite-local space (facing North = heading 0?
+                                            // Wait: sprite top row is forward, so forward = (cos_h, sin_h), right = (-sin_h, cos_h).
+                                            let proj_right = dxf * (-sin_h) + dyf * cos_h;
+                                            let proj_fwd = dxf * cos_h + dyf * sin_h;
+                                            let sx = (proj_right / scale + half_n).floor() as i32;
+                                            let sy = (-proj_fwd / scale + half_n).floor() as i32;
+                                            if sx < 0 || sy < 0 || sx >= n || sy >= n { continue; }
+                                            let v = grid[(sy * n + sx) as usize];
+                                            if v == 0 { continue; }
+                                            self.low[py as usize * lw + px as usize] = map[v as usize];
+                                        }
+                                    }
+                                    continue;
                                 }
                             }
-                            continue;
                         }
                         let kind = match akind {
                             ZOMBIE => match a.variant[j] {

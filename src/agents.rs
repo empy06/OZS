@@ -8,37 +8,84 @@ pub const CULTIST: u8 = 3;
 pub const ALIEN: u8 = 4;
 pub const ROBOT: u8 = 5;
 pub const ARMY: u8 = 6;
+pub const TENTACLE: u8 = 7;
+pub const BLOB: u8 = 8;
+pub const HAZMAT: u8 = 9;
+pub const SCAVENGER: u8 = 10;
+pub const RIOT_POLICE: u8 = 11;
+pub const WILDLIFE: u8 = 12;
+pub const ROGUE_TRAFFIC: u8 = 13;
+pub const PIGEONS: u8 = 14;
+pub const TOURIST_BUS: u8 = 15;
+pub const MIMES: u8 = 16;
+pub const MYCELIUM: u8 = 17;
 
-/// Compact 6-faction IDs and bitmask hostility lookup table.
-/// Keeping hostility in a fixed `[u8; 6]` mask table avoids nested branching in hot loops.
-/// `CIVILIAN` and `ARMY` are mutually non-hostile; all other cross-faction pairs are hostile.
+/// Compact 17-faction IDs and `u32` bitmask hostility lookup table.
+/// Keeping hostility in a fixed `[u32; 17]` mask table avoids nested branching in hot loops.
+/// Default is all-vs-all hostile (irreflexive) with explicit symmetric non-hostile overrides.
 pub mod faction {
+    use super::*;
+
     pub const CIVILIAN: u8 = 0;
     pub const ZOMBIE: u8 = 1;
     pub const CULT: u8 = 2;
     pub const ALIEN: u8 = 3;
     pub const ROBOT: u8 = 4;
     pub const ARMY: u8 = 5;
-    pub const COUNT: usize = 6;
-    pub const NAMES: [&str; COUNT] = ["CIVILIAN", "ZOMBIE", "CULT", "ALIEN", "ROBOT", "ARMY"];
-
-    /// Bitmask covering all 6 factions (`0b11_1111`).
-    pub const ALL_MASK: u8 = (1 << COUNT) - 1;
-
-    /// Hostility mask table: `CIVILIAN` and `ARMY` are friendly to each other;
-    /// `ZOMBIE`, `CULT`, `ALIEN`, and `ROBOT` are hostile to every other faction.
-    pub const HOSTILITY_MASK: [u8; COUNT] = [
-        ALL_MASK & !(1 << CIVILIAN) & !(1 << ARMY),
-        ALL_MASK & !(1 << ZOMBIE),
-        ALL_MASK & !(1 << CULT),
-        ALL_MASK & !(1 << ALIEN),
-        ALL_MASK & !(1 << ROBOT),
-        ALL_MASK & !(1 << ARMY) & !(1 << CIVILIAN),
+    pub const TENTACLE: u8 = 6;
+    pub const BLOB: u8 = 7;
+    pub const HAZMAT: u8 = 8;
+    pub const SCAVENGER: u8 = 9;
+    pub const RIOT_POLICE: u8 = 10;
+    pub const WILDLIFE: u8 = 11;
+    pub const ROGUE_TRAFFIC: u8 = 12;
+    pub const PIGEONS: u8 = 13;
+    pub const TOURIST_BUS: u8 = 14;
+    pub const MIMES: u8 = 15;
+    pub const MYCELIUM: u8 = 16;
+    pub const COUNT: usize = 17;
+    pub const NAMES: [&str; COUNT] = [
+        "CIVILIAN", "ZOMBIE", "CULT", "ALIEN", "ROBOT", "ARMY",
+        "TENTACLE", "BLOB", "HAZMAT", "SCAVENGER", "RIOT_POLICE",
+        "WILDLIFE", "ROGUE_TRAFFIC", "PIGEONS", "TOURIST_BUS", "MIMES", "MYCELIUM",
     ];
 
-    /// Maps compact agent `kind` IDs (`HUMAN`/`INFECTED`/`ZOMBIE`/`CULTIST`/`ALIEN`/`ROBOT`/`ARMY`)
-    /// to their faction ID. `HUMAN` and `INFECTED` share `CIVILIAN`.
-    pub const KIND_TO_FACTION: [u8; 7] = [CIVILIAN, CIVILIAN, ZOMBIE, CULT, ALIEN, ROBOT, ARMY];
+    /// Bitmask covering all 17 factions.
+    pub const ALL_MASK: u32 = (1u32 << COUNT) - 1;
+
+    const fn clear_pair(m: &mut [u32; COUNT], a: u8, b: u8) {
+        m[a as usize] &= !(1u32 << b);
+        m[b as usize] &= !(1u32 << a);
+    }
+
+    const fn build_hostility_matrix() -> [u32; COUNT] {
+        let mut m = [0u32; COUNT];
+        let mut i = 0usize;
+        while i < COUNT {
+            m[i] = ALL_MASK & !(1u32 << i);
+            i += 1;
+        }
+        // Explicit symmetric non-hostile overrides:
+        clear_pair(&mut m, CIVILIAN, ARMY);
+        clear_pair(&mut m, CIVILIAN, RIOT_POLICE);
+        clear_pair(&mut m, CIVILIAN, HAZMAT);
+        clear_pair(&mut m, CIVILIAN, TOURIST_BUS);
+        clear_pair(&mut m, CIVILIAN, PIGEONS);
+        clear_pair(&mut m, ARMY, RIOT_POLICE);
+        clear_pair(&mut m, ARMY, HAZMAT);
+        clear_pair(&mut m, RIOT_POLICE, HAZMAT);
+        m
+    }
+
+    /// Flat hostility bitmask table: default all-vs-all hostile with explicit overrides.
+    pub const HOSTILITY_MASK: [u32; COUNT] = build_hostility_matrix();
+
+    /// Maps compact agent `kind` IDs to their faction ID. `HUMAN` and `INFECTED` share `CIVILIAN`.
+    pub const KIND_TO_FACTION: [u8; 18] = [
+        CIVILIAN, CIVILIAN, ZOMBIE, CULT, ALIEN, ROBOT, ARMY,
+        TENTACLE, BLOB, HAZMAT, SCAVENGER, RIOT_POLICE,
+        WILDLIFE, ROGUE_TRAFFIC, PIGEONS, TOURIST_BUS, MIMES, MYCELIUM,
+    ];
 
     #[inline]
     pub const fn of_kind(kind: u8) -> u8 {
@@ -50,23 +97,52 @@ pub mod faction {
     }
 
     #[inline]
-    pub const fn bit(f: u8) -> u8 {
-        1u8 << f
+    pub const fn bit(f: u8) -> u32 {
+        1u32 << f
     }
 
     #[inline]
-    pub const fn hostile_mask(f: u8) -> u8 {
+    pub const fn hostile_mask(f: u8) -> u32 {
         HOSTILITY_MASK[f as usize]
     }
 
     #[inline]
     pub const fn is_hostile(a: u8, b: u8) -> bool {
-        (HOSTILITY_MASK[a as usize] & (1u8 << b)) != 0
+        (HOSTILITY_MASK[a as usize] & (1u32 << b)) != 0
     }
 
     #[inline]
     pub const fn kinds_hostile(ka: u8, kb: u8) -> bool {
         is_hostile(of_kind(ka), of_kind(kb))
+    }
+
+    /// Returns the perceived faction for stealth/disguise checks.
+    #[inline]
+    pub const fn effective_faction(kind: u8, disguise: u16, exposure: u16) -> u8 {
+        if kind == CULTIST && disguise > 0 && exposure == 0 {
+            CIVILIAN
+        } else {
+            of_kind(kind)
+        }
+    }
+
+    /// Checks whether `observer_faction` perceives a target as hostile, accounting for
+    /// Cultist disguise state, blend-in grace window (`disguise >= 2`), and close detection.
+    #[inline]
+    pub const fn is_hostile_perceived(
+        observer_faction: u8,
+        target_kind: u8,
+        target_disguise: u16,
+        target_exposure: u16,
+        close_detect: bool,
+    ) -> bool {
+        if target_kind == CULTIST && target_disguise >= 2 {
+            return is_hostile(observer_faction, CIVILIAN);
+        }
+        if target_kind == CULTIST && target_disguise == 1 && !close_detect && target_exposure == 0 {
+            return is_hostile(observer_faction, CIVILIAN);
+        }
+        is_hostile(observer_faction, of_kind(target_kind))
     }
 }
 
@@ -315,9 +391,16 @@ impl Agents {
     }
 
     /// Remove every agent flagged DEAD or EXITED. Calls `on_exit(gate, kind)` for leavers.
-    /// Index references (`leader`) are remapped so squads survive the swap-removes; a
-    /// reference to a removed agent becomes NO_AGENT.
-    pub fn compact(&mut self, scratch: &mut Vec<u32>, mut on_exit: impl FnMut(u8, u8)) -> usize {
+    /// Index references (`leader`, `partner`) are remapped using preallocated `remap` buffer
+    /// so squads/partners survive swap-removes with zero heap allocations, and `on_remap`
+    /// lets external index pools (e.g. `Chassis::passengers`) stay in sync.
+    pub fn compact(
+        &mut self,
+        scratch: &mut Vec<u32>,
+        remap: &mut Vec<u32>,
+        mut on_exit: impl FnMut(u8, u8),
+        mut on_remap: impl FnMut(&[u32]),
+    ) -> usize {
         let n = self.len();
         let mut removed = 0;
         // scratch[k] = original index of the agent now at k.
@@ -335,8 +418,9 @@ impl Agents {
                 i += 1;
             }
         }
-        if removed > 0 && (self.leader.iter().any(|&l| l != NO_AGENT) || self.partner.iter().any(|&p| p != NO_AGENT)) {
-            let mut remap = vec![NO_AGENT; n];
+        if removed > 0 {
+            remap.clear();
+            remap.resize(n, NO_AGENT);
             for (k, &orig) in scratch.iter().enumerate() { remap[orig as usize] = k as u32; }
             for l in self.leader.iter_mut() {
                 if *l != NO_AGENT { *l = remap.get(*l as usize).copied().unwrap_or(NO_AGENT); }
@@ -344,6 +428,7 @@ impl Agents {
             for p in self.partner.iter_mut() {
                 if *p != NO_AGENT { *p = remap.get(*p as usize).copied().unwrap_or(NO_AGENT); }
             }
+            on_remap(remap);
         }
         removed
     }
@@ -355,15 +440,28 @@ mod tests {
 
     #[test]
     fn faction_hostility_matrix_is_all_vs_all_and_irreflexive() {
+        let is_override = |a: u8, b: u8| {
+            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+            matches!(
+                (lo, hi),
+                (faction::CIVILIAN, faction::ARMY)
+                    | (faction::CIVILIAN, faction::RIOT_POLICE)
+                    | (faction::CIVILIAN, faction::HAZMAT)
+                    | (faction::CIVILIAN, faction::TOURIST_BUS)
+                    | (faction::CIVILIAN, faction::PIGEONS)
+                    | (faction::ARMY, faction::RIOT_POLICE)
+                    | (faction::ARMY, faction::HAZMAT)
+                    | (faction::HAZMAT, faction::RIOT_POLICE)
+            )
+        };
         for a in 0..faction::COUNT as u8 {
             assert!(!faction::is_hostile(a, a), "faction {} must not be hostile to itself", faction::NAMES[a as usize]);
             for b in 0..faction::COUNT as u8 {
                 if a == b { continue; }
-                let friendly_pair = (a == faction::CIVILIAN && b == faction::ARMY)
-                    || (a == faction::ARMY && b == faction::CIVILIAN);
+                let expected_hostile = !is_override(a, b);
                 assert_eq!(
                     faction::is_hostile(a, b),
-                    !friendly_pair,
+                    expected_hostile,
                     "{} vs {} hostility mismatch",
                     faction::NAMES[a as usize],
                     faction::NAMES[b as usize]
@@ -371,12 +469,26 @@ mod tests {
                 assert_eq!(faction::is_hostile(a, b), faction::is_hostile(b, a));
             }
         }
+        assert_eq!(faction::COUNT, 17);
         assert_eq!(faction::of_kind(HUMAN), faction::CIVILIAN);
         assert_eq!(faction::of_kind(INFECTED), faction::CIVILIAN);
         assert_eq!(faction::of_kind(ARMY), faction::ARMY);
+        assert_eq!(faction::of_kind(TENTACLE), faction::TENTACLE);
+        assert_eq!(faction::of_kind(BLOB), faction::BLOB);
+        assert_eq!(faction::of_kind(HAZMAT), faction::HAZMAT);
+        assert_eq!(faction::of_kind(SCAVENGER), faction::SCAVENGER);
+        assert_eq!(faction::of_kind(RIOT_POLICE), faction::RIOT_POLICE);
+        assert_eq!(faction::of_kind(WILDLIFE), faction::WILDLIFE);
+        assert_eq!(faction::of_kind(ROGUE_TRAFFIC), faction::ROGUE_TRAFFIC);
+        assert_eq!(faction::of_kind(PIGEONS), faction::PIGEONS);
+        assert_eq!(faction::of_kind(TOURIST_BUS), faction::TOURIST_BUS);
+        assert_eq!(faction::of_kind(MIMES), faction::MIMES);
+        assert_eq!(faction::of_kind(MYCELIUM), faction::MYCELIUM);
         assert!(!faction::kinds_hostile(HUMAN, INFECTED));
         assert!(!faction::kinds_hostile(HUMAN, ARMY));
         assert!(!faction::kinds_hostile(ARMY, HUMAN));
+        assert!(!faction::kinds_hostile(ARMY, RIOT_POLICE));
+        assert!(!faction::kinds_hostile(ARMY, HAZMAT));
         assert!(faction::kinds_hostile(HUMAN, ZOMBIE));
         assert!(faction::kinds_hostile(HUMAN, CULTIST));
         assert!(faction::kinds_hostile(ARMY, ZOMBIE));
@@ -386,5 +498,15 @@ mod tests {
         assert!(faction::kinds_hostile(ZOMBIE, ALIEN));
         assert!(faction::kinds_hostile(ALIEN, ROBOT));
         assert!(faction::kinds_hostile(ROBOT, CULTIST));
+        assert!(faction::kinds_hostile(TENTACLE, MYCELIUM));
+        assert!(faction::kinds_hostile(MIMES, PIGEONS));
+        // Stealth / disguise helpers
+        assert_eq!(faction::effective_faction(CULTIST, 1, 0), faction::CIVILIAN);
+        assert_eq!(faction::effective_faction(CULTIST, 1, 5), faction::CULT);
+        assert_eq!(faction::effective_faction(CULTIST, 0, 0), faction::CULT);
+        assert!(!faction::is_hostile_perceived(faction::ARMY, CULTIST, 1, 0, false));
+        assert!(faction::is_hostile_perceived(faction::ARMY, CULTIST, 1, 0, true));
+        assert!(!faction::is_hostile_perceived(faction::ARMY, CULTIST, 20, 0, true));
+        assert!(faction::is_hostile_perceived(faction::ZOMBIE, CULTIST, 20, 0, false));
     }
 }

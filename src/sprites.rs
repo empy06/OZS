@@ -22,8 +22,9 @@ pub const KIND_CULTIST: usize = 4;
 pub const KIND_ALIEN: usize = 5;
 pub const KIND_ROBOT: usize = 6;
 pub const KIND_ARMY: usize = 7;
-pub const KINDS: [&str; 8] = ["human", "zombie", "screamer", "brute", "cultist", "alien", "robot", "army"];
-pub const FRAMES: [[&str; 3]; 8] = [
+pub const KIND_VEHICLE: usize = 8;
+pub const KINDS: [&str; 9] = ["human", "zombie", "screamer", "brute", "cultist", "alien", "robot", "army", "vehicle"];
+pub const FRAMES: [[&str; 3]; 9] = [
     ["idle", "stepA", "stepB"],
     ["idle", "reachA", "reachB"],
     ["idle", "reachA", "reachB"],
@@ -31,6 +32,7 @@ pub const FRAMES: [[&str; 3]; 8] = [
     ["idle", "stepA", "stepB"],
     ["idle", "reachA", "reachB"],
     ["idle", "reachA", "reachB"],
+    ["idle", "stepA", "stepB"],
     ["idle", "stepA", "stepB"],
 ];
 pub const FACINGS: usize = 4; // N, E, S, W
@@ -69,10 +71,10 @@ impl SpriteBank {
 fn symbol(kind: usize, ch: char) -> Option<u8> {
     match (kind, ch) {
         (_, '.') => Some(Slot::Empty as u8),
-        (KIND_HUMAN | KIND_CULTIST | KIND_ARMY, 'H') => Some(Slot::Body as u8),
-        (KIND_HUMAN | KIND_CULTIST | KIND_ARMY, 'o') => Some(Slot::Head as u8),
+        (KIND_HUMAN | KIND_CULTIST | KIND_ARMY | KIND_VEHICLE, 'H') => Some(Slot::Body as u8),
+        (KIND_HUMAN | KIND_CULTIST | KIND_ARMY | KIND_VEHICLE, 'o') => Some(Slot::Head as u8),
         (KIND_ZOMBIE | KIND_SCREAMER | KIND_BRUTE | KIND_ALIEN | KIND_ROBOT, 'z') => Some(Slot::Body as u8),
-        (KIND_ZOMBIE | KIND_SCREAMER | KIND_BRUTE | KIND_ALIEN | KIND_ROBOT, 'c') => Some(Slot::Claw as u8),
+        (KIND_ZOMBIE | KIND_SCREAMER | KIND_BRUTE | KIND_ALIEN | KIND_ROBOT | KIND_VEHICLE, 'c') => Some(Slot::Claw as u8),
         _ => None,
     }
 }

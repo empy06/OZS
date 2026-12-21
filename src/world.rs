@@ -44,6 +44,32 @@ pub mod tile {
     pub const OUTPOST: u8 = 21;
 }
 
+/// Per-tile property bitflags for destructibility, harvesting, road surface,
+/// protection (highways/gates), and faction structures.
+pub mod tile_flag {
+    pub const DESTRUCTIBLE: u8 = 1 << 0;
+    pub const HARVESTABLE: u8 = 1 << 1;
+    pub const ROAD: u8 = 1 << 2;
+    pub const PROTECTED: u8 = 1 << 3;
+    pub const STRUCTURE: u8 = 1 << 4;
+}
+
+#[inline]
+pub const fn default_tile_flags(t: u8) -> u8 {
+    match t {
+        tile::WALL | tile::TREE | tile::FURNITURE | tile::BARRICADE | tile::FORT => {
+            tile_flag::DESTRUCTIBLE | tile_flag::HARVESTABLE
+        }
+        tile::ROAD | tile::DASH_H | tile::DASH_V | tile::HIGHWAY_H | tile::HIGHWAY_V | tile::PARKING => {
+            tile_flag::ROAD
+        }
+        tile::OUTPOST => tile_flag::ROAD | tile_flag::DESTRUCTIBLE | tile_flag::STRUCTURE,
+        tile::HIVE | tile::FACTORY | tile::SHRINE => tile_flag::DESTRUCTIBLE | tile_flag::STRUCTURE,
+        tile::GATE => tile_flag::ROAD | tile_flag::PROTECTED,
+        _ => 0,
+    }
+}
+
 /// Walkable for an agent *inside* a city (land and highways are outside every city rect).
 #[inline]
 pub fn walkable(t: u8) -> bool {
@@ -106,6 +132,7 @@ pub struct World {
     pub w: i32,
     pub h: i32,
     pub tiles: Vec<u8>,
+    pub tile_flags: Vec<u8>,
     pub cities: Vec<City>,
     pub edges: Vec<Edge>,
     pub buildings: Vec<Building>,
@@ -118,8 +145,22 @@ impl World {
     pub fn tile(&self, tx: i32, ty: i32) -> u8 {
         if tx < 0 || ty < 0 || tx >= self.w || ty >= self.h { tile::LAND } else { self.tiles[(ty * self.w + tx) as usize] }
     }
+    #[inline]
+    pub fn tile_flag(&self, tx: i32, ty: i32) -> u8 {
+        if tx < 0 || ty < 0 || tx >= self.w || ty >= self.h { 0 } else { self.tile_flags[(ty * self.w + tx) as usize] }
+    }
     pub(crate) fn set(&mut self, tx: i32, ty: i32, t: u8) {
-        if tx >= 0 && ty >= 0 && tx < self.w && ty < self.h { self.tiles[(ty * self.w + tx) as usize] = t; }
+        if tx >= 0 && ty >= 0 && tx < self.w && ty < self.h {
+            let idx = (ty * self.w + tx) as usize;
+            self.tiles[idx] = t;
+            self.tile_flags[idx] = (self.tile_flags[idx] & tile_flag::PROTECTED) | default_tile_flags(t);
+        }
+    }
+    pub(crate) fn set_flag(&mut self, tx: i32, ty: i32, flag: u8) {
+        if tx >= 0 && ty >= 0 && tx < self.w && ty < self.h {
+            let idx = (ty * self.w + tx) as usize;
+            self.tile_flags[idx] |= flag;
+        }
     }
     pub(crate) fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, t: u8) {
         for ty in y..y + h { for tx in x..x + w { self.set(tx, ty, t); } }
@@ -147,6 +188,7 @@ impl World {
             w: 1136,
             h: 1136,
             tiles: vec![tile::LAND; 1136 * 1136],
+            tile_flags: vec![0; 1136 * 1136],
             cities: Vec::new(),
             edges: Vec::new(),
             buildings: Vec::new(),

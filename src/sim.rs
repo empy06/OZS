@@ -9,7 +9,7 @@ use crate::grid::Grid;
 use crate::lod::{Buckets, DormantParams};
 use crate::macro_graph::MacroGraph;
 use crate::rng::Rng;
-use crate::world::{tile, walkable, World, DISTRICT, TILE};
+use crate::world::{default_tile_flags, tile, tile_flag, walkable, World, DISTRICT, TILE};
 use std::time::Instant;
 
 pub const HZ: f64 = 30.0;
@@ -391,20 +391,74 @@ pub struct Outpost {
     pub vehicles: u8,
 }
 
-/// Shared large-entity chassis state for Army vehicles (multi-cell footprint, turn inertia,
-/// road bias, ramming/crush, cargo/passenger slots, HP).
+/// Maximum passenger index slots on a reusable [`Chassis`].
+pub const MAX_PASSENGERS: usize = 6;
+
+/// Shared large-entity chassis state (multi-cell footprint, radius/mass, turn inertia,
+/// momentum, road vs. off-road speed, ramming/crush, cargo/passenger slots, scaled sprite, HP).
 #[derive(Clone, Copy, Debug)]
 pub struct Chassis {
     pub hp: u16,
     pub max_hp: u16,
-    pub turn_rate: f32,
-    pub max_speed: f32,
+    pub radius: f32,
     pub half_extent: f32,
+    pub mass: f32,
+    pub turn_rate: f32,
+    pub speed: f32,
+    pub accel: f32,
+    pub road_speed: f32,
+    pub offroad_speed: f32,
+    pub max_speed: f32,
     pub cargo: u8,
     pub max_cargo: u8,
+    pub passengers: [u32; MAX_PASSENGERS],
     pub ram_cool: u8,
     pub outpost: u16,
+    pub sprite_scale: f32,
+    pub sprite_kind: usize,
     pub alive: bool,
+}
+
+impl Chassis {
+    /// Board an agent index into the first open passenger slot.
+    #[inline]
+    pub fn board(&mut self, agent_idx: u32) -> bool {
+        for slot in &mut self.passengers {
+            if *slot == NO_AGENT {
+                *slot = agent_idx;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Disembark the last occupied passenger slot.
+    #[inline]
+    pub fn disembark(&mut self) -> Option<u32> {
+        for slot in self.passengers.iter_mut().rev() {
+            if *slot != NO_AGENT {
+                let idx = *slot;
+                *slot = NO_AGENT;
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn passenger_count(&self) -> usize {
+        self.passengers.iter().filter(|&&p| p != NO_AGENT).count()
+    }
+
+    /// Keep passenger agent indices valid across SoA compaction.
+    #[inline]
+    pub fn remap_passengers(&mut self, remap: &[u32]) {
+        for slot in &mut self.passengers {
+            if *slot != NO_AGENT {
+                *slot = remap.get(*slot as usize).copied().unwrap_or(NO_AGENT);
+            }
+        }
+    }
 }
 
 /// The hydrated city: tile walkability, flow fields, decals and the spatial grid.
@@ -431,6 +485,8 @@ pub struct Live {
     /// The city's tiles, local copy: fortified doors and smashed barricades change it,
     /// and it is written back to the world on dehydrate.
     pub tiles: Vec<u8>,
+    /// Per-tile flags (destructible, harvestable, road, protected, structure).
+    pub tile_flags: Vec<u8>,
     /// Building id per local tile (world index + 1, 0 = none).
     pub bld: Vec<u16>,
     pub holdouts: Vec<Holdout>,
@@ -476,14 +532,17 @@ impl Live {
         let s = c.s as usize;
         let mut walk = vec![0u8; s * s];
         let mut tiles = vec![0u8; s * s];
+        let mut tile_flags = vec![0u8; s * s];
         let mut bld = vec![0u16; s * s];
         for ly in 0..s {
             for lx in 0..s {
                 let (tx, ty) = (c.x + lx as i32, c.y + ly as i32);
                 let t = world.tile(tx, ty);
-                tiles[ly * s + lx] = t;
-                walk[ly * s + lx] = walkable(t) as u8;
-                bld[ly * s + lx] = world.bld[(ty * world.w + tx) as usize];
+                let li = ly * s + lx;
+                tiles[li] = t;
+                tile_flags[li] = world.tile_flag(tx, ty);
+                walk[li] = walkable(t) as u8;
+                bld[li] = world.bld[(ty * world.w + tx) as usize];
             }
         }
         let mut holdouts = Vec::new();
@@ -576,6 +635,7 @@ impl Live {
             full_rate: vec![false; c.districts()],
             cell_full: vec![false; ((units / SENSE).ceil() as usize).pow(2)],
             tiles,
+            tile_flags,
             bld,
             holdouts,
             holdout_of,
@@ -640,16 +700,51 @@ impl Live {
         }
     }
 
-    /// Change a tile (fortify / smash) and keep walkability and the rally field in step.
-    pub fn set_tile(&mut self, li: usize, t: u8) {
-        self.tiles[li] = t;
-        self.walk[li] = walkable(t) as u8;
+    /// Mark all flow fields dirty for a changed tile index `li`.
+    #[inline]
+    pub fn mark_dirty_region(&mut self, li: usize) {
         self.rally_dirty = true;
         self.evac_stale = true;
         self.shelter_stale = true;
         self.hunt_dirty.mark_wall(li, self.s);
         self.threat_dirty.mark_wall(li, self.s);
         self.shelter_dirty.mark_wall(li, self.s);
+    }
+
+    /// Change a tile (fortify / smash / harvest) and keep walkability, flags, and flow fields in step.
+    pub fn set_tile(&mut self, li: usize, t: u8) {
+        self.tiles[li] = t;
+        self.walk[li] = walkable(t) as u8;
+        self.tile_flags[li] = (self.tile_flags[li] & tile_flag::PROTECTED) | default_tile_flags(t);
+        self.mark_dirty_region(li);
+    }
+
+    #[inline]
+    pub fn is_destructible(&self, li: usize) -> bool {
+        let f = self.tile_flags[li];
+        (f & tile_flag::DESTRUCTIBLE) != 0 && (f & tile_flag::PROTECTED) == 0
+    }
+
+    #[inline]
+    pub fn is_harvestable(&self, li: usize) -> bool {
+        let f = self.tile_flags[li];
+        (f & tile_flag::HARVESTABLE) != 0 && (f & tile_flag::PROTECTED) == 0
+    }
+
+    #[inline]
+    pub fn destroy_tile(&mut self, li: usize, replacement: u8) -> bool {
+        if !self.is_destructible(li) { return false; }
+        self.damage.remove(&(li as u32));
+        self.set_tile(li, replacement);
+        true
+    }
+
+    #[inline]
+    pub fn harvest_tile(&mut self, li: usize) -> bool {
+        if !self.is_harvestable(li) { return false; }
+        self.damage.remove(&(li as u32));
+        self.set_tile(li, tile::HARVESTED);
+        true
     }
 
     /// Cheap pre-check: could there be any danger around this point?
@@ -817,6 +912,7 @@ pub struct Sim {
     pending_events: Vec<String>,
     pending_deploys: Vec<(f32, f32, u16)>,
     compact_scratch: Vec<u32>,
+    compact_remap: Vec<u32>,
     /// Checkpoint guards per city (dormant cities keep the number; the live city has agents).
     pub guards: Vec<f32>,
     /// Separation scratch, reused every tick: work list and per-agent corrections.
@@ -886,6 +982,7 @@ impl Sim {
             pending_events: Vec::new(),
             pending_deploys: Vec::new(),
             compact_scratch: Vec::new(),
+            compact_remap: Vec::with_capacity(POOL),
             guards: Vec::new(),
             sep_list: Vec::with_capacity(POOL),
             sep_cx: Vec::with_capacity(POOL),
@@ -1060,7 +1157,10 @@ impl Sim {
         for ly in 0..l.s {
             for lx in 0..l.s {
                 let (tx, ty) = (l.ox + lx as i32, l.oy + ly as i32);
-                self.world.tiles[(ty * self.world.w + tx) as usize] = l.tiles[ly * l.s + lx];
+                let wi = (ty * self.world.w + tx) as usize;
+                let li = ly * l.s + lx;
+                self.world.tiles[wi] = l.tiles[li];
+                self.world.tile_flags[wi] = l.tile_flags[li];
             }
         }
     }
@@ -1286,13 +1386,22 @@ impl Sim {
                     self.live.chassis.push(Chassis {
                         hp: self.params.vehicle_hp,
                         max_hp: self.params.vehicle_hp,
-                        turn_rate: 0.14,
-                        max_speed: self.params.vehicle_speed,
+                        radius: 3.0,
                         half_extent: 2.5,
+                        mass: 6.0,
+                        turn_rate: 0.14,
+                        speed: 0.0,
+                        accel: 0.06,
+                        road_speed: self.params.vehicle_speed,
+                        offroad_speed: self.params.vehicle_speed * 0.62,
+                        max_speed: self.params.vehicle_speed,
                         cargo: 3,
                         max_cargo: 3,
+                        passengers: [NO_AGENT; MAX_PASSENGERS],
                         ram_cool: 0,
                         outpost: outpost_idx,
+                        sprite_scale: 1.75,
+                        sprite_kind: crate::sprites::KIND_VEHICLE,
                         alive: true,
                     });
                     let h = self.rng.angle();
@@ -1357,14 +1466,20 @@ impl Sim {
         }
     }
 
-    /// Place Army, Cult, Alien, and Robot starter bases in distinct quadrants of the same
-    /// starting city (Metro) with separation buffers so they don't overlap on tick 0.
+    /// Place Army, Cult, Alien, and Robot starter bases (plus Zombie pockets) in distinct
+    /// quadrants/sectors of the same starting city (Metro) with separation buffers so they
+    /// don't overlap on tick 0.
     pub fn seed_same_city_bases(&mut self) {
+        const BASE_SEP: f32 = 96.0;
         let c = self.world.cities[self.live.city].clone();
         let (ccx, ccy) = c.center_units();
         let ctx = (ccx / TILE) as i32;
         let cty = (ccy / TILE) as i32;
         let off = 42; // ~168 world units from center, >200 units between opposite quadrants
+        let mut placed: Vec<(f32, f32)> = Vec::with_capacity(6);
+        let far_enough = |list: &[(f32, f32)], ux: f32, uy: f32| -> bool {
+            list.iter().all(|&(px, py)| (ux - px).powi(2) + (uy - py).powi(2) >= BASE_SEP * BASE_SEP)
+        };
 
         // 1. Army Outpost (NW-central road/parking pad)
         if let Some((tx, ty)) = self.find_base_tile(ctx - off, cty - off, 24, |t, _, _| {
@@ -1374,48 +1489,49 @@ impl Sim {
             let (ox, oy) = ((tx as f32 + 1.5) * TILE, (ty as f32 + 1.5) * TILE);
             self.live.outposts.push(Outpost { tx, ty, x: ox, y: oy, vehicles: 0 });
             self.spawn_army(ox, oy, 12, 2);
+            placed.push((ox, oy));
             self.log("ARMY OUTPOST ESTABLISHED".into());
         }
-        let army_pos = self.live.outposts.first().map(|o| (o.x, o.y));
 
         // 2. Alien Hive (NE-central)
-        if let Some((tx, ty)) = self.find_base_tile(ctx + off, cty - off, 24, |t, _, _| {
-            !matches!(t, tile::ROAD | tile::DASH_H | tile::DASH_V)
+        if let Some((tx, ty)) = self.find_base_tile(ctx + off, cty - off, 24, |t, wx, wy| {
+            let (ux, uy) = ((wx as f32 + 1.0) * TILE, (wy as f32 + 1.0) * TILE);
+            !matches!(t, tile::ROAD | tile::DASH_H | tile::DASH_V) && far_enough(&placed, ux, uy)
         }) {
             self.stamp_base(tx, ty, 2, tile::HIVE);
             let (hx, hy) = ((tx as f32 + 1.0) * TILE, (ty as f32 + 1.0) * TILE);
             self.live.hives.push(Hive { tx, ty, x: hx, y: hy, hosts: 0, gestation: 0 });
             self.spawn_aliens(hx, hy, 12);
+            placed.push((hx, hy));
             self.log("ALIEN HIVE ESTABLISHED".into());
         }
 
         // 3. Robot Factory (SW-central)
-        if let Some((tx, ty)) = self.find_base_tile(ctx - off, cty + off, 24, |t, _, _| {
-            matches!(t, tile::SIDEWALK | tile::PARKING | tile::FLOOR | tile::FLOOR_CIVIC)
+        if let Some((tx, ty)) = self.find_base_tile(ctx - off, cty + off, 24, |t, wx, wy| {
+            let (ux, uy) = ((wx as f32 + 1.0) * TILE, (wy as f32 + 1.0) * TILE);
+            matches!(t, tile::SIDEWALK | tile::PARKING | tile::FLOOR | tile::FLOOR_CIVIC) && far_enough(&placed, ux, uy)
         }) {
             self.stamp_base(tx, ty, 2, tile::FACTORY);
             let (fx, fy) = ((tx as f32 + 1.0) * TILE, (ty as f32 + 1.0) * TILE);
             self.live.factories.push(Factory { tx, ty, x: fx, y: fy, materials: 0, progress: 0 });
             self.spawn_robots(fx, fy, 12);
+            placed.push((fx, fy));
             self.log("ROBOT FACTORY ESTABLISHED".into());
         }
 
-        // 4. Cult Hidden Shrine (SE-central alley/side-street, away from roads, Army, and checkpoints)
+        // 4. Cult Hidden Shrine (SE-central alley/side-street, away from roads, other bases, and checkpoints)
         let checkpoints: Vec<(f32, f32)> = self.live.checkpoints.iter().map(|cp| cp.post).collect();
         if let Some((tx, ty)) = self.find_base_tile(ctx + off, cty + off, 28, |t, wx, wy| {
             if matches!(t, tile::ROAD | tile::DASH_H | tile::DASH_V) { return false; }
             let (ux, uy) = ((wx as f32 + 0.5) * TILE, (wy as f32 + 0.5) * TILE);
-            if let Some((ax, ay)) = army_pos {
-                if (ux - ax).powi(2) + (uy - ay).powi(2) < 96.0 * 96.0 { return false; }
-            }
+            if !far_enough(&placed, ux, uy) { return false; }
             if checkpoints.iter().any(|&(px, py)| (ux - px).powi(2) + (uy - py).powi(2) < 80.0 * 80.0) {
                 return false;
             }
             // Prefer alley/side-street tiles tucked next to a wall.
-            let near_wall = [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|&(dx, dy)| {
+            [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|&(dx, dy)| {
                 self.tile_at(wx + dx, wy + dy) == tile::WALL
-            });
-            near_wall
+            })
         }) {
             self.stamp_base(tx, ty, 2, tile::SHRINE);
             let (sx, sy) = ((tx as f32 + 1.0) * TILE, (ty as f32 + 1.0) * TILE);
@@ -1428,7 +1544,20 @@ impl Sim {
                     self.agents.disguise[idx] = 1 + 180;
                 }
             }
+            placed.push((sx, sy));
             self.log("CULT SHRINE HIDDEN IN ALLEY".into());
+        }
+
+        // 5. Two initial Zombie pockets in distinct mid-ring sectors, buffered from starter bases.
+        for (px, py) in [(ctx, cty - off - 12), (ctx, cty + off + 12)] {
+            if let Some((tx, ty)) = self.find_base_tile(px, py, 20, |_, wx, wy| {
+                let (ux, uy) = ((wx as f32 + 0.5) * TILE, (wy as f32 + 0.5) * TILE);
+                far_enough(&placed, ux, uy)
+            }) {
+                let (zx, zy) = ((tx as f32 + 0.5) * TILE, (ty as f32 + 0.5) * TILE);
+                self.spawn_outbreak(zx, zy, 12);
+                placed.push((zx, zy));
+            }
         }
         self.live.grid.rebuild(&self.agents.x, &self.agents.y);
     }
@@ -1530,7 +1659,17 @@ impl Sim {
         self.timing.separation = ms(t);
 
         let mut exits = std::mem::take(&mut self.exits);
-        self.agents.compact(&mut self.compact_scratch, |g, k| exits.push((g, k)));
+        let chassis = &mut self.live.chassis;
+        self.agents.compact(
+            &mut self.compact_scratch,
+            &mut self.compact_remap,
+            |g, k| exits.push((g, k)),
+            |remap| {
+                for ch in chassis.iter_mut() {
+                    ch.remap_passengers(remap);
+                }
+            },
+        );
         let ci = self.live.city;
         for (g, k) in exits.drain(..) {
             let edge = self.world.cities[ci].gates[g as usize].edge;
@@ -2295,7 +2434,7 @@ impl Ctx<'_> {
     /// Nearest live agent matching a faction bitmask (excluding `exclude_kind` when < 255)
     /// within sense radius with line of sight. Zero-allocation, branch-light hot path.
     #[inline]
-    fn nearest_mask(&self, i: usize, faction_mask: u8, exclude_kind: u8) -> Option<(usize, f32)> {
+    fn nearest_mask(&self, i: usize, faction_mask: u32, exclude_kind: u8) -> Option<(usize, f32)> {
         let a = &*self.a;
         let (x, y) = (a.x[i], a.y[i]);
         let sense = if self.weather == Weather::Fog { SENSE * self.p.fog_sense_mult } else { SENSE };
@@ -3277,11 +3416,6 @@ impl Ctx<'_> {
     // ------------------------------------------------------------ Phase 2: Robots (harvest + Factories)
 
     #[inline]
-    fn harvestable_tile(t: u8) -> bool {
-        matches!(t, tile::WALL | tile::TREE | tile::FURNITURE | tile::BARRICADE | tile::FORT)
-    }
-
-    #[inline]
     fn structure_tile(t: u8) -> bool {
         matches!(t, tile::HIVE | tile::FACTORY | tile::SHRINE | tile::OUTPOST)
     }
@@ -3298,7 +3432,7 @@ impl Ctx<'_> {
                     let (lx, ly) = (tx - self.live.ox, ty - self.live.oy);
                     if lx < 2 || ly < 2 || lx >= s - 2 || ly >= s - 2 { continue; }
                     let li = (ly * s + lx) as usize;
-                    if Self::harvestable_tile(self.live.tiles[li]) {
+                    if self.live.is_harvestable(li) {
                         return Some((tx, ty));
                     }
                 }
@@ -3366,7 +3500,7 @@ impl Ctx<'_> {
             self.a.behavior[i] = state::R_SCOUT;
             return;
         };
-        if !Self::harvestable_tile(self.live.tiles[li]) {
+        if !self.live.is_harvestable(li) {
             self.a.behavior[i] = state::R_SCOUT;
             return;
         }
@@ -3378,8 +3512,7 @@ impl Ctx<'_> {
             return;
         }
         self.a.timer[i] = 0;
-        self.live.damage.remove(&(li as u32));
-        self.live.set_tile(li, tile::HARVESTED);
+        self.live.harvest_tile(li);
         self.a.cargo[i] = self.a.cargo[i].saturating_add(self.p.robot_harvest_yield);
         self.noise.push(Noise { x: self.a.goal_x[i], y: self.a.goal_y[i], r: self.p.hammer_noise * 0.8, kind: NoiseKind::Bash });
         let (x, y) = (self.a.x[i], self.a.y[i]);
@@ -3703,7 +3836,7 @@ impl Ctx<'_> {
 
     // ------------------------------------------------------------ Phase 2: Cults (bounded zero-alloc GOAP + FSM + Stealth)
 
-    const CULT_THREAT_MASK: u8 = faction::bit(faction::ZOMBIE)
+    const CULT_THREAT_MASK: u32 = faction::bit(faction::ZOMBIE)
         | faction::bit(faction::ALIEN)
         | faction::bit(faction::ROBOT)
         | faction::bit(faction::ARMY);
@@ -4064,11 +4197,12 @@ impl Ctx<'_> {
         self.a.variant[i] == variant::ARMY_VEHICLE && self.a.chassis[i] != u16::MAX
     }
 
-    /// Shared large-entity chassis movement: turn inertia, road bias, multi-cell footprint
-    /// collision, and ramming/crush against hostile agents (pushing civilians aside harmlessly).
+    /// Reusable large-entity chassis movement: turn inertia, momentum, road vs. off-road
+    /// speed, road bias, multi-cell footprint collision, and faction-agnostic ramming/crush
+    /// (nudging non-hostile agents clear harmlessly).
     fn mv_chassis(&mut self, i: usize, desired_h: f32, speed: f32, step: f32) {
         let ci = self.a.chassis[i] as usize;
-        let Some(ch) = self.live.chassis.get(ci).copied() else { return; };
+        let Some(mut ch) = self.live.chassis.get(ci).copied() else { return; };
         let (x, y) = (self.a.x[i], self.a.y[i]);
         // Pick best heading among desired and ±0.45 with road bias.
         let mut target_h = desired_h;
@@ -4078,7 +4212,7 @@ impl Ctx<'_> {
             let (px, py) = (x + h.cos() * 6.0, y + h.sin() * 6.0);
             if !self.live.chassis_free(px, py, ch.half_extent) { continue; }
             let li = self.live.local_tile(px, py);
-            let road_bonus = if matches!(self.live.tiles[li], tile::ROAD | tile::DASH_H | tile::DASH_V | tile::OUTPOST | tile::PARKING) {
+            let road_bonus = if (self.live.tile_flags[li] & tile_flag::ROAD) != 0 {
                 1.0
             } else {
                 0.0
@@ -4096,7 +4230,16 @@ impl Ctx<'_> {
         let max_turn = ch.turn_rate * step;
         self.a.heading[i] += diff.clamp(-max_turn, max_turn);
         let h = self.a.heading[i];
-        let (dx, dy) = (h.cos() * speed * step, h.sin() * speed * step);
+
+        // Road vs. off-road speed cap and momentum.
+        let cur_li = self.live.local_tile(x, y);
+        let on_road = (self.live.tile_flags[cur_li] & tile_flag::ROAD) != 0;
+        let surface_cap = if on_road { ch.road_speed } else { ch.offroad_speed };
+        let target_v = speed.min(surface_cap);
+        let dv = (target_v - ch.speed).clamp(-ch.accel * step, ch.accel * step);
+        ch.speed = (ch.speed + dv).clamp(0.0, surface_cap);
+
+        let (dx, dy) = (h.cos() * ch.speed * step, h.sin() * ch.speed * step);
         let (nx, ny) = (x + dx, y + dy);
         if self.live.chassis_free(nx, ny, ch.half_extent) {
             self.a.x[i] = nx;
@@ -4105,49 +4248,70 @@ impl Ctx<'_> {
         } else if self.live.chassis_free(nx, y, ch.half_extent) {
             self.a.x[i] = nx;
             self.a.flags[i] |= flag::MOVING;
+            ch.speed *= 0.65;
         } else if self.live.chassis_free(x, ny, ch.half_extent) {
             self.a.y[i] = ny;
             self.a.flags[i] |= flag::MOVING;
+            ch.speed *= 0.65;
         } else {
             self.a.heading[i] += 0.6;
+            ch.speed *= 0.35;
         }
         self.a.facing[i] = facing_from(self.a.facing[i], h.cos(), h.sin());
 
-        // Ram/crush hostiles in front/under footprint; nudge civilians clear.
-        if ch.ram_cool == 0 {
+        // Ram/crush hostiles in front/under footprint; nudge non-hostiles clear.
+        if ch.ram_cool == 0 && ch.speed >= ch.offroad_speed * 0.4 {
             let (vx, vy) = (self.a.x[i], self.a.y[i]);
-            let r = ch.half_extent + 2.0;
+            let r = ch.radius + 1.5;
             let r2 = r * r;
-            let hostile_mask = faction::hostile_mask(faction::ARMY);
+            let my_faction = faction::of_kind(self.a.kind[i]);
+            let hostile_mask = faction::hostile_mask(my_faction);
+            let ram_dmg = ((ch.mass * ch.speed).ceil() as u16).max(2);
             let mut rammed = false;
             let mut victims: [usize; 4] = [usize::MAX; 4];
             let mut vc = 0usize;
+            let mut nudges: [(usize, f32, f32); 4] = [(usize::MAX, 0.0, 0.0); 4];
+            let mut nc = 0usize;
             self.live.grid.for_within(vx, vy, r, |j| {
                 let j = j as usize;
                 if j != i && j < self.a.len() && self.a.flags[j] & (flag::DEAD | flag::EXITED) == 0 {
-                    let d2 = (self.a.x[j] - vx).powi(2) + (self.a.y[j] - vy).powi(2);
+                    let rx = self.a.x[j] - vx;
+                    let ry = self.a.y[j] - vy;
+                    let d2 = rx * rx + ry * ry;
                     if d2 <= r2 {
                         let f = faction::of_kind(self.a.kind[j]);
-                        if (hostile_mask & faction::bit(f)) != 0 && vc < 4 {
-                            // Respect disguise grace even for ramming checks.
-                            if self.can_acquire_target(i, j, d2) {
+                        if (hostile_mask & faction::bit(f)) != 0 {
+                            if vc < 4 && self.can_acquire_target(i, j, d2) {
                                 victims[vc] = j;
                                 vc += 1;
                             }
+                        } else if nc < 4 && d2 > 1e-4 {
+                            let inv = 1.5 / d2.sqrt();
+                            nudges[nc] = (j, rx * inv, ry * inv);
+                            nc += 1;
                         }
                     }
                 }
-                vc < 4
+                vc < 4 || nc < 4
             });
+            for &(j, nx, ny) in &nudges[..nc] {
+                let (px, py) = (self.a.x[j] + nx, self.a.y[j] + ny);
+                if self.live.free(px, py) {
+                    self.a.x[j] = px;
+                    self.a.y[j] = py;
+                }
+            }
             for &j in &victims[..vc] {
-                self.damage_agent(j, 3, true);
+                self.damage_agent(j, ram_dmg, true);
                 rammed = true;
             }
             if rammed {
-                if let Some(cm) = self.live.chassis.get_mut(ci) {
-                    cm.ram_cool = 12;
-                }
+                ch.ram_cool = 12;
             }
+        }
+        if let Some(cm) = self.live.chassis.get_mut(ci) {
+            cm.speed = ch.speed;
+            cm.ram_cool = ch.ram_cool;
         }
     }
 
@@ -5014,5 +5178,94 @@ mod tests {
         sim.live.grid.rebuild(&sim.agents.x, &sim.agents.y);
         sim.step();
         assert_eq!(sim.agents.behavior[army], state::M_PATROL, "blend-in grace must block close lock-on");
+    }
+
+    #[test]
+    fn tile_flags_protect_and_mark_dirty_hooks() {
+        let (mut sim, x, y) = lab();
+        let li = sim.live.local_tile(x, y);
+        sim.live.tile_flags[li] = 0;
+        sim.live.set_tile(li, tile::BARRICADE);
+        assert!(sim.live.is_destructible(li));
+        assert!(sim.live.is_harvestable(li));
+        sim.live.rally_dirty = false;
+        sim.live.evac_stale = false;
+        sim.live.shelter_stale = false;
+        assert!(sim.live.harvest_tile(li));
+        assert_eq!(sim.live.tiles[li], tile::HARVESTED);
+        assert!(sim.live.rally_dirty && sim.live.evac_stale && sim.live.shelter_stale);
+
+        // Protected tiles cannot be destroyed or harvested, and PROTECTED survives set_tile.
+        sim.live.set_tile(li, tile::WALL);
+        sim.live.tile_flags[li] |= tile_flag::PROTECTED;
+        assert!(!sim.live.is_destructible(li));
+        assert!(!sim.live.is_harvestable(li));
+        assert!(!sim.live.harvest_tile(li));
+        assert!(!sim.live.destroy_tile(li, tile::HARVESTED));
+        sim.live.set_tile(li, tile::ROAD);
+        assert_ne!(sim.live.tile_flags[li] & tile_flag::PROTECTED, 0);
+        assert_ne!(sim.live.tile_flags[li] & tile_flag::ROAD, 0);
+    }
+
+    #[test]
+    fn chassis_momentum_surface_speed_passengers_and_render() {
+        let (mut sim, x, y) = lab();
+        let n = sim.spawn_army(x, y, 2, 1);
+        assert_eq!(n, 3);
+        let veh = (0..sim.agents.len()).find(|&i| sim.agents.variant[i] == variant::ARMY_VEHICLE).unwrap();
+        let ci = sim.agents.chassis[veh] as usize;
+
+        // Board & disembark passenger index slots + compaction remap.
+        let p0 = sim.agents.push(x + 2.0, y, HUMAN, 0, 0, 0.0, 1);
+        let p1 = sim.agents.push(x + 3.0, y, HUMAN, 0, 0, 0.0, 2);
+        assert!(sim.live.chassis[ci].board(p1));
+        assert_eq!(sim.live.chassis[ci].passenger_count(), 1);
+        // Kill p0 so p1 is swap-removed / compacted.
+        sim.agents.flags[p0 as usize] |= flag::DEAD;
+        let chassis = &mut sim.live.chassis;
+        sim.agents.compact(
+            &mut sim.compact_scratch,
+            &mut sim.compact_remap,
+            |_, _| {},
+            |remap| {
+                for ch in chassis.iter_mut() { ch.remap_passengers(remap); }
+            },
+        );
+        assert_eq!(sim.live.chassis[ci].passenger_count(), 1);
+        let remapped = sim.live.chassis[ci].disembark().unwrap();
+        assert_eq!(remapped, p0); // p1 moved into p0's slot after swap_remove
+
+        // Road vs. off-road speed cap & momentum accumulation (driven via sim.step()).
+        let road_li = sim.live.local_tile(sim.agents.x[veh], sim.agents.y[veh]);
+        sim.live.set_tile(road_li, tile::ROAD);
+        sim.live.chassis[ci].speed = 0.0;
+        sim.agents.behavior[veh] = state::M_PATROL;
+        for _ in 0..8 {
+            let li = sim.live.local_tile(sim.agents.x[veh], sim.agents.y[veh]);
+            sim.live.set_tile(li, tile::ROAD);
+            sim.step();
+        }
+        let veh = (0..sim.agents.len()).find(|&i| sim.agents.variant[i] == variant::ARMY_VEHICLE).unwrap();
+        let ci = sim.agents.chassis[veh] as usize;
+        let road_v = sim.live.chassis[ci].speed;
+        assert!(road_v > 0.0, "vehicle should accelerate with momentum");
+
+        let off_li = sim.live.local_tile(sim.agents.x[veh], sim.agents.y[veh]);
+        sim.live.set_tile(off_li, tile::PARK);
+        sim.live.chassis[ci].speed = sim.live.chassis[ci].road_speed;
+        sim.step();
+        let veh = (0..sim.agents.len()).find(|&i| sim.agents.variant[i] == variant::ARMY_VEHICLE).unwrap();
+        let ci = sim.agents.chassis[veh] as usize;
+        let offroad_v = sim.live.chassis[ci].speed;
+        assert!(offroad_v <= sim.live.chassis[ci].offroad_speed + 1e-4, "offroad speed ({offroad_v}) must respect offroad cap");
+        assert!(offroad_v < sim.live.chassis[ci].road_speed, "offroad speed must be slower than road speed");
+
+        // Smoke test rotated/scaled 4x4 chassis sprite rendering.
+        let mut renderer = crate::render::Renderer::new(&sim.world, crate::sprites::SpriteBank::default_bank());
+        let cam = crate::render::Camera { cx: sim.agents.x[veh], cy: sim.agents.y[veh], zoom: 4.0 };
+        let mut fb = vec![0u32; 64 * 64];
+        sim.live.grid.rebuild(&sim.agents.x, &sim.agents.y);
+        renderer.render(&sim, &cam, &mut fb, 64, 64);
+        assert!(fb.iter().any(|&px| px != 0), "rendered chassis frame must be non-empty");
     }
 }

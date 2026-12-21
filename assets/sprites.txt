@@ -271,3 +271,38 @@ H H H
 . o .
 H H H
 H . .
+
+# Reusable armored vehicle / heavy chassis sprite (facing North).
+# c = headlights/muzzle, o = turret/cab, H = hull.
+[4x4 vehicle.idle]
+c H H c
+H o o H
+H o o H
+H H H H
+
+[4x4 vehicle.stepA]
+c H H c
+H o o H
+H o o H
+. H H .
+
+[4x4 vehicle.stepB]
+. H H .
+c H H c
+H o o H
+H H H H
+
+[3x3 vehicle.idle]
+c H c
+H o H
+H H H
+
+[3x3 vehicle.stepA]
+c H c
+H o H
+. H .
+
+[3x3 vehicle.stepB]
+. H .
+c o c
+H H H
