@@ -1,0 +1,49 @@
+name: release
+
+# Publishes a GitHub Release with the Windows build attached.
+# Start it by pushing a version tag (git tag v0.2.0 && git push origin v0.2.0),
+# or from the Actions tab: "release" → "Run workflow" → enter a tag like v0.2.0.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Version tag, e.g. v0.2.0"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --bins
+      - name: Test
+        run: cargo test --release
+      - name: Package
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "push") { "${{ github.ref_name }}" } else { "${{ inputs.tag }}" }
+          New-Item -ItemType Directory OpenZombieSandbox | Out-Null
+          Copy-Item target/release/viewer.exe OpenZombieSandbox/OpenZombieSandbox.exe
+          Copy-Item target/release/bench.exe OpenZombieSandbox/ozs-bench.exe
+          Copy-Item assets/sprites.txt OpenZombieSandbox/sprites-example.txt
+          Copy-Item README.md OpenZombieSandbox/README.md
+          Copy-Item LICENSE OpenZombieSandbox/LICENSE.txt
+          Compress-Archive -Path OpenZombieSandbox -DestinationPath "OpenZombieSandbox-$tag-windows.zip"
+          "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$TAG" "OpenZombieSandbox-$TAG-windows.zip" \
+            --title "Open Zombie Sandbox $TAG" \
+            --notes-file .github/release-notes.md \
+            --target "${{ github.sha }}"

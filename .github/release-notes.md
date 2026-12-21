@@ -1,0 +1,35 @@
+A top-down zombie outbreak sandbox: four procedurally generated cities, about 140,000 people, and up to 60,000 of them simulated individually at once, drawn as tiny 4×4 pixel sprites.
+
+## How to play (Windows)
+
+1. Download **OpenZombieSandbox-…-windows.zip** below and unzip it.
+2. Double-click **OpenZombieSandbox.exe**.
+3. Windows may warn that the app is unrecognised, because it isn't code-signed. Click **More info**, then **Run anyway**.
+
+A console window opens next to the game; it shows any error messages.
+
+## Controls
+
+| Input | Action |
+|---|---|
+| Drag with the mouse, or WASD / arrow keys | Move the camera |
+| Mouse wheel, or Q / E | Zoom (street → city → whole region) |
+| Right-click | Drop a flare (pulls zombies toward it) |
+| 1 2 3 4 | Jump to Metro, Harbor, Ridge, Pine |
+| Space | Pause |
+| [ and ] | Slower / faster (up to 16×) |
+| P | Switch between the 16-colour and 4-colour palettes |
+| G | Switch between 4×4 and 3×3 sprites |
+| Esc | Quit |
+
+## What's in it
+
+- **Cities** with police HQs, hospitals, malls, schools, churches, fire stations, shops, houses and parks, all with real interiors.
+- **Survivors** who flee, form squads behind armed leaders, rally to holdouts, barricade the doors, and queue at gate checkpoints where guards check for hidden bites.
+- **Zombies** that hunt by sound: Screamers summon hordes, Brutes smash barricades, and feeding zombies pin their victims.
+- **Day and night:** zombies are faster after dark and people shelter indoors.
+- **Crowds** that jostle, slow down in a crush, and steer away from danger.
+
+To change the sprites, rename `sprites-example.txt` to `sprites.txt` next to the exe and edit it.
+
+`ozs-bench.exe` is a benchmark and screenshot tool for developers; you don't need it to play.
