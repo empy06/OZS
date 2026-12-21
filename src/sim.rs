@@ -674,9 +674,34 @@ impl Live {
             let py = y + (rng.f32() - 0.5) * r;
             if self.solid(px, py) { continue; }
             let (lx, ly) = ((px - ux0) as usize, (py - uy0) as usize);
-            if lx < w && ly < w { self.decals[ly * w + lx] = 1; }
+            if lx < w && ly < w { self.decals[ly * w + lx] = decal::BLOOD; }
         }
     }
+
+    /// Robots don't bleed: a dark oil slick with flecks of scrap metal instead.
+    fn wreck(&mut self, rng: &mut Rng, x: f32, y: f32, r: f32) {
+        let w = self.s * 4;
+        let (ux0, uy0) = (self.ox as f32 * TILE, self.oy as f32 * TILE);
+        for _ in 0..(r * 3.0) as usize {
+            let px = x + (rng.f32() - 0.5) * r;
+            let py = y + (rng.f32() - 0.5) * r;
+            if self.solid(px, py) { continue; }
+            let (lx, ly) = ((px - ux0) as usize, (py - uy0) as usize);
+            if lx < w && ly < w { self.decals[ly * w + lx] = if rng.f32() < 0.3 { decal::SCRAP } else { decal::OIL }; }
+        }
+    }
+
+    /// The mark left where an agent of `kind` is killed or hit.
+    fn remains(&mut self, rng: &mut Rng, x: f32, y: f32, r: f32, kind: u8) {
+        if kind == ROBOT { self.wreck(rng, x, y, r) } else { self.splat(rng, x, y, r) }
+    }
+}
+
+/// Values in `Live::decals` (0 = clean).
+pub mod decal {
+    pub const BLOOD: u8 = 1;
+    pub const OIL: u8 = 2;
+    pub const SCRAP: u8 = 3;
 }
 
 pub struct Tracer { pub x0: f32, pub y0: f32, pub x1: f32, pub y1: f32, pub t: u8 }
@@ -2051,7 +2076,7 @@ impl Ctx<'_> {
                 a.hit[j] = 6;
             } else {
                 a.flags[j] |= flag::DEAD;
-                if full { let (zx, zy) = (a.x[j], a.y[j]); self.live.splat(self.rng, zx, zy, 3.0); }
+                if full { let (zx, zy, zk) = (a.x[j], a.y[j], a.kind[j]); self.live.remains(self.rng, zx, zy, 3.0, zk); }
             }
         }
         let (dx, dy) = (a.x[j] - a.x[i], a.y[j] - a.y[i]);
@@ -2303,7 +2328,7 @@ impl Ctx<'_> {
                 // instead of converting into an INFECTED human.
                 a.flags[j] |= flag::DEAD;
                 a.cool[i] = 30;
-                if full { let (tx, ty) = (a.x[j], a.y[j]); self.live.splat(self.rng, tx, ty, 2.0); }
+                if full { let (tx, ty, tk) = (a.x[j], a.y[j], a.kind[j]); self.live.remains(self.rng, tx, ty, 2.0, tk); }
                 self.mv(i, 0.0, step, false, Some((dx, dy)));
                 return;
             }
@@ -3086,8 +3111,8 @@ impl Ctx<'_> {
             self.noise.push(Noise { x: self.a.x[i], y: self.a.y[i], r: self.p.gun_noise * 0.85, kind: NoiseKind::Gunshot });
             if full {
                 self.tracers.push(Tracer { x0: self.a.x[i], y0: self.a.y[i], x1: self.a.x[j], y1: self.a.y[j], t: 3 });
-                let (tx, ty) = (self.a.x[j], self.a.y[j]);
-                self.live.splat(self.rng, tx, ty, 2.0);
+                let (tx, ty, tk) = (self.a.x[j], self.a.y[j], self.a.kind[j]);
+                self.live.remains(self.rng, tx, ty, 2.0, tk);
             }
             self.a.flags[j] |= flag::DEAD;
             self.a.facing[i] = facing_from(self.a.facing[i], dx, dy);
@@ -3307,8 +3332,8 @@ impl Ctx<'_> {
             self.a.flags[j] |= flag::DEAD;
             self.a.cool[i] = 20;
             if full {
-                let (tx, ty) = (self.a.x[j], self.a.y[j]);
-                self.live.splat(self.rng, tx, ty, 2.0);
+                let (tx, ty, tk) = (self.a.x[j], self.a.y[j], self.a.kind[j]);
+                self.live.remains(self.rng, tx, ty, 2.0, tk);
             }
             self.a.facing[i] = facing_from(self.a.facing[i], dx, dy);
             return;
@@ -3540,8 +3565,8 @@ impl Ctx<'_> {
             self.a.flags[j] |= flag::DEAD;
             self.a.cool[i] = 28;
             if full {
-                let (tx, ty) = (self.a.x[j], self.a.y[j]);
-                self.live.splat(self.rng, tx, ty, 2.0);
+                let (tx, ty, tk) = (self.a.x[j], self.a.y[j], self.a.kind[j]);
+                self.live.remains(self.rng, tx, ty, 2.0, tk);
             }
             self.a.facing[i] = facing_from(self.a.facing[i], dx, dy);
             return;
@@ -4121,4 +4146,46 @@ mod tests {
             }
         }
     }
+
+    /// Decals within `r` world units of (x, y): (blood, oil + scrap).
+    fn decals_near(sim: &Sim, x: f32, y: f32, r: i32) -> (usize, usize) {
+        let w = sim.live.s * 4;
+        let (ux0, uy0) = (sim.live.ox as f32 * TILE, sim.live.oy as f32 * TILE);
+        let (cx, cy) = ((x - ux0) as i32, (y - uy0) as i32);
+        let (mut blood, mut metal) = (0, 0);
+        for dy in -r..=r {
+            for dx in -r..=r {
+                let (lx, ly) = ((cx + dx) as usize, (cy + dy) as usize);
+                match sim.live.decals[ly * w + lx] {
+                    decal::BLOOD => blood += 1,
+                    decal::OIL | decal::SCRAP => metal += 1,
+                    _ => {}
+                }
+            }
+        }
+        (blood, metal)
+    }
+
+    #[test]
+    fn robots_leave_oil_and_scrap_not_blood() {
+        for (kind, bleeds) in [(ROBOT, false), (CULTIST, true)] {
+            let (mut sim, x, y) = lab();
+            sim.params.danger_weight = 0.0;
+            let z = sim.agents.push(x, y, ZOMBIE, 0, 0, 0.0, 0) as usize;
+            sim.agents.behavior[z] = state::Z_CHASE;
+            let v = sim.agents.push(x + 1.0, y, kind, 0, 0, 0.0, 0) as usize;
+            sim.agents.behavior[v] = if kind == ROBOT { state::R_SCOUT } else { state::C_PATROL };
+            sim.agents.cool[v] = 200; // can't strike back, so the only death is the victim's
+            for _ in 0..3 { sim.step(); }
+            assert!(sim.agents.kind.contains(&ZOMBIE), "the zombie should survive");
+            assert!(sim.agents.kind.iter().all(|&k| k != kind), "the zombie should have killed it");
+            let (blood, metal) = decals_near(&sim, x, y, 6);
+            if bleeds {
+                assert!(blood > 0 && metal == 0, "cultist: blood {blood}, oil/scrap {metal}");
+            } else {
+                assert!(blood == 0 && metal > 0, "robot: blood {blood}, oil/scrap {metal}");
+            }
+        }
+    }
+
 }
