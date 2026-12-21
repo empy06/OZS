@@ -32,6 +32,14 @@ pub mod tile {
     pub const PARKING: u8 = 15;
     /// A door barricaded by holdout survivors. Solid until broken.
     pub const FORT: u8 = 16;
+    /// Scenery/building tile stripped by Robots (walkable rubble).
+    pub const HARVESTED: u8 = 17;
+    /// Alien Hive / egg site (walkable).
+    pub const HIVE: u8 = 18;
+    /// Robot Factory (walkable).
+    pub const FACTORY: u8 = 19;
+    /// Cult Shrine (walkable).
+    pub const SHRINE: u8 = 20;
 }
 
 /// Walkable for an agent *inside* a city (land and highways are outside every city rect).

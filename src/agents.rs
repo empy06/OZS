@@ -126,11 +126,37 @@ pub mod state {
     pub const H_GUARD: u8 = 23;
     /// Night: heading indoors.
     pub const H_SHELTER: u8 = 24;
-    pub const COUNT: usize = 25;
+    /// Held captive by a carrying Alien.
+    pub const H_CAPTURED: u8 = 25;
+    /// Cults (hybrid bounded GOAP + FSM).
+    pub const C_PATROL: u8 = 26;
+    pub const C_APPROACH: u8 = 27;
+    pub const C_CONVERT: u8 = 28;
+    pub const C_GATHER: u8 = 29;
+    pub const C_RETREAT: u8 = 30;
+    pub const C_FIGHT: u8 = 31;
+    /// Aliens (Xenomorph-style FSM).
+    pub const A_LURK: u8 = 32;
+    pub const A_AMBUSH: u8 = 33;
+    pub const A_CARRY: u8 = 34;
+    pub const A_DELIVER: u8 = 35;
+    pub const A_BUILD_HIVE: u8 = 36;
+    pub const A_DEFEND: u8 = 37;
+    /// Robots (scenery harvesting + Factories FSM).
+    pub const R_SCOUT: u8 = 38;
+    pub const R_HARVEST: u8 = 39;
+    pub const R_RETURN: u8 = 40;
+    pub const R_BUILD: u8 = 41;
+    pub const R_ELIMINATE: u8 = 42;
+    pub const COUNT: usize = 43;
     pub const NAMES: [&str; COUNT] = [
         "IDLE", "WANDER", "ALERT", "FLEE", "AVOID", "EVAC", "Z-WANDER", "HUNT", "LURED", "CHASE",
         "GRABBED", "INVESTIGATE", "SCREAM", "FEED", "RALLY", "HOLD", "FORTIFY", "LEAD", "FOLLOW", "SIEGE", "BASH",
         "CONCEAL", "QUEUE", "GUARD", "SHELTER",
+        "CAPTURED",
+        "C-PATROL", "C-APPROACH", "C-CONVERT", "C-GATHER", "C-RETREAT", "C-FIGHT",
+        "A-LURK", "A-AMBUSH", "A-CARRY", "A-DELIVER", "A-HIVE", "A-DEFEND",
+        "R-SCOUT", "R-HARVEST", "R-RETURN", "R-BUILD", "R-ELIM",
     ];
 }
 
@@ -184,6 +210,10 @@ pub struct Agents {
     pub squad: Vec<u8>,
     /// Holders: the building id (world index + 1) they're holding, 0 = none.
     pub home: Vec<u16>,
+    /// Bidirectional Alien↔Victim capture index, or Cultist→Target conversion index (`NO_AGENT` = none).
+    pub partner: Vec<u32>,
+    /// Robot harvested material count / Cultist current GOAP goal ID.
+    pub cargo: Vec<u8>,
 }
 
 macro_rules! each_field {
@@ -194,6 +224,7 @@ macro_rules! each_field {
         $s.phase.$m($($a),*); $s.flash.$m($($a),*); $s.hit.$m($($a),*); $s.gate.$m($($a),*);
         $s.variant.$m($($a),*); $s.goal_x.$m($($a),*); $s.goal_y.$m($($a),*); $s.ability.$m($($a),*);
         $s.leader.$m($($a),*); $s.squad.$m($($a),*); $s.home.$m($($a),*);
+        $s.partner.$m($($a),*); $s.cargo.$m($($a),*);
     };
 }
 
@@ -213,11 +244,19 @@ impl Agents {
         let i = self.len() as u32;
         self.x.push(x); self.y.push(y); self.px.push(x); self.py.push(y);
         self.heading.push(heading); self.kind.push(kind); self.flags.push(flags); self.timer.push(timer);
-        self.behavior.push(if kind == ZOMBIE { state::Z_WANDER } else { state::H_WANDER });
+        let init_behavior = match kind {
+            ZOMBIE => state::Z_WANDER,
+            CULTIST => state::C_PATROL,
+            ALIEN => state::A_LURK,
+            ROBOT => state::R_SCOUT,
+            _ => state::H_WANDER,
+        };
+        self.behavior.push(init_behavior);
         self.state_t.push(phase); self.cool.push(0); self.ammo.push(if flags & flag::ARMED != 0 { 6 } else { 0 });
         self.facing.push(phase & 3); self.phase.push(phase); self.flash.push(0); self.hit.push(0); self.gate.push(255);
         self.variant.push(variant::NORMAL); self.goal_x.push(x); self.goal_y.push(y); self.ability.push(0);
         self.leader.push(NO_AGENT); self.squad.push(0); self.home.push(0);
+        self.partner.push(NO_AGENT); self.cargo.push(0);
         i
     }
 
@@ -263,11 +302,14 @@ impl Agents {
                 i += 1;
             }
         }
-        if removed > 0 && self.leader.iter().any(|&l| l != NO_AGENT) {
+        if removed > 0 && (self.leader.iter().any(|&l| l != NO_AGENT) || self.partner.iter().any(|&p| p != NO_AGENT)) {
             let mut remap = vec![NO_AGENT; n];
             for (k, &orig) in scratch.iter().enumerate() { remap[orig as usize] = k as u32; }
             for l in self.leader.iter_mut() {
                 if *l != NO_AGENT { *l = remap.get(*l as usize).copied().unwrap_or(NO_AGENT); }
+            }
+            for p in self.partner.iter_mut() {
+                if *p != NO_AGENT { *p = remap.get(*p as usize).copied().unwrap_or(NO_AGENT); }
             }
         }
         removed

@@ -135,3 +135,105 @@ z z z
 . . c
 c z z
 z z z
+
+# Cultist: hooded robe with flared mantle.
+[4x4 cultist.idle]
+. o o .
+. H H .
+H H H H
+H . . H
+
+[4x4 cultist.stepA]
+. o o .
+. H H .
+H H H .
+. . H H
+
+[4x4 cultist.stepB]
+. o o .
+. H H .
+. H H H
+H H . .
+
+[3x3 cultist.idle]
+. o .
+H H H
+H . H
+
+[3x3 cultist.stepA]
+. o .
+H H .
+. H H
+
+[3x3 cultist.stepB]
+. o .
+. H H
+H H .
+
+# Alien (Xenomorph-style): elongated crown, sweeping claws and tail.
+[4x4 alien.idle]
+c . . c
+. z z .
+c z z c
+. . z .
+
+[4x4 alien.reachA]
+c . . .
+. z z c
+c z z .
+. z . .
+
+[4x4 alien.reachB]
+. . . c
+c z z .
+. z z c
+. . z .
+
+[3x3 alien.idle]
+c . c
+. z .
+c z .
+
+[3x3 alien.reachA]
+c . .
+. z c
+. z .
+
+[3x3 alien.reachB]
+. . c
+c z .
+. z .
+
+# Robot: boxy chassis with glowing sensor/arm tips.
+[4x4 robot.idle]
+. c c .
+z z z z
+z . . z
+z z z z
+
+[4x4 robot.reachA]
+c . c .
+z z z z
+z . . z
+. z z .
+
+[4x4 robot.reachB]
+. c . c
+z z z z
+z . . z
+. z z .
+
+[3x3 robot.idle]
+. c .
+z z z
+z . z
+
+[3x3 robot.reachA]
+c . .
+z z z
+. z z
+
+[3x3 robot.reachB]
+. . c
+z z z
+z z .
