@@ -51,6 +51,17 @@ impl Grid {
         }
     }
 
+    /// Agents in cell `c` (flat index) as of the last rebuild.
+    #[inline]
+    pub fn count(&self, c: usize) -> usize { (self.start[c + 1] - self.start[c]) as usize }
+
+    /// Flat cell index of a point.
+    #[inline]
+    pub fn cell_at(&self, x: f32, y: f32) -> usize {
+        let (cx, cy) = self.cell_xy(x, y);
+        cy * self.cw + cx
+    }
+
     /// Cell index of agent `i` as of the last rebuild.
     #[inline]
     pub fn cell_index(&self, i: usize) -> usize { self.cell_of[i] as usize }

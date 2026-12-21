@@ -44,6 +44,8 @@ fn main() {
     sim.lod_enabled = !args.iter().any(|a| a == "--no-lod");
     sim.params.zombie_gate = !args.iter().any(|a| a == "--no-zombie-gate");
     if args.iter().any(|a| a == "--no-danger") { sim.params.danger_weight = 0.0; }
+    if args.iter().any(|a| a == "--no-crush") { sim.params.crush = false; }
+    if args.iter().any(|a| a == "--no-regions") { sim.params.regional_fields = false; }
     let (cx, cy) = sim.world.cities[0].center_units();
     let cam = Camera { cx, cy, zoom: 3.0 };
     sim.set_view(Some(cam.view_rect(FW, FH)));
@@ -101,6 +103,8 @@ fn main() {
         println!("crowding: zombies see {:.1} agents per 3x3 grid query on average", tot as f64 / n.max(1) as f64);
     }
     println!("agents updated per tick: {:.0} of {} live", processed as f64 / n, sim.agents.len());
+    let (h, t) = (sim.live.hunt_dirty.counts, sim.live.threat_dirty.counts);
+    println!("field rebuilds (skipped/regional/full): hunt {}/{}/{}  threat {}/{}/{}", h[0], h[1], h[2], t[0], t[1], t[2]);
     if args.iter().any(|a| a == "--events") {
         for e in &sim.events { println!("  [{:>3}s] {}", e.tick / 30, e.text); }
     }
