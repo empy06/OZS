@@ -7,15 +7,83 @@
 
 use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
 use ozs::render::{draw_hud, hud_lines, Camera, Mode, Renderer, TILE_ZOOM};
-use ozs::sim::Sim;
+use ozs::sim::{FactionConfig, Sim};
 use ozs::sprites::{parse, SpriteBank};
 use std::time::Instant;
 
 const SPEEDS: [f64; 6] = [0.5, 1.0, 2.0, 4.0, 8.0, 16.0];
 
+fn arg(args: &[String], name: &str) -> Option<String> {
+    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
+}
+
+fn parse_faction_config(args: &[String]) -> Option<FactionConfig> {
+    let preset = arg(args, "--preset");
+    let enable = arg(args, "--enable");
+    let disable = arg(args, "--disable");
+    let weight = arg(args, "--weight");
+    let cap = arg(args, "--cap");
+    if preset.is_none() && enable.is_none() && disable.is_none() && weight.is_none() && cap.is_none() {
+        return None;
+    }
+    let mut cfg = if let Some(name) = preset {
+        FactionConfig::from_preset_name(&name)
+            .unwrap_or_else(|| panic!("unknown --preset '{name}' (expected outbreak|5way|chaos)"))
+    } else {
+        FactionConfig::default()
+    };
+    if let Some(list) = enable {
+        for part in list.split(',') {
+            let f = FactionConfig::faction_id_by_name(part)
+                .unwrap_or_else(|| panic!("unknown faction '{part}' in --enable"));
+            cfg.set_enabled(f, true);
+        }
+    }
+    if let Some(list) = disable {
+        for part in list.split(',') {
+            let f = FactionConfig::faction_id_by_name(part)
+                .unwrap_or_else(|| panic!("unknown faction '{part}' in --disable"));
+            cfg.set_enabled(f, false);
+        }
+    }
+    if let Some(list) = weight {
+        for pair in list.split(',') {
+            let (name, val) = pair.split_once('=')
+                .unwrap_or_else(|| panic!("invalid --weight '{pair}' (expected FACTION=FLOAT)"));
+            let f = FactionConfig::faction_id_by_name(name)
+                .unwrap_or_else(|| panic!("unknown faction '{name}' in --weight"));
+            let w: f32 = val.parse()
+                .unwrap_or_else(|_| panic!("invalid weight '{val}' for faction '{name}'"));
+            cfg.set_weight(f, w);
+        }
+    }
+    if let Some(list) = cap {
+        for pair in list.split(',') {
+            let (name, val) = pair.split_once('=')
+                .unwrap_or_else(|| panic!("invalid --cap '{pair}' (expected FACTION=N)"));
+            let f = FactionConfig::faction_id_by_name(name)
+                .unwrap_or_else(|| panic!("unknown faction '{name}' in --cap"));
+            let n: usize = val.parse()
+                .unwrap_or_else(|_| panic!("invalid cap '{val}' for faction '{name}'"));
+            cfg.set_cap(f, n);
+        }
+    }
+    Some(cfg)
+}
+
 fn main() {
-    let seed = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(1u64);
-    let mut sim = Sim::new(seed);
+    let args: Vec<String> = std::env::args().collect();
+    let seed = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(1u64);
+    let mut chaos_mode = args.iter().any(|a| a == "--chaos");
+    let mut preset_idx = 1usize; // 0=outbreak, 1=5way, 2=chaos
+    let mut sim = if let Some(cfg) = parse_faction_config(&args) {
+        preset_idx = match cfg.preset_label() { "OUTBREAK" => 0, "17-CHAOS" => 2, _ => 1 };
+        Sim::new_with_config(seed, cfg, chaos_mode)
+    } else {
+        let mut s = Sim::new(seed);
+        if chaos_mode { s.set_all_vs_all_chaos(true); }
+        s
+    };
     // Optional custom sprite table next to the binary's working dir.
     let bank = match std::fs::read_to_string("sprites.txt") {
         Ok(text) => match parse(&text) {
@@ -109,6 +177,71 @@ fn main() {
         if win.is_key_pressed(Key::M, KeyRepeat::No) {
             let (wx, wy) = cam.to_world(mx, my, fw, fh);
             sim.spawn_army(wx, wy, 4, 1);
+        }
+        if win.is_key_pressed(Key::T, KeyRepeat::No) {
+            let (wx, wy) = cam.to_world(mx, my, fw, fh);
+            sim.spawn_tentacle(wx, wy);
+        }
+        if win.is_key_pressed(Key::O, KeyRepeat::No) {
+            let (wx, wy) = cam.to_world(mx, my, fw, fh);
+            let mass = sim.params.blob_init_mass;
+            sim.spawn_blob(wx, wy, mass);
+        }
+        if win.is_key_pressed(Key::N, KeyRepeat::No) {
+            let (wx, wy) = cam.to_world(mx, my, fw, fh);
+            sim.seed_mycelium(wx, wy, 2);
+        }
+        if win.is_key_pressed(Key::F, KeyRepeat::No) {
+            let (wx, wy) = cam.to_world(mx, my, fw, fh);
+            sim.ignite_fire(wx, wy, 1);
+        }
+        if win.is_key_pressed(Key::Y, KeyRepeat::No) {
+            let (wx, wy) = cam.to_world(mx, my, fw, fh);
+            sim.spawn_hazmat(wx, wy, 4);
+        }
+        if win.is_key_pressed(Key::U, KeyRepeat::No) {
+            let (wx, wy) = cam.to_world(mx, my, fw, fh);
+            sim.spawn_scavengers(wx, wy, 5);
+        }
+        if win.is_key_pressed(Key::I, KeyRepeat::No) {
+            let (wx, wy) = cam.to_world(mx, my, fw, fh);
+            sim.spawn_riot_police(wx, wy, 5);
+        }
+        if win.is_key_pressed(Key::J, KeyRepeat::No) {
+            let (wx, wy) = cam.to_world(mx, my, fw, fh);
+            sim.spawn_wildlife(wx, wy, 6);
+        }
+        if win.is_key_pressed(Key::Tab, KeyRepeat::No) {
+            chaos_mode = !chaos_mode;
+            sim.set_all_vs_all_chaos(chaos_mode);
+        }
+        if win.is_key_pressed(Key::Key5, KeyRepeat::No) {
+            preset_idx = (preset_idx + 1) % 3;
+            let cfg = match preset_idx {
+                0 => FactionConfig::pure_outbreak(),
+                1 => FactionConfig::five_way_war(),
+                _ => FactionConfig::full_chaos(),
+            };
+            sim = Sim::new_with_config(seed, cfg, chaos_mode);
+        }
+        if win.is_key_pressed(Key::Key6, KeyRepeat::No) {
+            let (wx, wy) = cam.to_world(mx, my, fw, fh);
+            sim.spawn_rogue_traffic(wx, wy, 2);
+        }
+        if win.is_key_pressed(Key::Key7, KeyRepeat::No) {
+            let (wx, wy) = cam.to_world(mx, my, fw, fh);
+            sim.spawn_pigeons(wx, wy, 10);
+        }
+        if win.is_key_pressed(Key::Key8, KeyRepeat::No) {
+            let (wx, wy) = cam.to_world(mx, my, fw, fh);
+            sim.spawn_tourist_bus(wx, wy, 1);
+        }
+        if win.is_key_pressed(Key::Key9, KeyRepeat::No) {
+            let (wx, wy) = cam.to_world(mx, my, fw, fh);
+            sim.spawn_mimes(wx, wy, 4);
+        }
+        if win.is_key_pressed(Key::Key0, KeyRepeat::No) {
+            sim.spawn_enabled_factions();
         }
         if win.is_key_pressed(Key::R, KeyRepeat::No) { sim.cycle_weather(); }
         if win.is_key_pressed(Key::H, KeyRepeat::No) { r.show_danger = !r.show_danger; }

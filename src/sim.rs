@@ -1,7 +1,7 @@
 //! The simulation: one hydrated ("live") city of SoA agents, aggregated buckets for every
 //! other city, and the macro graph between them. Deterministic fixed timestep.
 
-use crate::agents::{faction, flag, state, variant, Agents, ALIEN, ARMY, CULTIST, HUMAN, INFECTED, NO_AGENT, POOL, ROBOT, ZOMBIE};
+use crate::agents::{faction, flag, state, variant, Agents, ALIEN, ARMY, BLOB, CULTIST, HAZMAT, HUMAN, INFECTED, MIMES, MYCELIUM, NO_AGENT, PIGEONS, POOL, RIOT_POLICE, ROBOT, ROGUE_TRAFFIC, SCAVENGER, TENTACLE, TOURIST_BUS, WILDLIFE, ZOMBIE};
 use crate::buildings::{Door, Kind};
 use std::collections::HashMap;
 use crate::flow::{DirtyTracker, FlowField, DIR_VEC, NONE, UNREACHED};
@@ -9,7 +9,7 @@ use crate::grid::Grid;
 use crate::lod::{Buckets, DormantParams};
 use crate::macro_graph::MacroGraph;
 use crate::rng::Rng;
-use crate::world::{tile, walkable, World, DISTRICT, TILE};
+use crate::world::{default_tile_flags, tile, tile_flag, walkable, World, DISTRICT, TILE};
 use std::time::Instant;
 
 pub const HZ: f64 = 30.0;
@@ -21,6 +21,19 @@ pub const SLOW_EVERY: u64 = 15;
 /// Sense radius; the grid cell equals it so a 3×3 query covers it.
 pub const SENSE: f32 = 12.0;
 pub const SEP_RADIUS: f32 = 2.6;
+/// Maximum fixed-size segment count per Tentacle chain.
+pub const TENTACLE_SEGS: usize = 6;
+/// Update interval for coarse mycelium spreading and corpse reanimation (1s at 30 Hz).
+pub const MYCELIUM_EVERY: u64 = 30;
+/// Cap on tracked biological corpses awaiting potential mycelium reanimation.
+pub const MAX_CORPSES: usize = 256;
+/// Update interval for active fire/quarantine hazards and coarse wildlife scent (0.5s at 30 Hz).
+pub const HAZARD_EVERY: u64 = 15;
+pub const SCENT_EVERY: u64 = 15;
+/// Caps on active fires, temporary quarantine barriers, and mime boxes.
+pub const MAX_FIRES: usize = 256;
+pub const MAX_QUARANTINES: usize = 256;
+pub const MAX_MIME_BOXES: usize = 256;
 /// Flow-field node visits per field per tick.
 pub const FIELD_BUDGET: usize = 32_000;
 /// Healthy humans only run the local zombie query when the threat field says a zombie
@@ -70,6 +83,173 @@ pub const DANGER_DECAY: f32 = 0.81;
 pub const SENSE_BUDGET: u32 = 96;
 /// Agents heading for a gate are stopped for inspection within this many tiles of it.
 pub const CHECK_ZONE: u16 = 8;
+
+/// Per-faction spawn toggles and relative weights so the same binary can run
+/// pure outbreak, 5-way war, or full 17-faction chaos.
+/// Default per-faction live population caps (0 = uncapped, bounded only by `POOL`).
+pub const DEFAULT_FACTION_CAPS: [usize; faction::COUNT] = [
+    60_000, // CIVILIAN
+    60_000, // ZOMBIE
+    2_500,  // CULT
+    2_000,  // ALIEN
+    2_000,  // ROBOT
+    2_500,  // ARMY
+    256,    // TENTACLE
+    32,     // BLOB
+    1_000,  // HAZMAT
+    1_500,  // SCAVENGER
+    1_500,  // RIOT_POLICE
+    2_000,  // WILDLIFE
+    512,    // ROGUE_TRAFFIC
+    2_000,  // PIGEONS
+    64,     // TOURIST_BUS
+    512,    // MIMES
+    2_500,  // MYCELIUM
+];
+
+#[derive(Clone, Copy, Debug)]
+pub struct FactionConfig {
+    pub enabled: [bool; faction::COUNT],
+    pub weights: [f32; faction::COUNT],
+    /// Per-faction live population budget (0 = uncapped, bounded only by `POOL`).
+    pub caps: [usize; faction::COUNT],
+}
+
+impl FactionConfig {
+    /// Only Civilians and Zombies enabled.
+    pub fn pure_outbreak() -> Self {
+        let mut enabled = [false; faction::COUNT];
+        enabled[faction::CIVILIAN as usize] = true;
+        enabled[faction::ZOMBIE as usize] = true;
+        Self { enabled, weights: [1.0; faction::COUNT], caps: DEFAULT_FACTION_CAPS }
+    }
+
+    /// Classic 5-way war: Civilians, Zombies, Cult, Alien, Robot, Army.
+    pub fn five_way_war() -> Self {
+        let mut cfg = Self::pure_outbreak();
+        for f in [faction::CULT, faction::ALIEN, faction::ROBOT, faction::ARMY] {
+            cfg.enabled[f as usize] = true;
+        }
+        cfg
+    }
+
+    /// All 17 factions enabled at weight 1.0.
+    pub fn full_chaos() -> Self {
+        Self { enabled: [true; faction::COUNT], weights: [1.0; faction::COUNT], caps: DEFAULT_FACTION_CAPS }
+    }
+
+    /// Resolve preset name: `"outbreak"|"pure"`, `"5way"|"five"`, `"chaos"|"17"|"full"`.
+    pub fn from_preset_name(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "outbreak" | "pure" | "pure-outbreak" | "pure_outbreak" => Some(Self::pure_outbreak()),
+            "5way" | "5-way" | "five" | "five-way" | "five_way" | "war" => Some(Self::five_way_war()),
+            "chaos" | "17" | "17way" | "full" | "full-chaos" | "full_chaos" | "all" => Some(Self::full_chaos()),
+            _ => None,
+        }
+    }
+
+    /// Case-insensitive lookup of a faction ID by name or common alias.
+    pub fn faction_id_by_name(name: &str) -> Option<u8> {
+        let low = name.trim().to_ascii_lowercase();
+        for (i, &n) in faction::NAMES.iter().enumerate() {
+            if n.to_ascii_lowercase() == low {
+                return Some(i as u8);
+            }
+        }
+        match low.as_str() {
+            "civ" | "civilians" | "human" | "humans" => Some(faction::CIVILIAN),
+            "zombies" | "z" => Some(faction::ZOMBIE),
+            "cultist" | "cultists" | "cults" => Some(faction::CULT),
+            "aliens" => Some(faction::ALIEN),
+            "robots" | "bots" => Some(faction::ROBOT),
+            "military" => Some(faction::ARMY),
+            "tentacles" => Some(faction::TENTACLE),
+            "blobs" => Some(faction::BLOB),
+            "fire" | "firecrew" => Some(faction::HAZMAT),
+            "scav" | "scavs" | "scavengers" => Some(faction::SCAVENGER),
+            "riot" | "police" | "riotpolice" => Some(faction::RIOT_POLICE),
+            "dogs" | "rats" | "wild" => Some(faction::WILDLIFE),
+            "rogue" | "cars" | "traffic" | "rogue_cars" | "roguetraffic" => Some(faction::ROGUE_TRAFFIC),
+            "pigeon" | "birds" => Some(faction::PIGEONS),
+            "bus" | "tourist" | "touristbus" => Some(faction::TOURIST_BUS),
+            "mime" | "clown" | "clowns" => Some(faction::MIMES),
+            "myc" | "spore" | "spores" | "fungus" => Some(faction::MYCELIUM),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn is_enabled(&self, f: u8) -> bool {
+        (f as usize) < faction::COUNT && self.enabled[f as usize]
+    }
+
+    #[inline]
+    pub fn set_enabled(&mut self, f: u8, on: bool) {
+        if (f as usize) < faction::COUNT {
+            self.enabled[f as usize] = on;
+        }
+    }
+
+    #[inline]
+    pub fn set_weight(&mut self, f: u8, w: f32) {
+        if (f as usize) < faction::COUNT {
+            self.weights[f as usize] = w.max(0.0);
+        }
+    }
+
+    /// Set the live population cap for faction `f` (`0` = uncapped).
+    #[inline]
+    pub fn set_cap(&mut self, f: u8, cap: usize) {
+        if (f as usize) < faction::COUNT {
+            self.caps[f as usize] = cap;
+        }
+    }
+
+    /// Configured live population cap for faction `f` (`0` = uncapped).
+    #[inline]
+    pub fn cap(&self, f: u8) -> usize {
+        if (f as usize) < faction::COUNT {
+            self.caps[f as usize]
+        } else {
+            0
+        }
+    }
+
+    /// Scale a base spawn count by faction toggle and weight.
+    #[inline]
+    pub fn scaled_count(&self, f: u8, base: usize) -> usize {
+        if !self.is_enabled(f) || base == 0 { return 0; }
+        let w = self.weights[f as usize];
+        if w <= 0.0 { return 0; }
+        ((base as f32) * w).round().max(1.0) as usize
+    }
+
+    /// True if any faction beyond Civilian and Zombie is enabled.
+    pub fn any_extra_enabled(&self) -> bool {
+        (2..faction::COUNT).any(|i| self.enabled[i])
+    }
+
+    /// Short human-readable label for the current toggle set.
+    pub fn preset_label(&self) -> &'static str {
+        let count = self.enabled.iter().filter(|&&b| b).count();
+        if count <= 2 { "OUTBREAK" }
+        else if count == faction::COUNT { "17-CHAOS" }
+        else if count == 6 && self.enabled[faction::CULT as usize] && self.enabled[faction::ALIEN as usize]
+            && self.enabled[faction::ROBOT as usize] && self.enabled[faction::ARMY as usize] { "5-WAY" }
+        else { "CUSTOM" }
+    }
+}
+
+impl Default for FactionConfig {
+    /// Matches the Phase 0–3 default starter set so existing determinism tests stay unchanged.
+    fn default() -> Self {
+        let mut cfg = Self::five_way_war();
+        for f in [faction::TENTACLE, faction::BLOB, faction::MYCELIUM] {
+            cfg.enabled[f as usize] = true;
+        }
+        cfg
+    }
+}
 
 /// Per-tick (30 Hz) speeds in world units, and behaviour odds.
 pub struct Params {
@@ -211,6 +391,135 @@ pub struct Params {
     pub vehicle_ammo: u8,
     pub vehicle_hp: u16,
     pub max_outposts: usize,
+    /// Tentacles (sewer/crack-anchored multi-segment chain FSM).
+    pub tentacle_reach: f32,
+    pub tentacle_sense_range: f32,
+    pub tentacle_grapple_range: f32,
+    pub tentacle_vibration_thresh: f32,
+    pub tentacle_sense_ticks: u8,
+    pub tentacle_erupt_ticks: u8,
+    pub tentacle_sweep_ticks: u8,
+    pub tentacle_cooldown: u16,
+    pub tentacle_hp: u8,
+    /// Blob Monster (large-entity chassis FSM).
+    pub blob_speed: f32,
+    pub blob_init_mass: f32,
+    pub blob_mass_per_kill: f32,
+    pub blob_split_mass: f32,
+    pub blob_engulf_ticks: u8,
+    pub blob_digest_ticks: u8,
+    pub max_blobs: usize,
+    /// Mycelium / Spore-Walkers (coarse-grid spreading fungus & corpse reanimation).
+    pub mycelium_slow_mult: f32,
+    pub mycelium_panic_deposit: f32,
+    pub mycelium_spread_thresh: f32,
+    pub max_mycelium_tiles: usize,
+    pub corpse_ttl: u16,
+    pub spore_speed: f32,
+    pub spore_hp: u8,
+    pub spore_attack_range: f32,
+    /// Configurable per-faction hostility matrix (defaults to `faction::HOSTILITY_MASK`).
+    pub hostility: [u32; faction::COUNT],
+    /// Hazmat / Fire Crew (GOAP + FSM: rescue vs. containment).
+    pub hazmat_speed: f32,
+    pub hazmat_replan_ticks: u16,
+    pub hazmat_rescue_weight: f32,
+    pub hazmat_contain_weight: f32,
+    pub hazmat_sense_fire: f32,
+    pub fire_ttl: u16,
+    pub quarantine_ttl: u16,
+    pub hazmat_hp: u8,
+    /// Scavengers (GOAP + FSM: stealth/cover looting, safehouse hoarding).
+    pub scav_speed: f32,
+    pub scav_flee_speed: f32,
+    pub scav_replan_ticks: u16,
+    pub scav_loot_ticks: u8,
+    pub scav_carry_cap: u8,
+    pub max_safehouses: usize,
+    pub scav_hp: u8,
+    /// Riot Police (FSM: chokepoint hold & crowd-push suppression).
+    pub riot_speed: f32,
+    pub riot_push_range: f32,
+    pub riot_push_force: f32,
+    pub riot_panic_suppress: f32,
+    pub riot_crush_density: usize,
+    pub riot_hp: u8,
+    /// Wild Dogs / Rats (FSM: lightweight pack-flankers + coarse scent).
+    pub wildlife_speed: f32,
+    pub wildlife_flank_speed: f32,
+    pub wildlife_flee_speed: f32,
+    pub wildlife_scent_thresh: f32,
+    pub wildlife_hp: u8,
+    /// Per-faction toggles and spawn weights.
+    pub factions: FactionConfig,
+    /// Sentient Traffic / Rogue Cars (FSM: road-lane bias + panic ramming).
+    pub rogue_cruise_speed: f32,
+    pub rogue_panic_speed: f32,
+    pub rogue_hp: u16,
+    pub rogue_panic_danger: f32,
+    /// Pigeons (FSM: roof/sky swarms startled by gunfire/explosions).
+    pub pigeon_speed: f32,
+    pub pigeon_startle_speed: f32,
+    pub pigeon_startle_ticks: u8,
+    pub pigeon_panic_deposit: f32,
+    pub pigeon_hp: u8,
+    /// Time-Loop Tourist Bus (GOAP + FSM: routes landmarks & drops tourists).
+    pub bus_speed: f32,
+    pub bus_hp: u16,
+    pub bus_dropoff_ticks: u8,
+    pub bus_tourists_per_stop: usize,
+    pub bus_replan_ticks: u16,
+    /// Clowns / Mime Syndicate (GOAP + FSM: mime boxes & vehicle hijacking).
+    pub mime_speed: f32,
+    pub mime_box_ttl: u16,
+    pub mime_replan_ticks: u16,
+    pub mime_hijack_range: f32,
+    pub mime_hp: u8,
+}
+
+impl Params {
+    #[inline]
+    pub fn hostile_mask(&self, f: u8) -> u32 {
+        self.hostility[f as usize]
+    }
+
+    #[inline]
+    pub fn is_hostile(&self, a: u8, b: u8) -> bool {
+        (self.hostility[a as usize] & (1u32 << b)) != 0
+    }
+
+    #[inline]
+    pub fn set_hostile(&mut self, a: u8, b: u8, hostile: bool) {
+        faction::set_hostile_pair(&mut self.hostility, a, b, hostile);
+    }
+
+    /// Toggle pure all-vs-all chaos (true) vs. default faction alliances (false).
+    pub fn set_all_vs_all_chaos(&mut self, enabled: bool) {
+        self.hostility = if enabled {
+            faction::ALL_VS_ALL_MASK
+        } else {
+            faction::HOSTILITY_MASK
+        };
+    }
+
+    /// Effective live population cap for faction `f` (never exceeds `POOL`).
+    /// For `BLOB`, combines `factions.caps[BLOB]` with `max_blobs` so whichever non-zero limit is smaller wins.
+    #[inline]
+    pub fn effective_faction_cap(&self, f: u8) -> usize {
+        let cap = self.factions.cap(f);
+        if f == faction::BLOB {
+            match (cap, self.max_blobs) {
+                (0, 0) => POOL,
+                (0, m) => m.min(POOL),
+                (c, 0) => c.min(POOL),
+                (c, m) => c.min(m).min(POOL),
+            }
+        } else if cap == 0 {
+            POOL
+        } else {
+            cap.min(POOL)
+        }
+    }
 }
 
 impl Default for Params {
@@ -321,6 +630,77 @@ impl Default for Params {
             vehicle_ammo: 40,
             vehicle_hp: 18,
             max_outposts: 4,
+            tentacle_reach: 18.0,
+            tentacle_sense_range: 16.0,
+            tentacle_grapple_range: 4.5,
+            tentacle_vibration_thresh: 1.2,
+            tentacle_sense_ticks: 20,
+            tentacle_erupt_ticks: 12,
+            tentacle_sweep_ticks: 75,
+            tentacle_cooldown: 90,
+            tentacle_hp: 6,
+            blob_speed: 0.20,
+            blob_init_mass: 4.0,
+            blob_mass_per_kill: 1.5,
+            blob_split_mass: 10.0,
+            blob_engulf_ticks: 15,
+            blob_digest_ticks: 30,
+            max_blobs: 32,
+            mycelium_slow_mult: 0.55,
+            mycelium_panic_deposit: 1.2,
+            mycelium_spread_thresh: 0.22,
+            max_mycelium_tiles: 2400,
+            corpse_ttl: 600,
+            spore_speed: 0.24,
+            spore_hp: 2,
+            spore_attack_range: 4.5,
+            hostility: faction::HOSTILITY_MASK,
+            hazmat_speed: 0.42,
+            hazmat_replan_ticks: 30,
+            hazmat_rescue_weight: 1.4,
+            hazmat_contain_weight: 1.2,
+            hazmat_sense_fire: 72.0,
+            fire_ttl: 900,
+            quarantine_ttl: 900,
+            hazmat_hp: 4,
+            scav_speed: 0.48,
+            scav_flee_speed: 0.78,
+            scav_replan_ticks: 30,
+            scav_loot_ticks: 36,
+            scav_carry_cap: 6,
+            max_safehouses: 8,
+            scav_hp: 3,
+            riot_speed: 0.34,
+            riot_push_range: 8.5,
+            riot_push_force: 2.2,
+            riot_panic_suppress: 2.5,
+            riot_crush_density: 16,
+            riot_hp: 5,
+            wildlife_speed: 0.62,
+            wildlife_flank_speed: 0.76,
+            wildlife_flee_speed: 0.85,
+            wildlife_scent_thresh: 0.08,
+            wildlife_hp: 2,
+            factions: FactionConfig::default(),
+            rogue_cruise_speed: 0.28,
+            rogue_panic_speed: 0.48,
+            rogue_hp: 12,
+            rogue_panic_danger: 2.5,
+            pigeon_speed: 0.45,
+            pigeon_startle_speed: 0.92,
+            pigeon_startle_ticks: 60,
+            pigeon_panic_deposit: 2.8,
+            pigeon_hp: 1,
+            bus_speed: 0.30,
+            bus_hp: 26,
+            bus_dropoff_ticks: 36,
+            bus_tourists_per_stop: 2,
+            bus_replan_ticks: 30,
+            mime_speed: 0.46,
+            mime_box_ttl: 450,
+            mime_replan_ticks: 30,
+            mime_hijack_range: 6.5,
+            mime_hp: 3,
         }
     }
 }
@@ -397,20 +777,195 @@ pub struct Outpost {
     pub vehicles: u8,
 }
 
-/// Shared large-entity chassis state for Army vehicles (multi-cell footprint, turn inertia,
-/// road bias, ramming/crush, cargo/passenger slots, HP).
+/// Maximum passenger index slots on a reusable [`Chassis`].
+pub const MAX_PASSENGERS: usize = 6;
+
+/// Shared large-entity chassis state (multi-cell footprint, radius/mass, turn inertia,
+/// momentum, road vs. off-road speed, ramming/crush, cargo/passenger slots, scaled sprite, HP).
 #[derive(Clone, Copy, Debug)]
 pub struct Chassis {
     pub hp: u16,
     pub max_hp: u16,
-    pub turn_rate: f32,
-    pub max_speed: f32,
+    pub radius: f32,
     pub half_extent: f32,
+    pub mass: f32,
+    pub turn_rate: f32,
+    pub speed: f32,
+    pub accel: f32,
+    pub road_speed: f32,
+    pub offroad_speed: f32,
+    pub max_speed: f32,
     pub cargo: u8,
     pub max_cargo: u8,
+    pub passengers: [u32; MAX_PASSENGERS],
     pub ram_cool: u8,
     pub outpost: u16,
+    pub sprite_scale: f32,
+    pub sprite_kind: usize,
     pub alive: bool,
+}
+
+impl Chassis {
+    /// Board an agent index into the first open passenger slot.
+    #[inline]
+    pub fn board(&mut self, agent_idx: u32) -> bool {
+        for slot in &mut self.passengers {
+            if *slot == NO_AGENT {
+                *slot = agent_idx;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Disembark the last occupied passenger slot.
+    #[inline]
+    pub fn disembark(&mut self) -> Option<u32> {
+        for slot in self.passengers.iter_mut().rev() {
+            if *slot != NO_AGENT {
+                let idx = *slot;
+                *slot = NO_AGENT;
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn passenger_count(&self) -> usize {
+        self.passengers.iter().filter(|&&p| p != NO_AGENT).count()
+    }
+
+    /// Keep passenger agent indices valid across SoA compaction.
+    #[inline]
+    pub fn remap_passengers(&mut self, remap: &[u32]) {
+        for slot in &mut self.passengers {
+            if *slot != NO_AGENT {
+                *slot = remap.get(*slot as usize).copied().unwrap_or(NO_AGENT);
+            }
+        }
+    }
+}
+
+/// Fixed-size multi-segment Tentacle chain anchored in a sewer manhole or street crack.
+/// Zero heap allocations per chain.
+#[derive(Clone, Copy, Debug)]
+pub struct TentacleChain {
+    pub anchor_x: f32,
+    pub anchor_y: f32,
+    pub seg_x: [f32; TENTACLE_SEGS],
+    pub seg_y: [f32; TENTACLE_SEGS],
+    /// Normalized extension `[0.0, 1.0]` out of the anchor hole.
+    pub extend: f32,
+    pub sweep_angle: f32,
+    pub sweep_dir: f32,
+    pub alive: bool,
+}
+
+impl TentacleChain {
+    pub fn new(anchor_x: f32, anchor_y: f32, angle: f32) -> Self {
+        Self {
+            anchor_x,
+            anchor_y,
+            seg_x: [anchor_x; TENTACLE_SEGS],
+            seg_y: [anchor_y; TENTACLE_SEGS],
+            extend: 0.0,
+            sweep_angle: angle,
+            sweep_dir: 1.0,
+            alive: true,
+        }
+    }
+
+    /// Recompute segment positions along a whip-like curve (or taut line while dragging).
+    #[inline]
+    pub fn update_chain(&mut self, reach: f32, wave_phase: f32, taut: bool) {
+        let len = (reach * self.extend).max(0.0);
+        let (ca, sa) = (self.sweep_angle.cos(), self.sweep_angle.sin());
+        let (px, py) = (-sa, ca);
+        for k in 0..TENTACLE_SEGS {
+            let t = (k + 1) as f32 / TENTACLE_SEGS as f32;
+            let amp = if taut { 0.0 } else { (wave_phase + t * 2.6).sin() * 2.5 * t * self.extend };
+            self.seg_x[k] = self.anchor_x + ca * len * t + px * amp;
+            self.seg_y[k] = self.anchor_y + sa * len * t + py * amp;
+        }
+    }
+
+    #[inline]
+    pub fn tip(&self) -> (f32, f32) {
+        (self.seg_x[TENTACLE_SEGS - 1], self.seg_y[TENTACLE_SEGS - 1])
+    }
+}
+
+/// Recently deceased biological agent awaiting potential mycelium reanimation.
+#[derive(Clone, Copy, Debug)]
+pub struct Corpse {
+    pub x: f32,
+    pub y: f32,
+    pub ttl: u16,
+}
+
+/// Active fire tile burning in the live city.
+#[derive(Clone, Copy, Debug)]
+pub struct FireCell {
+    pub li: u32,
+    pub ttl: u16,
+    pub prev_tile: u8,
+}
+
+/// Temporary Hazmat quarantine barrier placed on a chokepoint/road tile.
+#[derive(Clone, Copy, Debug)]
+pub struct QuarantineCell {
+    pub li: u32,
+    pub ttl: u16,
+    pub prev_tile: u8,
+}
+
+/// Temporary Mime invisible-wall box placed in a panic zone.
+#[derive(Clone, Copy, Debug)]
+pub struct MimeBoxCell {
+    pub li: u32,
+    pub ttl: u16,
+    pub prev_tile: u8,
+}
+
+/// Scavenger safehouse where loot is hoarded.
+#[derive(Clone, Copy, Debug)]
+pub struct Safehouse {
+    pub tx: i32,
+    pub ty: i32,
+    pub x: f32,
+    pub y: f32,
+    pub stash: u16,
+}
+
+#[inline]
+fn blob_chassis_from_mass(mass: f32, speed: f32) -> Chassis {
+    let radius = (2.0 + mass * 0.25).clamp(2.2, 6.0);
+    let half_extent = (radius * 0.7).clamp(1.5, 4.0);
+    let sprite_scale = (0.75 + mass * 0.12).clamp(0.8, 2.4);
+    let hp = (mass * 3.0).round().clamp(4.0, 200.0) as u16;
+    let max_hp = (mass * 4.0).round().clamp(6.0, 250.0) as u16;
+    Chassis {
+        hp,
+        max_hp,
+        radius,
+        half_extent,
+        mass,
+        turn_rate: 0.22,
+        speed: 0.0,
+        accel: 0.04,
+        road_speed: speed,
+        offroad_speed: speed,
+        max_speed: speed,
+        cargo: 0,
+        max_cargo: 20,
+        passengers: [NO_AGENT; MAX_PASSENGERS],
+        ram_cool: 0,
+        outpost: 0,
+        sprite_scale,
+        sprite_kind: crate::sprites::KIND_BLOB,
+        alive: true,
+    }
 }
 
 /// The hydrated city: tile walkability, flow fields, decals and the spatial grid.
@@ -437,6 +992,8 @@ pub struct Live {
     /// The city's tiles, local copy: fortified doors and smashed barricades change it,
     /// and it is written back to the world on dehydrate.
     pub tiles: Vec<u8>,
+    /// Per-tile flags (destructible, harvestable, road, protected, structure).
+    pub tile_flags: Vec<u8>,
     /// Building id per local tile (world index + 1, 0 = none).
     pub bld: Vec<u16>,
     pub holdouts: Vec<Holdout>,
@@ -474,6 +1031,32 @@ pub struct Live {
     pub outposts: Vec<Outpost>,
     /// Shared large-entity chassis slots indexed by `Agents::chassis`.
     pub chassis: Vec<Chassis>,
+    /// Fixed-size multi-segment Tentacle chains anchored in sewer manholes/cracks.
+    pub tentacles: Vec<TentacleChain>,
+    /// Coarse mycelium fungal density grid (same `dw × dw` layout as `danger`).
+    pub mycelium_coarse: Vec<f32>,
+    mycelium_coarse_b: Vec<f32>,
+    /// Count of world tiles currently converted to `tile::MYCELIUM`.
+    pub mycelium_tiles: usize,
+    /// Biological corpses eligible for mycelium reanimation and wildlife scavenging.
+    pub corpses: Vec<Corpse>,
+    /// Active fire tiles and temporary Hazmat quarantine barriers.
+    pub fires: Vec<FireCell>,
+    pub quarantines: Vec<QuarantineCell>,
+    /// Scavenger safehouses holding hoarded loot.
+    pub safehouses: Vec<Safehouse>,
+    /// Coarse scent grid (same `dw × dw` layout as `danger`) for wildlife pack scavenging.
+    pub scent: Vec<f32>,
+    scent_b: Vec<f32>,
+    /// Count of crowd-crush injury/death events triggered by Riot Police pushes.
+    pub riot_crush_events: u64,
+    /// Temporary Mime invisible-wall blockers.
+    pub mime_boxes: Vec<MimeBoxCell>,
+    /// Landmark POI coordinates (world units) for the Time-Loop Tourist Bus.
+    pub landmarks: Vec<(f32, f32)>,
+    /// Count of oblivious tourist drop-offs and Mime vehicle hijacks.
+    pub tourist_dropoffs: u64,
+    pub mime_hijacks: u64,
 }
 
 impl Live {
@@ -482,14 +1065,17 @@ impl Live {
         let s = c.s as usize;
         let mut walk = vec![0u8; s * s];
         let mut tiles = vec![0u8; s * s];
+        let mut tile_flags = vec![0u8; s * s];
         let mut bld = vec![0u16; s * s];
         for ly in 0..s {
             for lx in 0..s {
                 let (tx, ty) = (c.x + lx as i32, c.y + ly as i32);
                 let t = world.tile(tx, ty);
-                tiles[ly * s + lx] = t;
-                walk[ly * s + lx] = walkable(t) as u8;
-                bld[ly * s + lx] = world.bld[(ty * world.w + tx) as usize];
+                let li = ly * s + lx;
+                tiles[li] = t;
+                tile_flags[li] = world.tile_flag(tx, ty);
+                walk[li] = walkable(t) as u8;
+                bld[li] = world.bld[(ty * world.w + tx) as usize];
             }
         }
         let mut holdouts = Vec::new();
@@ -564,6 +1150,33 @@ impl Live {
         }
         let mut evac = FlowField::new(s, s);
         evac.build(&walk, gate_tiles.iter().copied(), UNREACHED - 1, false);
+        let mut landmarks = Vec::new();
+        for b in &world.buildings {
+            if b.city != ci || !b.kind.landmark() { continue; }
+            let (bcx, bcy) = b.center_tile();
+            let (tx0, ty0) = (bcx as i32, bcy as i32);
+            let mut found = None;
+            'lm: for r in 0..=16i32 {
+                for dy in -r..=r {
+                    for dx in -r..=r {
+                        if r > 0 && dx.abs() != r && dy.abs() != r { continue; }
+                        let (lx, ly) = (tx0 + dx - c.x, ty0 + dy - c.y);
+                        if lx < 1 || ly < 1 || lx >= s as i32 - 1 || ly >= s as i32 - 1 { continue; }
+                        let li = ly as usize * s + lx as usize;
+                        if walk[li] != 0 && (tile_flags[li] & tile_flag::ROAD != 0 || tiles[li] == tile::SIDEWALK) {
+                            found = Some(((tx0 + dx) as f32 * TILE + 2.0, (ty0 + dy) as f32 * TILE + 2.0));
+                            break 'lm;
+                        }
+                    }
+                }
+            }
+            if let Some(pt) = found {
+                landmarks.push(pt);
+            }
+        }
+        if landmarks.is_empty() {
+            landmarks.push(ccx_ccy_fallback(ccx, ccy));
+        }
         let units = s as f32 * TILE;
         let dw = (units / DANGER_CELL).ceil() as usize;
         Live {
@@ -582,6 +1195,7 @@ impl Live {
             full_rate: vec![false; c.districts()],
             cell_full: vec![false; ((units / SENSE).ceil() as usize).pow(2)],
             tiles,
+            tile_flags,
             bld,
             holdouts,
             holdout_of,
@@ -606,6 +1220,21 @@ impl Live {
             shrines: Vec::new(),
             outposts: Vec::new(),
             chassis: Vec::new(),
+            tentacles: Vec::new(),
+            mycelium_coarse: vec![0.0; dw * dw],
+            mycelium_coarse_b: vec![0.0; dw * dw],
+            mycelium_tiles: 0,
+            corpses: Vec::new(),
+            fires: Vec::new(),
+            quarantines: Vec::new(),
+            safehouses: Vec::new(),
+            scent: vec![0.0; dw * dw],
+            scent_b: vec![0.0; dw * dw],
+            riot_crush_events: 0,
+            mime_boxes: Vec::new(),
+            landmarks,
+            tourist_dropoffs: 0,
+            mime_hijacks: 0,
         }
     }
 
@@ -646,16 +1275,51 @@ impl Live {
         }
     }
 
-    /// Change a tile (fortify / smash) and keep walkability and the rally field in step.
-    pub fn set_tile(&mut self, li: usize, t: u8) {
-        self.tiles[li] = t;
-        self.walk[li] = walkable(t) as u8;
+    /// Mark all flow fields dirty for a changed tile index `li`.
+    #[inline]
+    pub fn mark_dirty_region(&mut self, li: usize) {
         self.rally_dirty = true;
         self.evac_stale = true;
         self.shelter_stale = true;
         self.hunt_dirty.mark_wall(li, self.s);
         self.threat_dirty.mark_wall(li, self.s);
         self.shelter_dirty.mark_wall(li, self.s);
+    }
+
+    /// Change a tile (fortify / smash / harvest) and keep walkability, flags, and flow fields in step.
+    pub fn set_tile(&mut self, li: usize, t: u8) {
+        self.tiles[li] = t;
+        self.walk[li] = walkable(t) as u8;
+        self.tile_flags[li] = (self.tile_flags[li] & tile_flag::PROTECTED) | default_tile_flags(t);
+        self.mark_dirty_region(li);
+    }
+
+    #[inline]
+    pub fn is_destructible(&self, li: usize) -> bool {
+        let f = self.tile_flags[li];
+        (f & tile_flag::DESTRUCTIBLE) != 0 && (f & tile_flag::PROTECTED) == 0
+    }
+
+    #[inline]
+    pub fn is_harvestable(&self, li: usize) -> bool {
+        let f = self.tile_flags[li];
+        (f & tile_flag::HARVESTABLE) != 0 && (f & tile_flag::PROTECTED) == 0
+    }
+
+    #[inline]
+    pub fn destroy_tile(&mut self, li: usize, replacement: u8) -> bool {
+        if !self.is_destructible(li) { return false; }
+        self.damage.remove(&(li as u32));
+        self.set_tile(li, replacement);
+        true
+    }
+
+    #[inline]
+    pub fn harvest_tile(&mut self, li: usize) -> bool {
+        if !self.is_harvestable(li) { return false; }
+        self.damage.remove(&(li as u32));
+        self.set_tile(li, tile::HARVESTED);
+        true
     }
 
     /// Cheap pre-check: could there be any danger around this point?
@@ -760,11 +1424,12 @@ impl Live {
     }
 
     /// The mark left where an agent of `kind` is killed or hit: robots don't bleed (a dark
-    /// oil slick with flecks of scrap metal), aliens bleed acid green, everyone else red.
+    /// oil slick with flecks of scrap metal), aliens and the Blob bleed acid green, everyone
+    /// else red. Vehicles (chassis agents) get a bigger wreck in `damage_agent`.
     fn remains(&mut self, rng: &mut Rng, x: f32, y: f32, r: f32, kind: u8) {
         match kind {
             ROBOT => self.spray(rng, x, y, r, decal::OIL, decal::SCRAP, 0.3),
-            ALIEN => self.spray(rng, x, y, r, decal::ACID, decal::ACID, 0.0),
+            ALIEN | BLOB => self.spray(rng, x, y, r, decal::ACID, decal::ACID, 0.0),
             _ => self.splat(rng, x, y, r),
         }
     }
@@ -848,7 +1513,11 @@ pub struct Sim {
     pub noise_count: [u64; 4],
     pending_events: Vec<String>,
     pending_deploys: Vec<(f32, f32, u16)>,
+    pending_blob_splits: Vec<(f32, f32, f32)>,
+    pending_corpses: Vec<(f32, f32)>,
+    pending_tourists: Vec<(f32, f32)>,
     compact_scratch: Vec<u32>,
+    compact_remap: Vec<u32>,
     /// Checkpoint guards per city (dormant cities keep the number; the live city has agents).
     pub guards: Vec<f32>,
     /// Separation scratch, reused every tick: work list and per-agent corrections.
@@ -873,6 +1542,9 @@ pub struct Sim {
     /// Per-state work lists, rebuilt every tick by the dispatch pass.
     lists: Vec<Vec<u32>>,
 }
+
+#[inline]
+fn ccx_ccy_fallback(ccx: f32, ccy: f32) -> (f32, f32) { (ccx, ccy) }
 
 #[inline]
 fn facing_from(cur: u8, dx: f32, dy: f32) -> u8 {
@@ -917,7 +1589,11 @@ impl Sim {
             noise_count: [0; 4],
             pending_events: Vec::new(),
             pending_deploys: Vec::new(),
+            pending_blob_splits: Vec::new(),
+            pending_corpses: Vec::new(),
+            pending_tourists: Vec::new(),
             compact_scratch: Vec::new(),
+            compact_remap: Vec::with_capacity(POOL),
             guards: Vec::new(),
             sep_list: Vec::with_capacity(POOL),
             sep_cx: Vec::with_capacity(POOL),
@@ -942,6 +1618,93 @@ impl Sim {
             sim.seed_same_city_bases();
         }
         sim
+    }
+
+    /// Construct a simulation with explicit faction toggles/weights and optional all-vs-all chaos hostility.
+    pub fn new_with_config(seed: u64, factions: FactionConfig, chaos_hostility: bool) -> Sim {
+        let mut sim = Sim::new(seed);
+        // Clear any default-seeded extra factions/structures if the caller wants a different preset.
+        sim.params.factions = factions;
+        sim.params.seed_same_city_bases = factions.any_extra_enabled();
+        sim.params.set_all_vs_all_chaos(chaos_hostility);
+        // Reset live city agents & bases cleanly according to the requested config.
+        sim.agents.clear();
+        sim.live.hives.clear();
+        sim.live.factories.clear();
+        sim.live.shrines.clear();
+        sim.live.outposts.clear();
+        sim.live.chassis.clear();
+        sim.live.tentacles.clear();
+        sim.live.corpses.clear();
+        sim.live.fires.clear();
+        sim.live.quarantines.clear();
+        sim.live.safehouses.clear();
+        sim.live.mime_boxes.clear();
+        sim.live.mycelium_tiles = 0;
+        sim.live.mycelium_coarse.fill(0.0);
+        sim.live.scent.fill(0.0);
+        sim.live.danger.fill(0.0);
+        sim.live.riot_crush_events = 0;
+        sim.live.tourist_dropoffs = 0;
+        sim.live.mime_hijacks = 0;
+        sim.events.clear();
+        sim.hydrate(0);
+        if factions.any_extra_enabled() {
+            sim.seed_same_city_bases();
+            sim.spawn_phase3_and_4_enabled();
+        }
+        sim
+    }
+
+    /// Spawn starter groups for enabled Phase 3 & Phase 4 factions scaled by `params.factions.weights`.
+    pub fn spawn_phase3_and_4_enabled(&mut self) {
+        let (cx, cy) = self.world.cities[self.live.city].center_units();
+        let fc = self.params.factions;
+        let hz = fc.scaled_count(faction::HAZMAT, 6);
+        if hz > 0 {
+            self.spawn_hazmat(cx - 20.0, cy - 36.0, hz);
+            self.ignite_fire(cx - 12.0, cy - 36.0, 1);
+        }
+        let sc = fc.scaled_count(faction::SCAVENGER, 8);
+        if sc > 0 { self.spawn_scavengers(cx + 20.0, cy - 36.0, sc); }
+        let rp = fc.scaled_count(faction::RIOT_POLICE, 6);
+        if rp > 0 { self.spawn_riot_police(cx, cy - 20.0, rp); }
+        let wl = fc.scaled_count(faction::WILDLIFE, 8);
+        if wl > 0 { self.spawn_wildlife(cx + 40.0, cy + 28.0, wl); }
+        let rt = fc.scaled_count(faction::ROGUE_TRAFFIC, 4);
+        if rt > 0 { self.spawn_rogue_traffic(cx - 32.0, cy + 16.0, rt); }
+        let pg = fc.scaled_count(faction::PIGEONS, 16);
+        if pg > 0 { self.spawn_pigeons(cx + 10.0, cy - 10.0, pg); }
+        let tb = fc.scaled_count(faction::TOURIST_BUS, 1);
+        if tb > 0 { self.spawn_tourist_bus(cx + 24.0, cy + 8.0, tb); }
+        let mm = fc.scaled_count(faction::MIMES, 6);
+        if mm > 0 { self.spawn_mimes(cx - 16.0, cy + 24.0, mm); }
+    }
+
+    /// Spawn a fresh wave of all enabled extra factions (scaled by `params.factions.weights`).
+    pub fn spawn_enabled_factions(&mut self) {
+        let (cx, cy) = self.world.cities[self.live.city].center_units();
+        let fc = self.params.factions;
+        let (sx, sy) = self.live.shrines.first().map(|b| (b.x, b.y)).unwrap_or((cx - 24.0, cy - 16.0));
+        let (hx, hy) = self.live.hives.first().map(|b| (b.x, b.y)).unwrap_or((cx + 24.0, cy - 16.0));
+        let (fx, fy) = self.live.factories.first().map(|b| (b.x, b.y)).unwrap_or((cx - 24.0, cy + 24.0));
+        let (ox, oy) = self.live.outposts.first().map(|b| (b.x, b.y)).unwrap_or((cx + 24.0, cy + 24.0));
+        let c = fc.scaled_count(faction::CULT, 12);
+        if c > 0 { self.spawn_cultists(sx, sy, c); }
+        let a = fc.scaled_count(faction::ALIEN, 8);
+        if a > 0 { self.spawn_aliens(hx, hy, a); }
+        let r = fc.scaled_count(faction::ROBOT, 8);
+        if r > 0 { self.spawn_robots(fx, fy, r); }
+        let m_inf = fc.scaled_count(faction::ARMY, 6);
+        let m_veh = if fc.is_enabled(faction::ARMY) && fc.weights[faction::ARMY as usize] > 0.0 { 1 } else { 0 };
+        if m_inf > 0 || m_veh > 0 { self.spawn_army(ox, oy, m_inf, m_veh); }
+        let t = fc.scaled_count(faction::TENTACLE, 1);
+        for k in 0..t { self.spawn_tentacle(cx + 36.0 + k as f32 * 8.0, cy); }
+        let b = fc.scaled_count(faction::BLOB, 1);
+        for k in 0..b { self.spawn_blob(cx - 36.0 - k as f32 * 6.0, cy, self.params.blob_init_mass); }
+        let my = fc.scaled_count(faction::MYCELIUM, 2);
+        if my > 0 { self.seed_mycelium(cx, cy + 36.0, my as i32); }
+        self.spawn_phase3_and_4_enabled();
     }
 
     /// 0 = full day, 1 = full night, ramping through dusk and dawn.
@@ -1092,7 +1855,10 @@ impl Sim {
         for ly in 0..l.s {
             for lx in 0..l.s {
                 let (tx, ty) = (l.ox + lx as i32, l.oy + ly as i32);
-                self.world.tiles[(ty * self.world.w + tx) as usize] = l.tiles[ly * l.s + lx];
+                let wi = (ty * self.world.w + tx) as usize;
+                let li = ly * l.s + lx;
+                self.world.tiles[wi] = l.tiles[li];
+                self.world.tile_flags[wi] = l.tile_flags[li];
             }
         }
     }
@@ -1216,6 +1982,8 @@ impl Sim {
     /// Spawn `count` zombies near `(x, y)` on walkable tiles inside the live city.
     pub fn spawn_outbreak(&mut self, x: f32, y: f32, count: usize) -> usize {
         if !self.world.cities[self.live.city].contains_unit(x, y) || count == 0 { return 0; }
+        let count = count.min(self.remaining_faction_budget(faction::ZOMBIE));
+        if count == 0 { return 0; }
         let mut spawned = 0;
         for _ in 0..count {
             if self.agents.len() >= POOL { break; }
@@ -1244,6 +2012,8 @@ impl Sim {
 
     fn spawn_faction_near(&mut self, x: f32, y: f32, count: usize, kind: u8, label: &str) -> usize {
         if !self.world.cities[self.live.city].contains_unit(x, y) || count == 0 { return 0; }
+        let count = count.min(self.remaining_faction_budget(faction::of_kind(kind)));
+        if count == 0 { return 0; }
         let mut spawned = 0;
         for _ in 0..count {
             if self.agents.len() >= POOL { break; }
@@ -1288,9 +2058,10 @@ impl Sim {
             let db = (b.1.x - x).powi(2) + (b.1.y - y).powi(2);
             da.partial_cmp(&db).unwrap()
         }).map(|(i, _)| i as u16).unwrap_or(0);
+        let mut budget = self.remaining_faction_budget(faction::ARMY);
         let mut spawned = 0usize;
         for _ in 0..infantry {
-            if self.agents.len() >= POOL { break; }
+            if budget == 0 || self.agents.len() >= POOL { break; }
             for _try in 0..16 {
                 let ox = (self.rng.f32() - 0.5) * 16.0;
                 let oy = (self.rng.f32() - 0.5) * 16.0;
@@ -1303,12 +2074,13 @@ impl Sim {
                     self.agents.home[idx] = outpost_idx.saturating_add(1);
                     self.agents.behavior[idx] = state::M_PATROL;
                     spawned += 1;
+                    budget -= 1;
                     break;
                 }
             }
         }
         for _ in 0..vehicles {
-            if self.agents.len() >= POOL || self.live.chassis.len() >= u16::MAX as usize { break; }
+            if budget == 0 || self.agents.len() >= POOL || self.live.chassis.len() >= u16::MAX as usize { break; }
             for _try in 0..24 {
                 let ox = (self.rng.f32() - 0.5) * 20.0;
                 let oy = (self.rng.f32() - 0.5) * 20.0;
@@ -1318,13 +2090,22 @@ impl Sim {
                     self.live.chassis.push(Chassis {
                         hp: self.params.vehicle_hp,
                         max_hp: self.params.vehicle_hp,
-                        turn_rate: 0.14,
-                        max_speed: self.params.vehicle_speed,
+                        radius: 3.0,
                         half_extent: 2.5,
+                        mass: 6.0,
+                        turn_rate: 0.14,
+                        speed: 0.0,
+                        accel: 0.06,
+                        road_speed: self.params.vehicle_speed,
+                        offroad_speed: self.params.vehicle_speed * 0.62,
+                        max_speed: self.params.vehicle_speed,
                         cargo: 3,
                         max_cargo: 3,
+                        passengers: [NO_AGENT; MAX_PASSENGERS],
                         ram_cool: 0,
                         outpost: outpost_idx,
+                        sprite_scale: 1.75,
+                        sprite_kind: crate::sprites::KIND_VEHICLE,
                         alive: true,
                     });
                     let h = self.rng.angle();
@@ -1339,6 +2120,7 @@ impl Sim {
                         op.vehicles = op.vehicles.saturating_add(1);
                     }
                     spawned += 1;
+                    budget -= 1;
                     break;
                 }
             }
@@ -1389,83 +2171,485 @@ impl Sim {
         }
     }
 
-    /// Place Army, Cult, Alien, and Robot starter bases in distinct quadrants of the same
-    /// starting city (Metro) with separation buffers so they don't overlap on tick 0.
+    /// Place Army, Cult, Alien, and Robot starter bases (plus Zombie pockets) in distinct
+    /// quadrants/sectors of the same starting city (Metro) with separation buffers so they
+    /// don't overlap on tick 0.
+    /// Spawn a sewer-anchored Tentacle chain at `(x, y)` (snapped to the nearest walkable tile).
+    pub fn spawn_tentacle(&mut self, x: f32, y: f32) -> Option<usize> {
+        let (sx, sy) = self.nearest_walkable(x, y)?;
+        if self.remaining_faction_budget(faction::TENTACLE) == 0 { return None; }
+        let li = self.live.local_tile(sx, sy);
+        self.live.set_tile(li, tile::SEWER);
+        let ang = self.rng.angle();
+        let chain_idx = self.live.tentacles.len();
+        self.live.tentacles.push(TentacleChain::new(sx, sy, ang));
+        let ph = self.rng.below(256) as u8;
+        let idx = self.agents.push(sx, sy, TENTACLE, 0, 0, ang, ph) as usize;
+        self.agents.behavior[idx] = state::T_DORMANT;
+        self.agents.home[idx] = (chain_idx + 1) as u16;
+        self.agents.ammo[idx] = self.params.tentacle_hp;
+        self.agents.goal_x[idx] = sx;
+        self.agents.goal_y[idx] = sy;
+        Some(idx)
+    }
+
+    /// Spawn a Blob Monster backed by a reusable [`Chassis`] sized to `mass`.
+    pub fn spawn_blob(&mut self, x: f32, y: f32, mass: f32) -> Option<usize> {
+        let (sx, sy) = self.nearest_walkable(x, y)?;
+        if self.remaining_faction_budget(faction::BLOB) == 0 { return None; }
+        let ci = self.live.chassis.len();
+        if ci >= u16::MAX as usize { return None; }
+        self.live.chassis.push(blob_chassis_from_mass(mass.max(1.5), self.params.blob_speed));
+        let h = self.rng.angle();
+        let ph = self.rng.below(256) as u8;
+        let idx = self.agents.push(sx, sy, BLOB, 0, 0, h, ph) as usize;
+        self.agents.chassis[idx] = ci as u16;
+        self.agents.behavior[idx] = state::B_OOZE;
+        self.agents.goal_x[idx] = sx;
+        self.agents.goal_y[idx] = sy;
+        Some(idx)
+    }
+
+    /// Seed a spreading Mycelium patch centered on `(x, y)` and spawn 2 starter spore-walkers.
+    pub fn seed_mycelium(&mut self, x: f32, y: f32, radius_tiles: i32) -> usize {
+        let (tx0, ty0) = ((x * 0.25).floor() as i32, (y * 0.25).floor() as i32);
+        let mut stamped = 0usize;
+        let r2 = radius_tiles * radius_tiles;
+        for dy in -radius_tiles..=radius_tiles {
+            for dx in -radius_tiles..=radius_tiles {
+                if dx * dx + dy * dy > r2 { continue; }
+                let Some(li) = self.live.local_index(tx0 + dx, ty0 + dy) else { continue; };
+                if self.live.walk[li] == 0 { continue; }
+                if self.live.tile_flags[li] & tile_flag::PROTECTED != 0 { continue; }
+                if self.live.tiles[li] != tile::MYCELIUM {
+                    self.live.set_tile(li, tile::MYCELIUM);
+                    self.live.mycelium_tiles += 1;
+                    stamped += 1;
+                }
+            }
+        }
+        let (ox, oy) = (self.live.ox as f32 * TILE, self.live.oy as f32 * TILE);
+        let w = self.live.dw;
+        let cx = (((x - ox) / DANGER_CELL) as i32).clamp(0, w as i32 - 1) as usize;
+        let cy = (((y - oy) / DANGER_CELL) as i32).clamp(0, w as i32 - 1) as usize;
+        self.live.mycelium_coarse[cy * w + cx] = self.live.mycelium_coarse[cy * w + cx].max(0.8);
+        let mut myc_budget = self.remaining_faction_budget(faction::MYCELIUM);
+        for _ in 0..2 {
+            if myc_budget == 0 || self.agents.len() >= POOL { break; }
+            let ox = (self.rng.f32() - 0.5) * 8.0;
+            let oy = (self.rng.f32() - 0.5) * 8.0;
+            if let Some((sx, sy)) = self.nearest_walkable(x + ox, y + oy) {
+                let h = self.rng.angle();
+                let ph = self.rng.below(256) as u8;
+                let idx = self.agents.push(sx, sy, MYCELIUM, 0, 0, h, ph) as usize;
+                self.agents.behavior[idx] = state::S_SHAMBLE;
+                self.agents.ammo[idx] = self.params.spore_hp;
+                myc_budget -= 1;
+            }
+        }
+        stamped
+    }
+
+    /// Spawn Hazmat / Fire Crew agents (GOAP + FSM: rescue vs. containment).
+    pub fn spawn_hazmat(&mut self, x: f32, y: f32, count: usize) -> usize {
+        let count = count.min(self.remaining_faction_budget(faction::HAZMAT));
+        let mut spawned = 0usize;
+        for _ in 0..count {
+            if self.agents.len() >= POOL { break; }
+            let ox = (self.rng.f32() - 0.5) * 10.0;
+            let oy = (self.rng.f32() - 0.5) * 10.0;
+            if let Some((sx, sy)) = self.nearest_walkable(x + ox, y + oy) {
+                let h = self.rng.angle();
+                let ph = self.rng.below(256) as u8;
+                let idx = self.agents.push(sx, sy, HAZMAT, 0, 0, h, ph) as usize;
+                self.agents.behavior[idx] = state::HZ_PATROL;
+                self.agents.ammo[idx] = self.params.hazmat_hp;
+                self.agents.goal_x[idx] = sx;
+                self.agents.goal_y[idx] = sy;
+                spawned += 1;
+            }
+        }
+        spawned
+    }
+
+    /// Spawn Scavengers (GOAP + FSM: stealth/cover looting & safehouse hoarding).
+    pub fn spawn_scavengers(&mut self, x: f32, y: f32, count: usize) -> usize {
+        let count = count.min(self.remaining_faction_budget(faction::SCAVENGER));
+        let mut spawned = 0usize;
+        for _ in 0..count {
+            if self.agents.len() >= POOL { break; }
+            let ox = (self.rng.f32() - 0.5) * 10.0;
+            let oy = (self.rng.f32() - 0.5) * 10.0;
+            if let Some((sx, sy)) = self.nearest_walkable(x + ox, y + oy) {
+                let h = self.rng.angle();
+                let ph = self.rng.below(256) as u8;
+                let idx = self.agents.push(sx, sy, SCAVENGER, 0, 0, h, ph) as usize;
+                self.agents.behavior[idx] = state::SC_SCOUT;
+                self.agents.ammo[idx] = self.params.scav_hp;
+                self.agents.goal_x[idx] = sx;
+                self.agents.goal_y[idx] = sy;
+                spawned += 1;
+            }
+        }
+        spawned
+    }
+
+    /// Spawn Riot Police holding a chokepoint at `(x, y)`.
+    pub fn spawn_riot_police(&mut self, x: f32, y: f32, count: usize) -> usize {
+        let count = count.min(self.remaining_faction_budget(faction::RIOT_POLICE));
+        let mut spawned = 0usize;
+        for k in 0..count {
+            if self.agents.len() >= POOL { break; }
+            let spread = (k as f32 - (count.saturating_sub(1) as f32 * 0.5)) * 3.5;
+            if let Some((sx, sy)) = self.nearest_walkable(x + spread, y) {
+                let h = self.rng.angle();
+                let ph = self.rng.below(256) as u8;
+                let idx = self.agents.push(sx, sy, RIOT_POLICE, flag::ARMED, 0, h, ph) as usize;
+                self.agents.behavior[idx] = state::RP_HOLD;
+                self.agents.ammo[idx] = self.params.riot_hp;
+                self.agents.goal_x[idx] = sx;
+                self.agents.goal_y[idx] = sy;
+                spawned += 1;
+            }
+        }
+        spawned
+    }
+
+    /// Spawn a pack of Wild Dogs / Rats (lightweight boids + coarse scent scavengers).
+    pub fn spawn_wildlife(&mut self, x: f32, y: f32, count: usize) -> usize {
+        if !self.world.cities[self.live.city].contains_unit(x, y) { return 0; }
+        let count = count.min(self.remaining_faction_budget(faction::WILDLIFE));
+        let mut spawned = 0usize;
+        for _ in 0..count {
+            if self.agents.len() >= POOL { break; }
+            let ox = (self.rng.f32() - 0.5) * 10.0;
+            let oy = (self.rng.f32() - 0.5) * 10.0;
+            if let Some((sx, sy)) = self.nearest_walkable(x + ox, y + oy) {
+                let h = self.rng.angle();
+                let ph = self.rng.below(256) as u8;
+                let idx = self.agents.push(sx, sy, WILDLIFE, 0, 0, h, ph) as usize;
+                self.agents.behavior[idx] = state::WL_ROAM;
+                self.agents.ammo[idx] = self.params.wildlife_hp;
+                self.agents.goal_x[idx] = sx;
+                self.agents.goal_y[idx] = sy;
+                spawned += 1;
+            }
+        }
+        spawned
+    }
+
+    /// Spawn Sentient Traffic / Rogue Cars on road tiles near `(x, y)` reusing `Live::chassis`.
+    pub fn spawn_rogue_traffic(&mut self, x: f32, y: f32, count: usize) -> usize {
+        if !self.world.cities[self.live.city].contains_unit(x, y) { return 0; }
+        let count = count.min(self.remaining_faction_budget(faction::ROGUE_TRAFFIC));
+        let mut spawned = 0usize;
+        for _ in 0..count {
+            if self.agents.len() >= POOL || self.live.chassis.len() >= u16::MAX as usize { break; }
+            for _try in 0..24 {
+                let ox = (self.rng.f32() - 0.5) * 28.0;
+                let oy = (self.rng.f32() - 0.5) * 28.0;
+                if let Some((sx, sy)) = self.nearest_walkable(x + ox, y + oy) {
+                    if !self.live.chassis_free(sx, sy, 2.2) { continue; }
+                    let ci = self.live.chassis.len() as u16;
+                    self.live.chassis.push(Chassis {
+                        hp: self.params.rogue_hp,
+                        max_hp: self.params.rogue_hp,
+                        radius: 2.6,
+                        half_extent: 2.2,
+                        mass: 4.5,
+                        turn_rate: 0.16,
+                        speed: 0.0,
+                        accel: 0.08,
+                        road_speed: self.params.rogue_panic_speed,
+                        offroad_speed: self.params.rogue_cruise_speed * 0.55,
+                        max_speed: self.params.rogue_panic_speed,
+                        cargo: 0,
+                        max_cargo: 0,
+                        passengers: [NO_AGENT; MAX_PASSENGERS],
+                        ram_cool: 0,
+                        outpost: 0,
+                        sprite_scale: 1.5,
+                        sprite_kind: crate::sprites::KIND_ROGUE_CAR,
+                        alive: true,
+                    });
+                    let h = (self.rng.below(4) as f32) * std::f32::consts::FRAC_PI_2;
+                    let ph = self.rng.below(256) as u8;
+                    let idx = self.agents.push(sx, sy, ROGUE_TRAFFIC, 0, 0, h, ph) as usize;
+                    self.agents.chassis[idx] = ci;
+                    self.agents.behavior[idx] = state::RT_CRUISE;
+                    self.agents.state_t[idx] = 60;
+                    spawned += 1;
+                    break;
+                }
+            }
+        }
+        spawned
+    }
+
+    /// Spawn a roof/sky swarm of Pigeons near `(x, y)` (ignores ground wall walkability).
+    pub fn spawn_pigeons(&mut self, x: f32, y: f32, count: usize) -> usize {
+        let c = &self.world.cities[self.live.city];
+        if !c.contains_unit(x, y) { return 0; }
+        let (x0, y0) = (c.x as f32 * TILE + 8.0, c.y as f32 * TILE + 8.0);
+        let (x1, y1) = ((c.x + c.s) as f32 * TILE - 8.0, (c.y + c.s) as f32 * TILE - 8.0);
+        let count = count.min(self.remaining_faction_budget(faction::PIGEONS));
+        let mut spawned = 0usize;
+        for _ in 0..count {
+            if self.agents.len() >= POOL { break; }
+            let sx = (x + (self.rng.f32() - 0.5) * 14.0).clamp(x0, x1);
+            let sy = (y + (self.rng.f32() - 0.5) * 14.0).clamp(y0, y1);
+            let h = self.rng.angle();
+            let ph = self.rng.below(256) as u8;
+            let idx = self.agents.push(sx, sy, PIGEONS, 0, 0, h, ph) as usize;
+            self.agents.behavior[idx] = state::PG_ROOST;
+            self.agents.ammo[idx] = self.params.pigeon_hp;
+            self.agents.state_t[idx] = 45 + self.rng.below(60) as u8;
+            spawned += 1;
+        }
+        spawned
+    }
+
+    /// Spawn a Time-Loop Tourist Bus reusing `Live::chassis` routed between city landmarks.
+    pub fn spawn_tourist_bus(&mut self, x: f32, y: f32, count: usize) -> usize {
+        if !self.world.cities[self.live.city].contains_unit(x, y) { return 0; }
+        let goal = self.live.landmarks.first().copied().unwrap_or((x, y));
+        let count = count.min(self.remaining_faction_budget(faction::TOURIST_BUS));
+        let mut spawned = 0usize;
+        for _ in 0..count {
+            if self.agents.len() >= POOL || self.live.chassis.len() >= u16::MAX as usize { break; }
+            for _try in 0..24 {
+                let ox = (self.rng.f32() - 0.5) * 20.0;
+                let oy = (self.rng.f32() - 0.5) * 20.0;
+                if let Some((sx, sy)) = self.nearest_walkable(x + ox, y + oy) {
+                    if !self.live.chassis_free(sx, sy, 2.6) { continue; }
+                    let ci = self.live.chassis.len() as u16;
+                    self.live.chassis.push(Chassis {
+                        hp: self.params.bus_hp,
+                        max_hp: self.params.bus_hp,
+                        radius: 3.2,
+                        half_extent: 2.6,
+                        mass: 7.5,
+                        turn_rate: 0.12,
+                        speed: 0.0,
+                        accel: 0.05,
+                        road_speed: self.params.bus_speed,
+                        offroad_speed: self.params.bus_speed * 0.65,
+                        max_speed: self.params.bus_speed,
+                        cargo: 0,
+                        max_cargo: 0,
+                        passengers: [NO_AGENT; MAX_PASSENGERS],
+                        ram_cool: 0,
+                        outpost: 0,
+                        sprite_scale: 2.0,
+                        sprite_kind: crate::sprites::KIND_BUS,
+                        alive: true,
+                    });
+                    let h = (goal.1 - sy).atan2(goal.0 - sx);
+                    let ph = self.rng.below(256) as u8;
+                    let idx = self.agents.push(sx, sy, TOURIST_BUS, 0, 0, h, ph) as usize;
+                    self.agents.chassis[idx] = ci;
+                    self.agents.behavior[idx] = state::TB_ROUTE;
+                    self.agents.cargo[idx] = 0;
+                    self.agents.goal_x[idx] = goal.0;
+                    self.agents.goal_y[idx] = goal.1;
+                    self.agents.ability[idx] = 600;
+                    spawned += 1;
+                    break;
+                }
+            }
+        }
+        spawned
+    }
+
+    /// Spawn Clowns / Mime Syndicate operatives near `(x, y)`.
+    pub fn spawn_mimes(&mut self, x: f32, y: f32, count: usize) -> usize {
+        if !self.world.cities[self.live.city].contains_unit(x, y) { return 0; }
+        let count = count.min(self.remaining_faction_budget(faction::MIMES));
+        let mut spawned = 0usize;
+        for _ in 0..count {
+            if self.agents.len() >= POOL { break; }
+            let ox = (self.rng.f32() - 0.5) * 12.0;
+            let oy = (self.rng.f32() - 0.5) * 12.0;
+            if let Some((sx, sy)) = self.nearest_walkable(x + ox, y + oy) {
+                let h = self.rng.angle();
+                let ph = self.rng.below(256) as u8;
+                let idx = self.agents.push(sx, sy, MIMES, 0, 0, h, ph) as usize;
+                self.agents.behavior[idx] = state::MM_SNEAK;
+                self.agents.ammo[idx] = self.params.mime_hp;
+                self.agents.goal_x[idx] = sx;
+                self.agents.goal_y[idx] = sy;
+                spawned += 1;
+            }
+        }
+        spawned
+    }
+
+    /// Ignite a fire hazard patch centered on `(x, y)` (walkable, non-protected tiles only).
+    pub fn ignite_fire(&mut self, x: f32, y: f32, radius_tiles: i32) -> usize {
+        let (tx0, ty0) = ((x * 0.25).floor() as i32, (y * 0.25).floor() as i32);
+        let mut ignited = 0usize;
+        let r2 = radius_tiles * radius_tiles;
+        for dy in -radius_tiles..=radius_tiles {
+            for dx in -radius_tiles..=radius_tiles {
+                if self.live.fires.len() >= MAX_FIRES { return ignited; }
+                if dx * dx + dy * dy > r2 { continue; }
+                let Some(li) = self.live.local_index(tx0 + dx, ty0 + dy) else { continue; };
+                if self.live.walk[li] == 0 || self.live.tiles[li] == tile::FIRE { continue; }
+                if self.live.tile_flags[li] & tile_flag::PROTECTED != 0 { continue; }
+                let prev = self.live.tiles[li];
+                self.live.set_tile(li, tile::FIRE);
+                self.live.fires.push(FireCell { li: li as u32, ttl: self.params.fire_ttl, prev_tile: prev });
+                ignited += 1;
+            }
+        }
+        ignited
+    }
+
     pub fn seed_same_city_bases(&mut self) {
+        const BASE_SEP: f32 = 96.0;
         let c = self.world.cities[self.live.city].clone();
         let (ccx, ccy) = c.center_units();
         let ctx = (ccx / TILE) as i32;
         let cty = (ccy / TILE) as i32;
         let off = 42; // ~168 world units from center, >200 units between opposite quadrants
+        let mut placed: Vec<(f32, f32)> = Vec::with_capacity(6);
+        let far_enough = |list: &[(f32, f32)], ux: f32, uy: f32| -> bool {
+            list.iter().all(|&(px, py)| (ux - px).powi(2) + (uy - py).powi(2) >= BASE_SEP * BASE_SEP)
+        };
 
         // 1. Army Outpost (NW-central road/parking pad)
-        if let Some((tx, ty)) = self.find_base_tile(ctx - off, cty - off, 24, |t, _, _| {
-            matches!(t, tile::ROAD | tile::DASH_H | tile::DASH_V | tile::PARKING)
-        }) {
-            self.stamp_base(tx, ty, 3, tile::OUTPOST);
-            let (ox, oy) = ((tx as f32 + 1.5) * TILE, (ty as f32 + 1.5) * TILE);
-            self.live.outposts.push(Outpost { tx, ty, x: ox, y: oy, vehicles: 0 });
-            self.spawn_army(ox, oy, 12, 2);
-            self.log("ARMY OUTPOST ESTABLISHED".into());
+        let fc = self.params.factions;
+        if fc.is_enabled(faction::ARMY) {
+            if let Some((tx, ty)) = self.find_base_tile(ctx - off, cty - off, 24, |t, _, _| {
+                matches!(t, tile::ROAD | tile::DASH_H | tile::DASH_V | tile::PARKING)
+            }) {
+                self.stamp_base(tx, ty, 3, tile::OUTPOST);
+                let (ox, oy) = ((tx as f32 + 1.5) * TILE, (ty as f32 + 1.5) * TILE);
+                self.live.outposts.push(Outpost { tx, ty, x: ox, y: oy, vehicles: 0 });
+                let inf = fc.scaled_count(faction::ARMY, 12);
+                let veh = if fc.weights[faction::ARMY as usize] > 0.0 { 2 } else { 0 };
+                self.spawn_army(ox, oy, inf, veh);
+                placed.push((ox, oy));
+                self.log("ARMY OUTPOST ESTABLISHED".into());
+            }
         }
-        let army_pos = self.live.outposts.first().map(|o| (o.x, o.y));
 
         // 2. Alien Hive (NE-central)
-        if let Some((tx, ty)) = self.find_base_tile(ctx + off, cty - off, 24, |t, _, _| {
-            !matches!(t, tile::ROAD | tile::DASH_H | tile::DASH_V)
-        }) {
-            self.stamp_base(tx, ty, 2, tile::HIVE);
-            let (hx, hy) = ((tx as f32 + 1.0) * TILE, (ty as f32 + 1.0) * TILE);
-            self.live.hives.push(Hive { tx, ty, x: hx, y: hy, hosts: 0, gestation: 0 });
-            self.spawn_aliens(hx, hy, 12);
-            self.log("ALIEN HIVE ESTABLISHED".into());
+        if fc.is_enabled(faction::ALIEN) {
+            if let Some((tx, ty)) = self.find_base_tile(ctx + off, cty - off, 24, |t, wx, wy| {
+                let (ux, uy) = ((wx as f32 + 1.0) * TILE, (wy as f32 + 1.0) * TILE);
+                !matches!(t, tile::ROAD | tile::DASH_H | tile::DASH_V) && far_enough(&placed, ux, uy)
+            }) {
+                self.stamp_base(tx, ty, 2, tile::HIVE);
+                let (hx, hy) = ((tx as f32 + 1.0) * TILE, (ty as f32 + 1.0) * TILE);
+                self.live.hives.push(Hive { tx, ty, x: hx, y: hy, hosts: 0, gestation: 0 });
+                self.spawn_aliens(hx, hy, fc.scaled_count(faction::ALIEN, 12));
+                placed.push((hx, hy));
+                self.log("ALIEN HIVE ESTABLISHED".into());
+            }
         }
 
         // 3. Robot Factory (SW-central)
-        if let Some((tx, ty)) = self.find_base_tile(ctx - off, cty + off, 24, |t, _, _| {
-            matches!(t, tile::SIDEWALK | tile::PARKING | tile::FLOOR | tile::FLOOR_CIVIC)
-        }) {
-            self.stamp_base(tx, ty, 2, tile::FACTORY);
-            let (fx, fy) = ((tx as f32 + 1.0) * TILE, (ty as f32 + 1.0) * TILE);
-            self.live.factories.push(Factory { tx, ty, x: fx, y: fy, materials: 0, progress: 0 });
-            self.spawn_robots(fx, fy, 12);
-            self.log("ROBOT FACTORY ESTABLISHED".into());
+        if fc.is_enabled(faction::ROBOT) {
+            if let Some((tx, ty)) = self.find_base_tile(ctx - off, cty + off, 24, |t, wx, wy| {
+                let (ux, uy) = ((wx as f32 + 1.0) * TILE, (wy as f32 + 1.0) * TILE);
+                matches!(t, tile::SIDEWALK | tile::PARKING | tile::FLOOR | tile::FLOOR_CIVIC) && far_enough(&placed, ux, uy)
+            }) {
+                self.stamp_base(tx, ty, 2, tile::FACTORY);
+                let (fx, fy) = ((tx as f32 + 1.0) * TILE, (ty as f32 + 1.0) * TILE);
+                self.live.factories.push(Factory { tx, ty, x: fx, y: fy, materials: 0, progress: 0 });
+                self.spawn_robots(fx, fy, fc.scaled_count(faction::ROBOT, 12));
+                placed.push((fx, fy));
+                self.log("ROBOT FACTORY ESTABLISHED".into());
+            }
         }
 
-        // 4. Cult Hidden Shrine (SE-central alley/side-street, away from roads, Army, and checkpoints)
+        // 4. Cult Hidden Shrine (SE-central alley/side-street, away from roads, other bases, and checkpoints)
         let checkpoints: Vec<(f32, f32)> = self.live.checkpoints.iter().map(|cp| cp.post).collect();
-        if let Some((tx, ty)) = self.find_base_tile(ctx + off, cty + off, 28, |t, wx, wy| {
-            if matches!(t, tile::ROAD | tile::DASH_H | tile::DASH_V) { return false; }
-            let (ux, uy) = ((wx as f32 + 0.5) * TILE, (wy as f32 + 0.5) * TILE);
-            if let Some((ax, ay)) = army_pos {
-                if (ux - ax).powi(2) + (uy - ay).powi(2) < 96.0 * 96.0 { return false; }
+        if fc.is_enabled(faction::CULT) {
+            if let Some((tx, ty)) = self.find_base_tile(ctx + off, cty + off, 28, |t, wx, wy| {
+                if matches!(t, tile::ROAD | tile::DASH_H | tile::DASH_V) { return false; }
+                let (ux, uy) = ((wx as f32 + 0.5) * TILE, (wy as f32 + 0.5) * TILE);
+                if !far_enough(&placed, ux, uy) { return false; }
+                if checkpoints.iter().any(|&(px, py)| (ux - px).powi(2) + (uy - py).powi(2) < 80.0 * 80.0) {
+                    return false;
+                }
+                // Prefer alley/side-street tiles tucked next to a wall.
+                [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|&(dx, dy)| {
+                    self.tile_at(wx + dx, wy + dy) == tile::WALL
+                })
+            }) {
+                self.stamp_base(tx, ty, 2, tile::SHRINE);
+                let (sx, sy) = ((tx as f32 + 1.0) * TILE, (ty as f32 + 1.0) * TILE);
+                self.live.shrines.push(Shrine { tx, ty, x: sx, y: sy });
+                let start = self.agents.len();
+                self.spawn_cultists(sx, sy, fc.scaled_count(faction::CULT, 18));
+                // Spawn blend-in grace window so Cultists slip into the city organically.
+                for idx in start..self.agents.len() {
+                    if self.agents.kind[idx] == CULTIST {
+                        self.agents.disguise[idx] = 1 + 180;
+                    }
+                }
+                placed.push((sx, sy));
+                self.log("CULT SHRINE HIDDEN IN ALLEY".into());
             }
-            if checkpoints.iter().any(|&(px, py)| (ux - px).powi(2) + (uy - py).powi(2) < 80.0 * 80.0) {
-                return false;
+        }
+
+        // 5. Two initial Zombie pockets in distinct mid-ring sectors, buffered from starter bases.
+        for (px, py) in [(ctx, cty - off - 12), (ctx, cty + off + 12)] {
+            if let Some((tx, ty)) = self.find_base_tile(px, py, 20, |_, wx, wy| {
+                let (ux, uy) = ((wx as f32 + 0.5) * TILE, (wy as f32 + 0.5) * TILE);
+                far_enough(&placed, ux, uy)
+            }) {
+                let (zx, zy) = ((tx as f32 + 0.5) * TILE, (ty as f32 + 0.5) * TILE);
+                self.spawn_outbreak(zx, zy, fc.scaled_count(faction::ZOMBIE, 12));
+                placed.push((zx, zy));
             }
-            // Prefer alley/side-street tiles tucked next to a wall.
-            let near_wall = [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|&(dx, dy)| {
-                self.tile_at(wx + dx, wy + dy) == tile::WALL
-            });
-            near_wall
-        }) {
-            self.stamp_base(tx, ty, 2, tile::SHRINE);
-            let (sx, sy) = ((tx as f32 + 1.0) * TILE, (ty as f32 + 1.0) * TILE);
-            self.live.shrines.push(Shrine { tx, ty, x: sx, y: sy });
-            let start = self.agents.len();
-            self.spawn_cultists(sx, sy, 18);
-            // Spawn blend-in grace window so Cultists slip into the city organically.
-            for idx in start..self.agents.len() {
-                if self.agents.kind[idx] == CULTIST {
-                    self.agents.disguise[idx] = 1 + 180;
+        }
+
+        // 6. Phase 2 grid-native horrors: 3 sewer Tentacles, 1 Blob Monster, 1 Mycelium patch.
+        if fc.is_enabled(faction::TENTACLE) {
+            for (px, py) in [(ctx - off - 28, cty), (ctx + off + 28, cty), (ctx - off - 28, cty - off - 24)] {
+                if let Some((tx, ty)) = self.find_base_tile(px, py, 24, |t, wx, wy| {
+                    let (ux, uy) = ((wx as f32 + 0.5) * TILE, (wy as f32 + 0.5) * TILE);
+                    matches!(t, tile::ROAD | tile::DASH_H | tile::DASH_V | tile::SIDEWALK) && far_enough(&placed, ux, uy)
+                }) {
+                    let (sx, sy) = ((tx as f32 + 0.5) * TILE, (ty as f32 + 0.5) * TILE);
+                    if self.spawn_tentacle(sx, sy).is_some() {
+                        placed.push((sx, sy));
+                    }
                 }
             }
-            self.log("CULT SHRINE HIDDEN IN ALLEY".into());
+        }
+        if fc.is_enabled(faction::BLOB) {
+            if let Some((tx, ty)) = self.find_base_tile(ctx + off + 28, cty + off + 24, 24, |_, wx, wy| {
+                let (ux, uy) = ((wx as f32 + 0.5) * TILE, (wy as f32 + 0.5) * TILE);
+                far_enough(&placed, ux, uy)
+            }) {
+                let (bx, by) = ((tx as f32 + 0.5) * TILE, (ty as f32 + 0.5) * TILE);
+                let m = self.params.blob_init_mass;
+                if self.spawn_blob(bx, by, m).is_some() {
+                    placed.push((bx, by));
+                    self.log("BLOB MONSTER DETECTED".into());
+                }
+            }
+        }
+        if fc.is_enabled(faction::MYCELIUM) {
+            if let Some((tx, ty)) = self.find_base_tile(ctx + off + 28, cty - off - 24, 24, |_, wx, wy| {
+                let (ux, uy) = ((wx as f32 + 0.5) * TILE, (wy as f32 + 0.5) * TILE);
+                far_enough(&placed, ux, uy)
+            }) {
+                let (mx, my) = ((tx as f32 + 0.5) * TILE, (ty as f32 + 0.5) * TILE);
+                if self.seed_mycelium(mx, my, 2) > 0 {
+                    placed.push((mx, my));
+                    self.log("MYCELIUM SPORE BLOOM".into());
+                }
+            }
         }
         self.live.grid.rebuild(&self.agents.x, &self.agents.y);
     }
 
-    /// Live agent counts per faction: `[CIVILIAN, ZOMBIE, CULT, ALIEN, ROBOT, ARMY]`.
+    /// Live agent counts per faction (17 factions indexed by `faction::*`).
     pub fn faction_counts(&self) -> [usize; faction::COUNT] {
         let mut c = [0usize; faction::COUNT];
         for i in 0..self.agents.len() {
@@ -1474,6 +2658,39 @@ impl Sim {
             }
         }
         c
+    }
+
+    /// Live agent count for a single faction (zero allocations).
+    #[inline]
+    pub fn faction_count(&self, f: u8) -> usize {
+        let mut c = 0usize;
+        for i in 0..self.agents.len() {
+            if self.agents.flags[i] & (flag::DEAD | flag::EXITED) == 0
+                && faction::of_kind(self.agents.kind[i]) == f
+            {
+                c += 1;
+            }
+        }
+        c
+    }
+
+    /// Remaining spawn budget for faction `f`, bounded by both its cap and `POOL`.
+    #[inline]
+    pub fn remaining_faction_budget(&self, f: u8) -> usize {
+        self.params
+            .effective_faction_cap(f)
+            .saturating_sub(self.faction_count(f))
+            .min(POOL.saturating_sub(self.agents.len()))
+    }
+
+    /// Toggle all-vs-all chaos hostility matrix on the live simulation.
+    pub fn set_all_vs_all_chaos(&mut self, enabled: bool) {
+        self.params.set_all_vs_all_chaos(enabled);
+        self.log(if enabled {
+            "HOSTILITY: ALL-VS-ALL CHAOS ENABLED".into()
+        } else {
+            "HOSTILITY: DEFAULT ALLIANCES RESTORED".into()
+        });
     }
 
     /// Call an airstrike on `(x, y)`: kills live agents in `airstrike_radius`, damages
@@ -1562,7 +2779,17 @@ impl Sim {
         self.timing.separation = ms(t);
 
         let mut exits = std::mem::take(&mut self.exits);
-        self.agents.compact(&mut self.compact_scratch, |g, k| exits.push((g, k)));
+        let chassis = &mut self.live.chassis;
+        self.agents.compact(
+            &mut self.compact_scratch,
+            &mut self.compact_remap,
+            |g, k| exits.push((g, k)),
+            |remap| {
+                for ch in chassis.iter_mut() {
+                    ch.remap_passengers(remap);
+                }
+            },
+        );
         let ci = self.live.city;
         for (g, k) in exits.drain(..) {
             let edge = self.world.cities[ci].gates[g as usize].edge;
@@ -1581,6 +2808,9 @@ impl Sim {
         self.flares.retain(|f| f.t > 0);
 
         self.update_structures();
+        self.update_mycelium();
+        self.update_hazards();
+        self.update_scent();
         self.update_weather();
         self.update_supply_drops();
 
@@ -1592,24 +2822,29 @@ impl Sim {
 
     fn update_structures(&mut self) {
         if self.live.hives.is_empty() && self.live.factories.is_empty() { return; }
+        let mut pop = self.faction_counts();
+        let alien_cap = self.params.effective_faction_cap(faction::ALIEN);
+        let robot_cap = self.params.effective_faction_cap(faction::ROBOT);
         let mut new_aliens = 0usize;
         let mut new_robots = 0usize;
         let gest = self.params.alien_gestation_ticks;
         for i in 0..self.live.hives.len() {
             let h = &mut self.live.hives[i];
             if h.hosts == 0 { continue; }
-            h.gestation = h.gestation.saturating_add(1);
-            if h.gestation >= gest {
+            h.gestation = h.gestation.saturating_add(1).min(gest);
+            if h.gestation >= gest
+                && pop[faction::ALIEN as usize] < alien_cap
+                && self.agents.len() < POOL
+            {
                 h.gestation = 0;
                 h.hosts -= 1;
-                if self.agents.len() < POOL {
-                    let (hx, hy) = (h.x, h.y);
-                    let ang = self.rng.angle();
-                    let ph = self.rng.below(256) as u8;
-                    let idx = self.agents.push(hx, hy, ALIEN, 0, 0, ang, ph) as usize;
-                    self.agents.flash[idx] = 6;
-                    new_aliens += 1;
-                }
+                let (hx, hy) = (h.x, h.y);
+                let ang = self.rng.angle();
+                let ph = self.rng.below(256) as u8;
+                let idx = self.agents.push(hx, hy, ALIEN, 0, 0, ang, ph) as usize;
+                self.agents.flash[idx] = 6;
+                pop[faction::ALIEN as usize] += 1;
+                new_aliens += 1;
             }
         }
         let cost = self.params.robot_build_cost;
@@ -1617,22 +2852,269 @@ impl Sim {
         for i in 0..self.live.factories.len() {
             let f = &mut self.live.factories[i];
             if f.materials < cost { continue; }
-            f.progress = f.progress.saturating_add(1);
-            if f.progress >= bticks {
+            f.progress = f.progress.saturating_add(1).min(bticks);
+            if f.progress >= bticks
+                && pop[faction::ROBOT as usize] < robot_cap
+                && self.agents.len() < POOL
+            {
                 f.progress = 0;
                 f.materials -= cost;
-                if self.agents.len() < POOL {
-                    let (fx, fy) = (f.x, f.y);
-                    let ang = self.rng.angle();
-                    let ph = self.rng.below(256) as u8;
-                    let idx = self.agents.push(fx, fy, ROBOT, 0, 0, ang, ph) as usize;
-                    self.agents.flash[idx] = 6;
-                    new_robots += 1;
-                }
+                let (fx, fy) = (f.x, f.y);
+                let ang = self.rng.angle();
+                let ph = self.rng.below(256) as u8;
+                let idx = self.agents.push(fx, fy, ROBOT, 0, 0, ang, ph) as usize;
+                self.agents.flash[idx] = 6;
+                pop[faction::ROBOT as usize] += 1;
+                new_robots += 1;
             }
         }
         if new_aliens > 0 { self.log(format!("HIVE INCUBATED {new_aliens} ALIEN(S)")); }
         if new_robots > 0 { self.log(format!("FACTORY BUILT {new_robots} ROBOT(S)")); }
+    }
+
+    /// Coarse-grid mycelium diffusion, fungal tile spreading, and corpse reanimation.
+    fn update_mycelium(&mut self) {
+        if self.tick % MYCELIUM_EVERY != 0 { return; }
+        let w = self.live.dw;
+        let has_active = self.live.mycelium_tiles > 0
+            || !self.live.corpses.is_empty()
+            || self.live.mycelium_coarse.iter().any(|&v| v > 0.05);
+        if !has_active { return; }
+
+        // 1. Diffuse & grow coarse fungal density (double-buffered).
+        {
+            let (src, dst) = (&self.live.mycelium_coarse, &mut self.live.mycelium_coarse_b);
+            for y in 0..w {
+                for x in 0..w {
+                    let c = y * w + x;
+                    let v = src[c];
+                    let l = if x > 0 { src[c - 1] } else { 0.0 };
+                    let r = if x + 1 < w { src[c + 1] } else { 0.0 };
+                    let u = if y > 0 { src[c - w] } else { 0.0 };
+                    let dn = if y + 1 < w { src[c + w] } else { 0.0 };
+                    let nmax = l.max(r).max(u).max(dn);
+                    let next = if v > 0.05 {
+                        (v * 0.94 + (l + r + u + dn) * 0.04 + 0.025).min(1.0)
+                    } else if nmax > 0.35 {
+                        (nmax * 0.35).min(1.0)
+                    } else {
+                        v * 0.9
+                    };
+                    dst[c] = next;
+                }
+            }
+        }
+        std::mem::swap(&mut self.live.mycelium_coarse, &mut self.live.mycelium_coarse_b);
+
+        // 2. Convert up to 2 walkable tiles per active coarse cell into MYCELIUM.
+        let spread_th = self.params.mycelium_spread_thresh;
+        let max_tiles = self.params.max_mycelium_tiles;
+        let tiles_per_cell = (DANGER_CELL / TILE) as i32;
+        if self.live.mycelium_tiles < max_tiles && tiles_per_cell > 0 {
+            let s = self.live.s as i32;
+            let mut added = 0usize;
+            for cy in 0..w {
+                if self.live.mycelium_tiles >= max_tiles { break; }
+                for cx in 0..w {
+                    if self.live.mycelium_tiles >= max_tiles { break; }
+                    let val = self.live.mycelium_coarse[cy * w + cx];
+                    if val < spread_th { continue; }
+                    let bx = cx as i32 * tiles_per_cell;
+                    let by = cy as i32 * tiles_per_cell;
+                    let mut stamped_here = 0usize;
+                    for _ in 0..4 {
+                        if stamped_here >= 2 || self.live.mycelium_tiles >= max_tiles { break; }
+                        let lx = bx + self.rng.below(tiles_per_cell as u32) as i32;
+                        let ly = by + self.rng.below(tiles_per_cell as u32) as i32;
+                        if lx < 0 || ly < 0 || lx >= s || ly >= s { continue; }
+                        let li = (ly * s + lx) as usize;
+                        if self.live.walk[li] == 0 || self.live.tiles[li] == tile::MYCELIUM { continue; }
+                        if self.live.tile_flags[li] & tile_flag::PROTECTED != 0 { continue; }
+                        self.live.set_tile(li, tile::MYCELIUM);
+                        self.live.mycelium_tiles += 1;
+                        stamped_here += 1;
+                        added += 1;
+                    }
+                    if added >= 64 { break; }
+                }
+            }
+        }
+
+        // 3. Decay corpses and reanimate those resting on mycelium into spore-walkers.
+        let mut myc_pop = self.faction_count(faction::MYCELIUM);
+        let myc_cap = self.params.effective_faction_cap(faction::MYCELIUM);
+        let (ox, oy) = (self.live.ox as f32 * TILE, self.live.oy as f32 * TILE);
+        let inv = 1.0 / DANGER_CELL;
+        let m = w as i32 - 1;
+        let mut reanimated = 0usize;
+        let mut idx = 0usize;
+        while idx < self.live.corpses.len() {
+            let corpse = self.live.corpses[idx];
+            if corpse.ttl <= MYCELIUM_EVERY as u16 {
+                self.live.corpses.swap_remove(idx);
+                continue;
+            }
+            let cx = (((corpse.x - ox) * inv) as i32).clamp(0, m) as usize;
+            let cy = (((corpse.y - oy) * inv) as i32).clamp(0, m) as usize;
+            let li = self.live.local_tile(corpse.x, corpse.y);
+            let on_myc = self.live.tiles[li] == tile::MYCELIUM || self.live.mycelium_coarse[cy * w + cx] >= 0.25;
+            if on_myc && myc_pop < myc_cap && self.agents.len() < POOL {
+                self.live.corpses.swap_remove(idx);
+                let h = self.rng.angle();
+                let ph = self.rng.below(256) as u8;
+                let ni = self.agents.push(corpse.x, corpse.y, MYCELIUM, 0, 0, h, ph) as usize;
+                self.agents.behavior[ni] = state::S_SHAMBLE;
+                self.agents.ammo[ni] = self.params.spore_hp;
+                self.agents.flash[ni] = 6;
+                myc_pop += 1;
+                reanimated += 1;
+                continue;
+            }
+            self.live.corpses[idx].ttl -= MYCELIUM_EVERY as u16;
+            idx += 1;
+        }
+        if reanimated > 0 {
+            self.log(format!("MYCELIUM REANIMATED {reanimated} SPORE-WALKER(S)"));
+        }
+    }
+
+    /// Active fire TTL/spread/damage and temporary Hazmat quarantine barrier expiry.
+    /// Zero allocations; runs every `HAZARD_EVERY` ticks.
+    fn update_hazards(&mut self) {
+        if self.tick % HAZARD_EVERY != 0 { return; }
+        let s = self.live.s as i32;
+        let (ox, oy) = (self.live.ox as f32 * TILE, self.live.oy as f32 * TILE);
+        // 1. Decay & extinguish expired fires, burn non-Hazmat agents standing on fire,
+        //    and occasionally spread to one adjacent walkable tile.
+        let mut idx = 0usize;
+        let mut spread_li: Option<usize> = None;
+        while idx < self.live.fires.len() {
+            let fc = self.live.fires[idx];
+            if fc.ttl <= HAZARD_EVERY as u16 {
+                self.live.fires.swap_remove(idx);
+                if self.live.tiles[fc.li as usize] == tile::FIRE {
+                    self.live.set_tile(fc.li as usize, fc.prev_tile);
+                }
+                continue;
+            }
+            self.live.fires[idx].ttl -= HAZARD_EVERY as u16;
+            let li = fc.li as usize;
+            let lx = (li % self.live.s) as i32;
+            let ly = (li / self.live.s) as i32;
+            let fx = ox + (lx as f32 + 0.5) * TILE;
+            let fy = oy + (ly as f32 + 0.5) * TILE;
+            // Light contact damage for non-Hazmat agents directly on the burning tile.
+            let g = &self.live.grid;
+            let (gx, gy) = g.cell_xy(fx, fy);
+            let a = &mut self.agents;
+            for &j in g.cell(gx, gy) {
+                let j = j as usize;
+                if j >= a.len() || a.flags[j] & (flag::DEAD | flag::EXITED) != 0 { continue; }
+                let k = a.kind[j];
+                if k == HAZMAT || k == TENTACLE { continue; }
+                if (a.x[j] - fx).abs() <= TILE * 0.65 && (a.y[j] - fy).abs() <= TILE * 0.65 {
+                    if a.hit[j] == 0 {
+                        a.hit[j] = 8;
+                        if matches!(k, ALIEN | ROBOT | MYCELIUM | SCAVENGER | RIOT_POLICE | WILDLIFE) {
+                            if a.ammo[j] > 1 { a.ammo[j] -= 1; } else { a.flags[j] |= flag::DEAD; }
+                        } else if self.rng.f32() < 0.08 {
+                            a.flags[j] |= flag::DEAD;
+                        }
+                    }
+                }
+            }
+            // Occasional slow spread (at most 1 new tile per hazard tick).
+            if spread_li.is_none() && self.live.fires.len() < MAX_FIRES && self.rng.f32() < 0.012 {
+                let dir = self.rng.below(4) as usize;
+                const D4: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
+                let (nx, ny) = (lx + D4[dir].0, ly + D4[dir].1);
+                if nx >= 0 && ny >= 0 && nx < s && ny < s {
+                    let nli = (ny * s + nx) as usize;
+                    let nt = self.live.tiles[nli];
+                    if self.live.walk[nli] != 0 && nt != tile::FIRE && nt != tile::SEWER && nt != tile::GATE
+                        && self.live.tile_flags[nli] & tile_flag::PROTECTED == 0
+                    {
+                        spread_li = Some(nli);
+                    }
+                }
+            }
+            idx += 1;
+        }
+        if let Some(nli) = spread_li {
+            let prev = self.live.tiles[nli];
+            self.live.set_tile(nli, tile::FIRE);
+            self.live.fires.push(FireCell { li: nli as u32, ttl: self.params.fire_ttl, prev_tile: prev });
+        }
+
+        // 2. Expire temporary Hazmat quarantine barriers and trigger localized flow-field update.
+        let mut qidx = 0usize;
+        while qidx < self.live.quarantines.len() {
+            let qc = self.live.quarantines[qidx];
+            if qc.ttl <= HAZARD_EVERY as u16 {
+                self.live.quarantines.swap_remove(qidx);
+                if self.live.tiles[qc.li as usize] == tile::QUARANTINE {
+                    self.live.set_tile(qc.li as usize, qc.prev_tile);
+                }
+                continue;
+            }
+            self.live.quarantines[qidx].ttl -= HAZARD_EVERY as u16;
+            qidx += 1;
+        }
+
+        // 3. Expire temporary Mime invisible-wall blockers and restore underlying tile.
+        let mut midx = 0usize;
+        while midx < self.live.mime_boxes.len() {
+            let mc = self.live.mime_boxes[midx];
+            if mc.ttl <= HAZARD_EVERY as u16 {
+                self.live.mime_boxes.swap_remove(midx);
+                if self.live.tiles[mc.li as usize] == tile::MIME_BOX {
+                    self.live.set_tile(mc.li as usize, mc.prev_tile);
+                }
+                continue;
+            }
+            self.live.mime_boxes[midx].ttl -= HAZARD_EVERY as u16;
+            midx += 1;
+        }
+    }
+
+    /// Coarse scent grid for wildlife pack scavenging (corpses + wounded/bleeding prey).
+    /// Zero allocations; runs every `SCENT_EVERY` ticks.
+    fn update_scent(&mut self) {
+        if self.tick % SCENT_EVERY != 0 { return; }
+        let w = self.live.dw;
+        let has_scent = !self.live.corpses.is_empty() || self.live.scent.iter().any(|&v| v > 0.02);
+        if !has_scent { return; }
+        {
+            let (src, dst) = (&self.live.scent, &mut self.live.scent_b);
+            for y in 0..w {
+                for x in 0..w {
+                    let c = y * w + x;
+                    let v = src[c];
+                    let l = if x > 0 { src[c - 1] } else { v };
+                    let r = if x + 1 < w { src[c + 1] } else { v };
+                    let u = if y > 0 { src[c - w] } else { v };
+                    let dn = if y + 1 < w { src[c + w] } else { v };
+                    dst[c] = (v * 0.62 + (l + r + u + dn) * 0.095) * 0.92;
+                }
+            }
+        }
+        let (ox, oy) = (self.live.ox as f32 * TILE, self.live.oy as f32 * TILE);
+        let inv = 1.0 / DANGER_CELL;
+        let m = w as i32 - 1;
+        for corpse in &self.live.corpses {
+            let cx = (((corpse.x - ox) * inv) as i32).clamp(0, m) as usize;
+            let cy = (((corpse.y - oy) * inv) as i32).clamp(0, m) as usize;
+            self.live.scent_b[cy * w + cx] = (self.live.scent_b[cy * w + cx] + 1.5).min(6.0);
+        }
+        let a = &self.agents;
+        for k in 0..a.len() {
+            if a.hit[k] == 0 || a.flags[k] & (flag::DEAD | flag::EXITED) != 0 { continue; }
+            if !matches!(a.kind[k], HUMAN | INFECTED | ZOMBIE | CULTIST | ARMY | SCAVENGER | HAZMAT | RIOT_POLICE) { continue; }
+            let cx = (((a.x[k] - ox) * inv) as i32).clamp(0, m) as usize;
+            let cy = (((a.y[k] - oy) * inv) as i32).clamp(0, m) as usize;
+            self.live.scent_b[cy * w + cx] = (self.live.scent_b[cy * w + cx] + 0.35).min(6.0);
+        }
+        std::mem::swap(&mut self.live.scent, &mut self.live.scent_b);
     }
 
     fn update_weather(&mut self) {
@@ -1807,11 +3289,19 @@ impl Sim {
 
         let night = self.night();
         let weather = self.weather;
-        let cult_cap = self.params.cult_base_cap + self.params.cult_cap_per_shrine * self.live.shrines.len();
-        let cult_room = self.agents.kind.iter().filter(|&&k| k == CULTIST).count() < cult_cap;
-        let Sim { agents, live, rng, params, tracers, flares, lists, pending_noise, pending_events, pending_deploys, .. } = self;
+        let faction_pop = self.faction_counts();
+        // The cult stops converting at the lower of its shrine-backed congregation cap and its
+        // faction population budget. Conversions bypass spawn budgets, so without this the
+        // cult snowballs through the whole city.
+        let cult_cap = (self.params.cult_base_cap + self.params.cult_cap_per_shrine * self.live.shrines.len())
+            .min(self.params.effective_faction_cap(faction::CULT));
+        let cult_room = faction_pop[faction::CULT as usize] < cult_cap;
+        let Sim { agents, live, rng, params, tracers, flares, lists, pending_noise, pending_events, pending_deploys, pending_blob_splits, pending_corpses, pending_tourists, .. } = self;
         pending_deploys.clear();
-        let mut c = Ctx { a: agents, live, rng, p: params, tracers, flares: &flares[..], noise: pending_noise, events: pending_events, deploys: pending_deploys, tick, night, weather, cult_room };
+        pending_blob_splits.clear();
+        pending_corpses.clear();
+        pending_tourists.clear();
+        let mut c = Ctx { a: agents, live, rng, p: params, tracers, flares: &flares[..], noise: pending_noise, events: pending_events, deploys: pending_deploys, blob_splits: pending_blob_splits, corpses_out: pending_corpses, tourists_out: pending_tourists, faction_pop, tick, night, weather, cult_room };
         let mut processed = 0;
         for (s, list) in lists.iter().enumerate() {
             processed += list.len();
@@ -1866,14 +3356,61 @@ impl Sim {
                 state::M_SUPPRESS => for &w in list { c.m_suppress(w) },
                 state::M_REGROUP => for &w in list { c.m_regroup(w) },
                 state::M_RTB => for &w in list { c.m_rtb(w) },
+                state::M_ENGAGE => for &w in list { c.m_engage(w) },
+                state::M_DEPLOY => for &w in list { c.m_deploy(w) },
+                state::T_DORMANT => for &w in list { c.t_dormant(w) },
+                state::T_SENSE => for &w in list { c.t_sense(w) },
+                state::T_ERUPT => for &w in list { c.t_erupt(w) },
+                state::T_SWEEP => for &w in list { c.t_sweep(w) },
+                state::T_DRAG => for &w in list { c.t_drag(w) },
+                state::T_RETRACT => for &w in list { c.t_retract(w) },
+                state::B_OOZE => for &w in list { c.b_ooze(w) },
+                state::B_ENGULF => for &w in list { c.b_engulf(w) },
+                state::B_DIGEST => for &w in list { c.b_digest(w) },
+                state::B_SPLIT => for &w in list { c.b_split(w) },
+                state::S_SHAMBLE => for &w in list { c.s_shamble(w) },
+                state::S_INFECT => for &w in list { c.s_infect(w) },
+                state::S_BLOOM => for &w in list { c.s_bloom(w) },
+                state::HZ_PATROL => for &w in list { c.hz_patrol(w) },
+                state::HZ_EXTINGUISH => for &w in list { c.hz_extinguish(w) },
+                state::HZ_QUARANTINE => for &w in list { c.hz_quarantine(w) },
+                state::HZ_RESCUE => for &w in list { c.hz_rescue(w) },
+                state::HZ_RETREAT => for &w in list { c.hz_retreat(w) },
+                state::SC_SCOUT => for &w in list { c.sc_scout(w) },
+                state::SC_LOOT => for &w in list { c.sc_loot(w) },
+                state::SC_HOARD => for &w in list { c.sc_hoard(w) },
+                state::SC_FLEE => for &w in list { c.sc_flee(w) },
+                state::RP_HOLD => for &w in list { c.rp_hold(w) },
+                state::RP_PUSH => for &w in list { c.rp_push(w) },
+                state::RP_REFORM => for &w in list { c.rp_reform(w) },
+                state::WL_ROAM => for &w in list { c.wl_roam(w) },
+                state::WL_SCAVENGE => for &w in list { c.wl_scavenge(w) },
+                state::WL_FLANK => for &w in list { c.wl_flank(w) },
+                state::WL_FLEE => for &w in list { c.wl_flee(w) },
+                state::RT_CRUISE => for &w in list { c.rt_cruise(w) },
+                state::RT_PANIC_RAM => for &w in list { c.rt_panic_ram(w) },
+                state::RT_ABANDONED => for &w in list { c.rt_abandoned(w) },
+                state::PG_ROOST => for &w in list { c.pg_roost(w) },
+                state::PG_FLOCK => for &w in list { c.pg_flock(w) },
+                state::PG_STARTLED => for &w in list { c.pg_startled(w) },
+                state::TB_ROUTE => for &w in list { c.tb_route(w) },
+                state::TB_DROPOFF => for &w in list { c.tb_dropoff(w) },
+                state::TB_LOOP_RESET => for &w in list { c.tb_loop_reset(w) },
+                state::MM_SNEAK => for &w in list { c.mm_sneak(w) },
+                state::MM_BOX => for &w in list { c.mm_box(w) },
+                state::MM_HIJACK => for &w in list { c.mm_hijack(w) },
+                state::MM_DRIVE => for &w in list { c.mm_drive(w) },
+                state::MM_FLEE => for &w in list { c.mm_flee(w) },
                 _ => unreachable!("unknown behaviour state {s}"),
             }
         }
         // Apply deferred infantry deployments from Army vehicles (outside the borrow of Ctx).
         if !self.pending_deploys.is_empty() {
+            let mut army_budget = self.remaining_faction_budget(faction::ARMY);
             let mut deploys = std::mem::take(&mut self.pending_deploys);
             for (dx, dy, home) in deploys.drain(..) {
-                if self.agents.len() < POOL && self.live.free(dx, dy) {
+                if army_budget == 0 || self.agents.len() >= POOL { break; }
+                if self.live.free(dx, dy) {
                     let h = self.rng.angle();
                     let ph = self.rng.below(256) as u8;
                     let idx = self.agents.push(dx, dy, ARMY, flag::ARMED, 0, h, ph) as usize;
@@ -1881,12 +3418,50 @@ impl Sim {
                     self.agents.ammo[idx] = self.params.army_ammo;
                     self.agents.home[idx] = home;
                     self.agents.behavior[idx] = state::M_ADVANCE;
+                    army_budget -= 1;
                 }
             }
             self.pending_deploys = deploys;
         }
-        let events: Vec<String> = self.pending_events.drain(..).collect();
-        for e in events { self.log(e); }
+        if !self.pending_blob_splits.is_empty() {
+            let mut splits = std::mem::take(&mut self.pending_blob_splits);
+            for (bx, by, mass) in splits.drain(..) {
+                self.spawn_blob(bx, by, mass);
+            }
+            self.pending_blob_splits = splits;
+        }
+        if !self.pending_corpses.is_empty() {
+            let mut new_corpses = std::mem::take(&mut self.pending_corpses);
+            let ttl = self.params.corpse_ttl;
+            for (cx, cy) in new_corpses.drain(..) {
+                if self.live.corpses.len() >= MAX_CORPSES {
+                    self.live.corpses.swap_remove(0);
+                }
+                self.live.corpses.push(Corpse { x: cx, y: cy, ttl });
+            }
+            self.pending_corpses = new_corpses;
+        }
+        if !self.pending_tourists.is_empty() {
+            let mut civ_budget = self.remaining_faction_budget(faction::CIVILIAN);
+            let mut new_tourists = std::mem::take(&mut self.pending_tourists);
+            for (tx, ty) in new_tourists.drain(..) {
+                if civ_budget == 0 || self.agents.len() >= POOL { break; }
+                if let Some((sx, sy)) = self.nearest_walkable(tx, ty) {
+                    let h = self.rng.angle();
+                    let ph = self.rng.below(256) as u8;
+                    let idx = self.agents.push(sx, sy, HUMAN, 0, 0, h, ph) as usize;
+                    self.agents.behavior[idx] = state::H_WANDER;
+                    self.agents.state_t[idx] = 90;
+                    civ_budget -= 1;
+                }
+            }
+            self.pending_tourists = new_tourists;
+        }
+        if !self.pending_events.is_empty() {
+            let mut events = std::mem::take(&mut self.pending_events);
+            for e in events.drain(..) { self.log(e); }
+            self.pending_events = events;
+        }
         processed
     }
 
@@ -1912,9 +3487,46 @@ impl Sim {
                 for gx in cx0..=cx1 {
                     for &j in g.cell(gx, gy) {
                         let j = j as usize;
-                        if j >= a.len() || a.kind[j] != ZOMBIE || a.flags[j] & (flag::DEAD | flag::EXITED) != 0 { continue; }
-                        if !matches!(a.behavior[j], state::Z_WANDER | state::Z_HUNT | state::Z_LURED | state::Z_INVESTIGATE | state::Z_SIEGE) { continue; }
+                        if j >= a.len() || a.flags[j] & (flag::DEAD | flag::EXITED) != 0 { continue; }
                         if (a.x[j] - n.x).powi(2) + (a.y[j] - n.y).powi(2) > r2 { continue; }
+                        if a.kind[j] == TENTACLE {
+                            if a.behavior[j] == state::T_DORMANT && a.ability[j] == 0 {
+                                a.behavior[j] = state::T_SENSE;
+                                a.state_t[j] = p.tentacle_sense_ticks;
+                                a.goal_x[j] = n.x;
+                                a.goal_y[j] = n.y;
+                            }
+                            continue;
+                        }
+                        if a.kind[j] == WILDLIFE {
+                            if a.behavior[j] == state::WL_ROAM {
+                                a.behavior[j] = state::WL_SCAVENGE;
+                                a.goal_x[j] = n.x;
+                                a.goal_y[j] = n.y;
+                                a.state_t[j] = 90;
+                            }
+                            continue;
+                        }
+                        if a.kind[j] == PIGEONS {
+                            if matches!(n.kind, NoiseKind::Gunshot | NoiseKind::Bash)
+                                && matches!(a.behavior[j], state::PG_ROOST | state::PG_FLOCK)
+                            {
+                                a.behavior[j] = state::PG_STARTLED;
+                                a.state_t[j] = p.pigeon_startle_ticks;
+                                let (dx, dy) = (a.x[j] - n.x, a.y[j] - n.y);
+                                a.heading[j] = if dx * dx + dy * dy > 1e-4 { dy.atan2(dx) } else { rng.angle() };
+                            }
+                            continue;
+                        }
+                        if a.kind[j] == ROGUE_TRAFFIC {
+                            if matches!(n.kind, NoiseKind::Gunshot | NoiseKind::Bash) && a.behavior[j] == state::RT_CRUISE {
+                                a.behavior[j] = state::RT_PANIC_RAM;
+                                a.state_t[j] = 90;
+                            }
+                            continue;
+                        }
+                        if a.kind[j] != ZOMBIE { continue; }
+                        if !matches!(a.behavior[j], state::Z_WANDER | state::Z_HUNT | state::Z_LURED | state::Z_INVESTIGATE | state::Z_SIEGE) { continue; }
                         a.behavior[j] = state::Z_INVESTIGATE;
                         a.state_t[j] = p.investigate_ticks;
                         a.goal_x[j] = n.x + (rng.f32() - 0.5) * n.r * 0.15;
@@ -1958,6 +3570,16 @@ impl Sim {
                 (ZOMBIE, _) if a.variant[k] == variant::BRUTE => 2.0,
                 (ZOMBIE, state::Z_WANDER) => 0.5,
                 (CULTIST, _) if a.disguise[k] > 0 => 0.0,
+                (TENTACLE, state::T_DORMANT) => 0.0,
+                (TENTACLE, _) => 1.5,
+                (BLOB, _) => 2.0,
+                (MYCELIUM, _) => 0.8,
+                (WILDLIFE, _) => 0.5,
+                (HAZMAT | SCAVENGER | RIOT_POLICE, _) => 0.0,
+                (PIGEONS, state::PG_STARTLED) => self.params.pigeon_panic_deposit,
+                (PIGEONS, _) => 0.0,
+                (ROGUE_TRAFFIC, state::RT_PANIC_RAM) => 2.0,
+                (ROGUE_TRAFFIC | TOURIST_BUS | MIMES, _) => 0.0,
                 (ZOMBIE | CULTIST | ALIEN | ROBOT, _) => 1.0,
                 (ARMY, _) => 0.0,
                 (_, state::H_FLEE | state::H_AVOID | state::H_GRABBED | state::H_CAPTURED) => 0.4,
@@ -1968,6 +3590,29 @@ impl Sim {
             let cx = (((a.x[k] - ox) * inv) as i32).clamp(0, m) as usize;
             let cy = (((a.y[k] - oy) * inv) as i32).clamp(0, m) as usize;
             live.danger_b[cy * w + cx] += amount;
+        }
+        let myc_panic = self.params.mycelium_panic_deposit;
+        for c in 0..(w * w) {
+            let mv = live.mycelium_coarse[c];
+            if mv > 0.05 {
+                live.danger_b[c] += mv * myc_panic;
+            }
+        }
+        for fc in &live.fires {
+            let lx = (fc.li as usize % live.s) as f32;
+            let ly = (fc.li as usize / live.s) as f32;
+            let cx = ((lx * TILE * inv) as i32).clamp(0, m) as usize;
+            let cy = ((ly * TILE * inv) as i32).clamp(0, m) as usize;
+            live.danger_b[cy * w + cx] += 1.5;
+        }
+        let rp_sup = self.params.riot_panic_suppress;
+        for k in 0..a.len() {
+            if a.kind[k] == RIOT_POLICE && matches!(a.behavior[k], state::RP_HOLD | state::RP_PUSH) {
+                let cx = (((a.x[k] - ox) * inv) as i32).clamp(0, m) as usize;
+                let cy = (((a.y[k] - oy) * inv) as i32).clamp(0, m) as usize;
+                let cell = &mut live.danger_b[cy * w + cx];
+                *cell = (*cell - rp_sup).max(0.0);
+            }
         }
         std::mem::swap(&mut live.danger, &mut live.danger_b);
         // Mask = cells above danger_min, dilated by one cell: a horizontal pass into the
@@ -2007,9 +3652,13 @@ impl Sim {
         let n = a.len();
         let g = &live.grid;
         sep_list.clear();
-        let pinned = |k: usize| matches!(a.behavior[k], state::H_GRABBED | state::Z_FEED | state::H_CAPTURED);
+        let pinned = |k: usize| matches!(a.behavior[k], state::H_GRABBED | state::Z_FEED | state::H_CAPTURED) || a.kind[k] == TENTACLE || a.kind[k] == PIGEONS;
         let inv_mass = |k: usize| -> f32 {
-            if pinned(k) { 0.0 } else if a.kind[k] == ZOMBIE && a.variant[k] == variant::BRUTE { 1.0 / 3.0 } else { 1.0 }
+            if pinned(k) { 0.0 }
+            else if a.kind[k] == BLOB { 1.0 / 6.0 }
+            else if a.kind[k] == RIOT_POLICE { 1.0 / 3.0 }
+            else if a.kind[k] == ZOMBIE && a.variant[k] == variant::BRUTE { 1.0 / 3.0 }
+            else { 1.0 }
         };
         // On-screen cells feed the positional work list (off-screen crowds are handled by
         // the crush slowdown in `Ctx::mv`).
@@ -2041,7 +3690,7 @@ impl Sim {
                 let mut deepest = 0.0f32;
                 g.for_within(x, y, SEP_DIST, |j| {
                     let j = j as usize;
-                    if j == i || j >= n || a.flags[j] & (flag::DEAD | flag::EXITED) != 0 { return true; }
+                    if j == i || j >= n || a.flags[j] & (flag::DEAD | flag::EXITED) != 0 || a.kind[j] == PIGEONS { return true; }
                     let (dx, dy) = (x - a.x[j], y - a.y[j]);
                     let d2 = dx * dx + dy * dy;
                     if d2 >= d2max { return true; }
@@ -2214,6 +3863,10 @@ struct Ctx<'a> {
     noise: &'a mut Vec<Noise>,
     events: &'a mut Vec<String>,
     deploys: &'a mut Vec<(f32, f32, u16)>,
+    blob_splits: &'a mut Vec<(f32, f32, f32)>,
+    corpses_out: &'a mut Vec<(f32, f32)>,
+    tourists_out: &'a mut Vec<(f32, f32)>,
+    faction_pop: [usize; faction::COUNT],
     tick: u64,
     /// 0 day … 1 night.
     night: f32,
@@ -2303,7 +3956,8 @@ impl Ctx<'_> {
         true
     }
 
-    /// Apply lethal damage to foot agents, or subtract HP from an Army vehicle chassis.
+    /// Apply lethal damage to foot agents, or subtract HP from an Army vehicle chassis
+    /// (and multi-hit Alien/Robot foot agents using `ammo` as HP).
     #[inline]
     fn damage_agent(&mut self, j: usize, dmg: u16, full: bool) -> bool {
         let ci = self.a.chassis[j];
@@ -2319,15 +3973,48 @@ impl Ctx<'_> {
                     ch.alive = false;
                 }
             }
+        } else if matches!(self.a.kind[j], ALIEN | ROBOT | TENTACLE | MYCELIUM | HAZMAT | SCAVENGER | RIOT_POLICE | WILDLIFE | PIGEONS | MIMES) {
+            let d = dmg.min(u8::MAX as u16) as u8;
+            if self.a.ammo[j] > d {
+                self.a.ammo[j] -= d;
+                self.a.hit[j] = 6;
+                return false;
+            }
+            self.a.ammo[j] = 0;
+        }
+        let dead_kind = self.a.kind[j];
+        let (tx, ty) = (self.a.x[j], self.a.y[j]);
+        if dead_kind == TENTACLE {
+            let hi = self.a.home[j];
+            if hi > 0 {
+                if let Some(ch) = self.live.tentacles.get_mut(hi as usize - 1) {
+                    ch.alive = false;
+                    ch.extend = 0.0;
+                }
+            }
+            let p = self.a.partner[j];
+            if p != NO_AGENT && (p as usize) < self.a.len() && self.a.behavior[p as usize] == state::H_CAPTURED {
+                self.a.partner[p as usize] = NO_AGENT;
+                self.a.behavior[p as usize] = if self.a.kind[p as usize] == CULTIST {
+                    state::C_PATROL
+                } else if self.a.kind[p as usize] == ARMY {
+                    state::M_PATROL
+                } else {
+                    state::H_ALERT
+                };
+                self.a.state_t[p as usize] = 60;
+            }
+            self.a.partner[j] = NO_AGENT;
+        } else if matches!(dead_kind, HUMAN | INFECTED | ZOMBIE | CULTIST | ALIEN | ARMY | HAZMAT | SCAVENGER | RIOT_POLICE | WILDLIFE | MIMES) {
+            self.corpses_out.push((tx, ty));
         }
         self.a.flags[j] |= flag::DEAD;
         if full {
-            let (tx, ty, tk) = (self.a.x[j], self.a.y[j], self.a.kind[j]);
-            if ci != u16::MAX {
+            if ci != u16::MAX && dead_kind != BLOB {
                 // A destroyed vehicle leaves a bigger wreck of oil and scrap, not blood.
                 self.live.spray(self.rng, tx, ty, 3.0, decal::OIL, decal::SCRAP, 0.4);
             } else {
-                self.live.remains(self.rng, tx, ty, 2.0, tk);
+                self.live.remains(self.rng, tx, ty, 2.0, dead_kind);
             }
         }
         true
@@ -2336,7 +4023,7 @@ impl Ctx<'_> {
     /// Nearest live agent matching a faction bitmask (excluding `exclude_kind` when < 255)
     /// within sense radius with line of sight. Zero-allocation, branch-light hot path.
     #[inline]
-    fn nearest_mask(&self, i: usize, faction_mask: u8, exclude_kind: u8) -> Option<(usize, f32)> {
+    fn nearest_mask(&self, i: usize, faction_mask: u32, exclude_kind: u8) -> Option<(usize, f32)> {
         let a = &*self.a;
         let (x, y) = (a.x[i], a.y[i]);
         let sense = if self.weather == Weather::Fog { SENSE * self.p.fog_sense_mult } else { SENSE };
@@ -2353,6 +4040,7 @@ impl Ctx<'_> {
                 && k != exclude_kind
                 && (faction_mask & faction::bit(faction::of_kind(k))) != 0
                 && a.flags[j] & (flag::DEAD | flag::EXITED) == 0
+                && !(k == TENTACLE && a.behavior[j] == state::T_DORMANT)
             {
                 let d2 = (a.x[j] - x).powi(2) + (a.y[j] - y).powi(2);
                 if d2 < bd && (!check_stealth || self.can_acquire_target(i, j, d2)) {
@@ -2368,7 +4056,7 @@ impl Ctx<'_> {
     /// Nearest hostile agent according to the 5-faction bitmask hostility table.
     #[inline]
     fn nearest_hostile(&self, i: usize) -> Option<(usize, f32)> {
-        let mask = faction::hostile_mask(faction::of_kind(self.a.kind[i]));
+        let mask = self.p.hostile_mask(faction::of_kind(self.a.kind[i]));
         self.nearest_mask(i, mask, u8::MAX)
     }
 
@@ -2376,7 +4064,7 @@ impl Ctx<'_> {
     /// mechanics remain intact).
     #[inline]
     fn nearest_zombie_target(&self, i: usize) -> Option<(usize, f32)> {
-        let mask = faction::hostile_mask(faction::ZOMBIE);
+        let mask = self.p.hostile_mask(faction::ZOMBIE);
         self.nearest_mask(i, mask, INFECTED)
     }
 
@@ -2406,6 +4094,14 @@ impl Ctx<'_> {
         } else {
             speed
         };
+        let mut speed = speed;
+        let cur_li = self.live.local_tile(a.x[i], a.y[i]);
+        if self.live.tiles[cur_li] == tile::MYCELIUM && !matches!(a.kind[i], MYCELIUM | BLOB | TENTACLE) {
+            speed *= self.p.mycelium_slow_mult;
+            if self.rng.f32() < 0.08 {
+                a.heading[i] += (self.rng.f32() - 0.5) * 1.1;
+            }
+        }
         let fast = fast || sprinter;
         let mut blocked = 0;
         if speed > 0.0 {
@@ -2716,21 +4412,16 @@ impl Ctx<'_> {
         let a = &mut *self.a;
         let (dx, dy) = (a.x[j] - a.x[i], a.y[j] - a.y[i]);
         a.heading[i] = dy.atan2(dx);
-        if d2.sqrt() < self.p.bite_range && a.cool[i] == 0 {
-            if a.kind[j] != HUMAN {
-                // Non-human hostiles (Cultist / Alien / Robot / Army) take a lethal melee strike
-                // instead of converting into an INFECTED human; an armoured vehicle only takes
-                // chassis damage.
-                a.cool[i] = 30;
-                if a.chassis[j] != u16::MAX {
-                    self.damage_agent(j, 2, full);
-                } else {
-                    a.flags[j] |= flag::DEAD;
-                    if full { let (tx, ty, tk) = (a.x[j], a.y[j], a.kind[j]); self.live.remains(self.rng, tx, ty, 2.0, tk); }
-                }
+        if d2.sqrt() < self.p.bite_range && self.a.cool[i] == 0 {
+            if self.a.kind[j] != HUMAN {
+                // Non-human hostiles (Cultist / Alien / Robot / Army) take damage via
+                // damage_agent so armored vehicles and multi-hit factions survive bites.
+                self.damage_agent(j, 1, full);
+                self.a.cool[i] = 30;
                 self.mv(i, 0.0, step, false, Some((dx, dy)));
                 return;
             }
+            let a = &mut *self.a;
             // Bite: the victim is infected and held; the zombie feeds and is busy.
             let hold = self.p.feed_min + self.rng.below(self.p.feed_span as u32) as u8;
             a.kind[j] = INFECTED;
@@ -3327,11 +5018,6 @@ impl Ctx<'_> {
     // ------------------------------------------------------------ Phase 2: Robots (harvest + Factories)
 
     #[inline]
-    fn harvestable_tile(t: u8) -> bool {
-        matches!(t, tile::WALL | tile::TREE | tile::FURNITURE | tile::BARRICADE | tile::FORT)
-    }
-
-    #[inline]
     fn structure_tile(t: u8) -> bool {
         matches!(t, tile::HIVE | tile::FACTORY | tile::SHRINE | tile::OUTPOST)
     }
@@ -3348,7 +5034,7 @@ impl Ctx<'_> {
                     let (lx, ly) = (tx - self.live.ox, ty - self.live.oy);
                     if lx < 2 || ly < 2 || lx >= s - 2 || ly >= s - 2 { continue; }
                     let li = (ly * s + lx) as usize;
-                    if Self::harvestable_tile(self.live.tiles[li]) {
+                    if self.live.is_harvestable(li) {
                         return Some((tx, ty));
                     }
                 }
@@ -3416,7 +5102,7 @@ impl Ctx<'_> {
             self.a.behavior[i] = state::R_SCOUT;
             return;
         };
-        if !Self::harvestable_tile(self.live.tiles[li]) {
+        if !self.live.is_harvestable(li) {
             self.a.behavior[i] = state::R_SCOUT;
             return;
         }
@@ -3428,8 +5114,7 @@ impl Ctx<'_> {
             return;
         }
         self.a.timer[i] = 0;
-        self.live.damage.remove(&(li as u32));
-        self.live.set_tile(li, tile::HARVESTED);
+        self.live.harvest_tile(li);
         self.a.cargo[i] = self.a.cargo[i].saturating_add(self.p.robot_harvest_yield);
         self.noise.push(Noise { x: self.a.goal_x[i], y: self.a.goal_y[i], r: self.p.hammer_noise * 0.8, kind: NoiseKind::Bash });
         let (x, y) = (self.a.x[i], self.a.y[i]);
@@ -3740,20 +5425,30 @@ impl Ctx<'_> {
         let cp = self.a.partner[i];
         let held = cp != NO_AGENT
             && (cp as usize) < self.a.len()
-            && self.a.kind[cp as usize] == ALIEN
             && self.a.flags[cp as usize] & (flag::DEAD | flag::EXITED) == 0
-            && matches!(self.a.behavior[cp as usize], state::A_CARRY | state::A_DELIVER)
-            && self.a.partner[cp as usize] == i as u32;
+            && self.a.partner[cp as usize] == i as u32
+            && ((self.a.kind[cp as usize] == ALIEN
+                && matches!(self.a.behavior[cp as usize], state::A_CARRY | state::A_DELIVER))
+                || (self.a.kind[cp as usize] == TENTACLE
+                    && matches!(self.a.behavior[cp as usize], state::T_SWEEP | state::T_DRAG)));
         if !held {
             self.a.partner[i] = NO_AGENT;
-            self.a.behavior[i] = if self.a.kind[i] == CULTIST { state::C_PATROL } else { state::H_ALERT };
+            self.a.behavior[i] = match self.a.kind[i] {
+                ZOMBIE => state::Z_WANDER,
+                CULTIST => state::C_PATROL,
+                ALIEN => state::A_LURK,
+                ROBOT => state::R_SCOUT,
+                ARMY => state::M_PATROL,
+                MYCELIUM => state::S_SHAMBLE,
+                _ => state::H_ALERT,
+            };
             self.a.state_t[i] = 90;
         }
     }
 
     // ------------------------------------------------------------ Phase 2: Cults (bounded zero-alloc GOAP + FSM + Stealth)
 
-    const CULT_THREAT_MASK: u8 = faction::bit(faction::ZOMBIE)
+    const CULT_THREAT_MASK: u32 = faction::bit(faction::ZOMBIE)
         | faction::bit(faction::ALIEN)
         | faction::bit(faction::ROBOT)
         | faction::bit(faction::ARMY);
@@ -3793,6 +5488,9 @@ impl Ctx<'_> {
             let mut score = -ang.abs() * 0.4;
             if self.tile_is_open_road(nx, ny) { score -= 1.2; }
             if self.near_wall_cover(nx, ny) { score += 1.0; }
+            if let Some((tx, ty)) = away_from {
+                if !self.live.los(nx, ny, tx, ty) { score += 1.6; }
+            }
             // Bias slightly toward panicked civilians to crowd-shield.
             let mut civs = 0usize;
             self.live.grid.for_within(nx, ny, 6.0, |k| {
@@ -3843,36 +5541,38 @@ impl Ctx<'_> {
             self.a.ability[i] = self.p.cult_replan_ticks;
             return;
         }
-        // Look for a convertible Civilian not already captured by an Alien (only while the
+        // Look for a convertible Civilian not already captured by an Alien (when its conversion cooldown is ready and the
         // congregation is below its cap).
-        let victim = if !self.cult_room { None } else {
-            let a = &*self.a;
-            let (x, y) = (a.x[i], a.y[i]);
-            let sense = if self.weather == Weather::Fog { SENSE * self.p.fog_sense_mult } else { SENSE };
-            let mut best = usize::MAX;
-            let mut bd = sense * sense;
-            let mut seen = 0;
-            self.live.grid.for_within(x, y, sense, |j| {
-                let j = j as usize;
-                seen += 1;
-                if j != i
-                    && matches!(a.kind[j], HUMAN | INFECTED)
-                    && a.flags[j] & (flag::DEAD | flag::EXITED) == 0
-                    && a.behavior[j] != state::H_CAPTURED
-                {
-                    let d2 = (a.x[j] - x).powi(2) + (a.y[j] - y).powi(2);
-                    if d2 < bd { bd = d2; best = j; }
-                }
-                seen < SENSE_BUDGET
-            });
-            (best != usize::MAX && self.live.los(x, y, a.x[best], a.y[best])).then_some(best)
-        };
-        if let Some(v) = victim {
-            self.a.cargo[i] = 1; // ConvertTarget
-            self.a.partner[i] = v as u32;
-            self.a.behavior[i] = state::C_APPROACH;
-            self.a.ability[i] = self.p.cult_replan_ticks;
-            return;
+        if self.a.cool[i] == 0 && self.cult_room {
+            let victim = {
+                let a = &*self.a;
+                let (x, y) = (a.x[i], a.y[i]);
+                let sense = if self.weather == Weather::Fog { SENSE * self.p.fog_sense_mult } else { SENSE };
+                let mut best = usize::MAX;
+                let mut bd = sense * sense;
+                let mut seen = 0;
+                self.live.grid.for_within(x, y, sense, |j| {
+                    let j = j as usize;
+                    seen += 1;
+                    if j != i
+                        && matches!(a.kind[j], HUMAN | INFECTED)
+                        && a.flags[j] & (flag::DEAD | flag::EXITED) == 0
+                        && a.behavior[j] != state::H_CAPTURED
+                    {
+                        let d2 = (a.x[j] - x).powi(2) + (a.y[j] - y).powi(2);
+                        if d2 < bd { bd = d2; best = j; }
+                    }
+                    seen < SENSE_BUDGET
+                });
+                (best != usize::MAX && self.live.los(x, y, a.x[best], a.y[best])).then_some(best)
+            };
+            if let Some(v) = victim {
+                self.a.cargo[i] = 1; // ConvertTarget
+                self.a.partner[i] = v as u32;
+                self.a.behavior[i] = state::C_APPROACH;
+                self.a.ability[i] = self.p.cult_replan_ticks;
+                return;
+            }
         }
         if self.live.shrines.len() < self.p.max_shrines
             && allies + 1 >= self.p.cult_shrine_threshold
@@ -3903,10 +5603,8 @@ impl Ctx<'_> {
         } else {
             self.a.heading[i] += (self.rng.f32() - 0.5) * 0.45;
         }
-        // Avoid lingering in open avenues when armed units are nearby.
-        if self.tile_is_open_road(self.a.x[i], self.a.y[i])
-            && self.nearest_mask(i, faction::bit(faction::ARMY) | faction::bit(faction::ROBOT), u8::MAX).is_some()
-        {
+        // Avoid lingering in open avenues; gently prefer wall cover/alleys even when calm.
+        if self.tile_is_open_road(self.a.x[i], self.a.y[i]) {
             self.a.heading[i] = self.steer_cult_cover(i, None);
         }
         self.mv(i, self.p.cult_speed, step, false, None);
@@ -4008,6 +5706,8 @@ impl Ctx<'_> {
         self.a.disguise[t] = grace;
         self.a.exposure[t] = 0;
         self.a.flash[t] = 8;
+        self.a.cool[i] = 75;
+        self.a.cool[t] = 75;
         self.a.partner[i] = NO_AGENT;
         if self.cultist_crowd_shield(i) >= 1 {
             self.a.disguise[i] = grace;
@@ -4120,11 +5820,12 @@ impl Ctx<'_> {
         self.a.variant[i] == variant::ARMY_VEHICLE && self.a.chassis[i] != u16::MAX
     }
 
-    /// Shared large-entity chassis movement: turn inertia, road bias, multi-cell footprint
-    /// collision, and ramming/crush against hostile agents (pushing civilians aside harmlessly).
+    /// Reusable large-entity chassis movement: turn inertia, momentum, road vs. off-road
+    /// speed, road bias, multi-cell footprint collision, and faction-agnostic ramming/crush
+    /// (nudging non-hostile agents clear harmlessly).
     fn mv_chassis(&mut self, i: usize, desired_h: f32, speed: f32, step: f32) {
         let ci = self.a.chassis[i] as usize;
-        let Some(ch) = self.live.chassis.get(ci).copied() else { return; };
+        let Some(mut ch) = self.live.chassis.get(ci).copied() else { return; };
         let (x, y) = (self.a.x[i], self.a.y[i]);
         // Pick best heading among desired and ±0.45 with road bias.
         let mut target_h = desired_h;
@@ -4134,7 +5835,7 @@ impl Ctx<'_> {
             let (px, py) = (x + h.cos() * 6.0, y + h.sin() * 6.0);
             if !self.live.chassis_free(px, py, ch.half_extent) { continue; }
             let li = self.live.local_tile(px, py);
-            let road_bonus = if matches!(self.live.tiles[li], tile::ROAD | tile::DASH_H | tile::DASH_V | tile::OUTPOST | tile::PARKING) {
+            let road_bonus = if (self.live.tile_flags[li] & tile_flag::ROAD) != 0 {
                 1.0
             } else {
                 0.0
@@ -4152,7 +5853,16 @@ impl Ctx<'_> {
         let max_turn = ch.turn_rate * step;
         self.a.heading[i] += diff.clamp(-max_turn, max_turn);
         let h = self.a.heading[i];
-        let (dx, dy) = (h.cos() * speed * step, h.sin() * speed * step);
+
+        // Road vs. off-road speed cap and momentum.
+        let cur_li = self.live.local_tile(x, y);
+        let on_road = (self.live.tile_flags[cur_li] & tile_flag::ROAD) != 0;
+        let surface_cap = if on_road { ch.road_speed } else { ch.offroad_speed };
+        let target_v = speed.min(surface_cap);
+        let dv = (target_v - ch.speed).clamp(-ch.accel * step, ch.accel * step);
+        ch.speed = (ch.speed + dv).clamp(0.0, surface_cap);
+
+        let (dx, dy) = (h.cos() * ch.speed * step, h.sin() * ch.speed * step);
         let (nx, ny) = (x + dx, y + dy);
         if self.live.chassis_free(nx, ny, ch.half_extent) {
             self.a.x[i] = nx;
@@ -4161,68 +5871,129 @@ impl Ctx<'_> {
         } else if self.live.chassis_free(nx, y, ch.half_extent) {
             self.a.x[i] = nx;
             self.a.flags[i] |= flag::MOVING;
+            ch.speed *= 0.65;
         } else if self.live.chassis_free(x, ny, ch.half_extent) {
             self.a.y[i] = ny;
             self.a.flags[i] |= flag::MOVING;
+            ch.speed *= 0.65;
         } else {
             self.a.heading[i] += 0.6;
+            ch.speed *= 0.35;
         }
         self.a.facing[i] = facing_from(self.a.facing[i], h.cos(), h.sin());
 
-        // Ram/crush hostiles in front/under footprint; nudge civilians clear.
-        if ch.ram_cool == 0 {
+        // Ram/crush hostiles in front/under footprint; nudge non-hostiles clear.
+        if ch.ram_cool == 0 && ch.speed >= ch.offroad_speed * 0.4 {
             let (vx, vy) = (self.a.x[i], self.a.y[i]);
-            let r = ch.half_extent + 2.0;
+            let r = ch.radius + 1.5;
             let r2 = r * r;
-            let hostile_mask = faction::hostile_mask(faction::ARMY);
+            let my_faction = faction::of_kind(self.a.kind[i]);
+            let hostile_mask = self.p.hostile_mask(my_faction);
+            let ram_dmg = ((ch.mass * ch.speed).ceil() as u16).max(2);
             let mut rammed = false;
             let mut victims: [usize; 4] = [usize::MAX; 4];
             let mut vc = 0usize;
+            let mut nudges: [(usize, f32, f32); 4] = [(usize::MAX, 0.0, 0.0); 4];
+            let mut nc = 0usize;
             self.live.grid.for_within(vx, vy, r, |j| {
                 let j = j as usize;
                 if j != i && j < self.a.len() && self.a.flags[j] & (flag::DEAD | flag::EXITED) == 0 {
-                    let d2 = (self.a.x[j] - vx).powi(2) + (self.a.y[j] - vy).powi(2);
+                    let rx = self.a.x[j] - vx;
+                    let ry = self.a.y[j] - vy;
+                    let d2 = rx * rx + ry * ry;
                     if d2 <= r2 {
                         let f = faction::of_kind(self.a.kind[j]);
-                        if (hostile_mask & faction::bit(f)) != 0 && vc < 4 {
-                            // Respect disguise grace even for ramming checks.
-                            if self.can_acquire_target(i, j, d2) {
+                        if (hostile_mask & faction::bit(f)) != 0 {
+                            if vc < 4 && self.can_acquire_target(i, j, d2) {
                                 victims[vc] = j;
                                 vc += 1;
                             }
+                        } else if nc < 4 && d2 > 1e-4 {
+                            let inv = 1.5 / d2.sqrt();
+                            nudges[nc] = (j, rx * inv, ry * inv);
+                            nc += 1;
                         }
                     }
                 }
-                vc < 4
+                vc < 4 || nc < 4
             });
+            for &(j, nx, ny) in &nudges[..nc] {
+                let (px, py) = (self.a.x[j] + nx, self.a.y[j] + ny);
+                if self.live.free(px, py) {
+                    self.a.x[j] = px;
+                    self.a.y[j] = py;
+                }
+            }
             for &j in &victims[..vc] {
-                self.damage_agent(j, 3, true);
+                self.damage_agent(j, ram_dmg, true);
                 rammed = true;
             }
             if rammed {
-                if let Some(cm) = self.live.chassis.get_mut(ci) {
-                    cm.ram_cool = 12;
-                }
+                ch.ram_cool = 12;
             }
+        }
+        if let Some(cm) = self.live.chassis.get_mut(ci) {
+            cm.speed = ch.speed;
+            cm.ram_cool = ch.ram_cool;
         }
     }
 
-    fn army_shoot(&mut self, w: u32, j: usize) {
+    #[inline]
+    fn count_hostiles_near(&self, i: usize, r: f32) -> usize {
+        let a = &*self.a;
+        let (x, y) = (a.x[i], a.y[i]);
+        let r2 = r * r;
+        let mask = self.p.hostile_mask(faction::of_kind(a.kind[i]));
+        let vk = a.kind[i];
+        let check_stealth = vk == ARMY || vk == ROBOT || (vk == HUMAN && a.flags[i] & flag::ARMED != 0);
+        let mut count = 0usize;
+        self.live.grid.for_within(x, y, r, |j| {
+            let j = j as usize;
+            if j != i
+                && j < a.len()
+                && (mask & faction::bit(faction::of_kind(a.kind[j]))) != 0
+                && a.flags[j] & (flag::DEAD | flag::EXITED) == 0
+            {
+                let d2 = (a.x[j] - x).powi(2) + (a.y[j] - y).powi(2);
+                if d2 <= r2 && (!check_stealth || self.can_acquire_target(i, j, d2)) {
+                    count += 1;
+                }
+            }
+            count < 3
+        });
+        count
+    }
+
+    fn army_shoot(&mut self, w: u32, j: usize, suppress: bool) {
         let (i, _, full) = unpack(w);
         if self.a.ammo[i] == 0 || self.a.cool[i] > 0 { return; }
         let is_veh = self.is_vehicle(i);
         self.a.ammo[i] -= 1;
-        self.a.cool[i] = if is_veh { 18 } else { 28 };
+        self.a.cool[i] = match (is_veh, suppress) {
+            (true, true) => 12,
+            (true, false) => 18,
+            (false, true) => 18,
+            (false, false) => 28,
+        };
+        let noise_mult = if suppress { 1.15 } else { 1.0 };
         self.noise.push(Noise {
             x: self.a.x[i],
             y: self.a.y[i],
-            r: if is_veh { self.p.gun_noise * 1.25 } else { self.p.gun_noise },
+            r: (if is_veh { self.p.gun_noise * 1.25 } else { self.p.gun_noise }) * noise_mult,
             kind: NoiseKind::Gunshot,
         });
         if full {
             self.tracers.push(Tracer { x0: self.a.x[i], y0: self.a.y[i], x1: self.a.x[j], y1: self.a.y[j], t: 3 });
         }
-        let hit_p = if is_veh { 0.65 } else { 0.45 };
+        if suppress {
+            self.a.hit[j] = self.a.hit[j].max(6);
+        }
+        let hit_p = match (is_veh, suppress) {
+            (true, true) => 0.45,
+            (true, false) => 0.65,
+            (false, true) => 0.30,
+            (false, false) => 0.45,
+        };
         if self.rng.f32() < hit_p {
             let dmg = if is_veh { 3 } else { 1 };
             if self.a.variant[j] == variant::BRUTE && self.a.kind[j] == ZOMBIE && self.a.ammo[j] > dmg as u8 {
@@ -4261,8 +6032,13 @@ impl Ctx<'_> {
         }
         let (x, y) = (self.a.x[i], self.a.y[i]);
         let mut h = self.a.heading[i] + (self.rng.f32() - 0.5) * 0.25;
-        if let Some((oidx, d2)) = self.nearest_outpost(x, y) {
-            if d2 > 140.0 * 140.0 {
+        if self.live.danger_near(x, y) && self.live.danger_at(x, y) >= self.p.danger_alert {
+            let (gx, gy) = self.live.danger_grad(x, y);
+            if gx * gx + gy * gy > 1e-4 {
+                h = gy.atan2(gx);
+            }
+        } else if let Some((oidx, d2)) = self.nearest_outpost(x, y) {
+            if d2 > 180.0 * 180.0 {
                 let op = &self.live.outposts[oidx];
                 h = (op.y - y).atan2(op.x - x);
             }
@@ -4287,18 +6063,60 @@ impl Ctx<'_> {
             return;
         };
         let (dx, dy) = (self.a.x[j] - self.a.x[i], self.a.y[j] - self.a.y[i]);
-        let range = if self.is_vehicle(i) { self.p.vehicle_shoot_range } else { self.p.army_shoot_range };
+        let is_veh = self.is_vehicle(i);
+        let range = if is_veh { self.p.vehicle_shoot_range } else { self.p.army_shoot_range };
         if d2 <= range * range {
-            self.a.behavior[i] = state::M_SUPPRESS;
-            return self.m_suppress(w);
+            if is_veh {
+                let has_cargo = self.live.chassis.get(self.a.chassis[i] as usize).map_or(false, |ch| ch.cargo > 0);
+                if has_cargo {
+                    self.a.behavior[i] = state::M_DEPLOY;
+                    self.a.state_t[i] = 18;
+                    return self.m_deploy(w);
+                }
+            }
+            self.a.behavior[i] = state::M_ENGAGE;
+            return self.m_engage(w);
         }
         let h = dy.atan2(dx);
-        if self.is_vehicle(i) {
+        if is_veh {
             self.mv_chassis(i, h, self.p.vehicle_speed, step);
         } else {
             self.a.heading[i] = h;
             self.mv(i, self.p.army_speed * 1.15, step, true, Some((dx, dy)));
         }
+    }
+
+    fn m_engage(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        if self.army_needs_rtb(i) {
+            self.a.behavior[i] = state::M_RTB;
+            return self.m_rtb(w);
+        }
+        let Some((j, d2)) = self.nearest_hostile(i) else {
+            self.a.behavior[i] = state::M_REGROUP;
+            self.a.state_t[i] = 45;
+            return;
+        };
+        let is_veh = self.is_vehicle(i);
+        let range = if is_veh { self.p.vehicle_shoot_range } else { self.p.army_shoot_range };
+        if d2 > (range * 1.2).powi(2) {
+            self.a.behavior[i] = state::M_ADVANCE;
+            return;
+        }
+        if is_veh {
+            let has_cargo = self.live.chassis.get(self.a.chassis[i] as usize).map_or(false, |ch| ch.cargo > 0);
+            if has_cargo && d2 <= range * range {
+                self.a.behavior[i] = state::M_DEPLOY;
+                self.a.state_t[i] = 18;
+                return self.m_deploy(w);
+            }
+        }
+        if self.count_hostiles_near(i, range) >= 2 {
+            self.a.behavior[i] = state::M_SUPPRESS;
+            return self.m_suppress(w);
+        }
+        self.army_shoot(w, j, false);
+        let _ = step;
     }
 
     fn m_suppress(&mut self, w: u32) {
@@ -4318,19 +6136,45 @@ impl Ctx<'_> {
             self.a.behavior[i] = state::M_ADVANCE;
             return;
         }
-        self.army_shoot(w, j);
-        // Vehicles with embarked infantry deploy them when suppressing.
+        if self.count_hostiles_near(i, range) < 2 {
+            self.a.behavior[i] = state::M_ENGAGE;
+            return;
+        }
+        self.army_shoot(w, j, true);
+        let _ = step;
+    }
+
+    fn m_deploy(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        if self.army_needs_rtb(i) {
+            self.a.behavior[i] = state::M_RTB;
+            return self.m_rtb(w);
+        }
+        let is_veh = self.is_vehicle(i);
+        let done = self.tick_timer(i, step);
         if is_veh {
             let ci = self.a.chassis[i] as usize;
+            let mut cargo_left = 0u8;
+            let mut deployed = false;
             if let Some(ch) = self.live.chassis.get_mut(ci) {
-                if ch.cargo > 0 && self.rng.below(120) == 0 {
+                ch.speed *= 0.5;
+                if ch.cargo > 0 && (done || self.a.state_t[i] % 6 == 0) {
                     ch.cargo -= 1;
-                    let (dx, dy) = (self.a.x[i] - self.a.heading[i].cos() * 4.0, self.a.y[i] - self.a.heading[i].sin() * 4.0);
-                    self.deploys.push((dx, dy, self.a.home[i]));
+                    deployed = true;
                 }
+                cargo_left = ch.cargo;
             }
+            if deployed {
+                let h = self.a.heading[i];
+                let (dx, dy) = (self.a.x[i] - h.cos() * 4.0, self.a.y[i] - h.sin() * 4.0);
+                self.deploys.push((dx, dy, self.a.home[i]));
+            }
+            if cargo_left == 0 || done {
+                self.a.behavior[i] = if self.nearest_hostile(i).is_some() { state::M_ENGAGE } else { state::M_PATROL };
+            }
+        } else if done {
+            self.a.behavior[i] = state::M_ENGAGE;
         }
-        let _ = step;
     }
 
     fn m_regroup(&mut self, w: u32) {
@@ -4387,6 +6231,1642 @@ impl Ctx<'_> {
             self.mv(i, self.p.army_speed, step, false, None);
         }
     }
+
+    // ------------------------------------------------------------ Phase 2: Tentacles (fixed-size sewer chain FSM)
+
+    #[inline]
+    fn tentacle_chain_idx(&self, i: usize) -> Option<usize> {
+        let h = self.a.home[i];
+        (h > 0 && (h as usize - 1) < self.live.tentacles.len()).then_some(h as usize - 1)
+    }
+
+    fn tentacle_sync_chain(&mut self, i: usize, extend: f32, angle: f32, taut: bool) -> (f32, f32) {
+        let Some(ci) = self.tentacle_chain_idx(i) else { return (self.a.x[i], self.a.y[i]); };
+        let reach = self.p.tentacle_reach;
+        let phase = (self.tick as f32) * 0.14 + self.a.phase[i] as f32 * 0.1;
+        let ch = &mut self.live.tentacles[ci];
+        ch.extend = extend.clamp(0.0, 1.0);
+        ch.sweep_angle = angle;
+        ch.update_chain(reach, phase, taut);
+        ch.tip()
+    }
+
+    fn tentacle_release_partner(&mut self, i: usize) {
+        let p = self.a.partner[i];
+        if p != NO_AGENT && (p as usize) < self.a.len() && self.a.partner[p as usize] == i as u32 {
+            self.a.partner[p as usize] = NO_AGENT;
+            if self.a.behavior[p as usize] == state::H_CAPTURED {
+                self.a.behavior[p as usize] = match self.a.kind[p as usize] {
+                    ZOMBIE => state::Z_WANDER,
+                    CULTIST => state::C_PATROL,
+                    ALIEN => state::A_LURK,
+                    ROBOT => state::R_SCOUT,
+                    ARMY => state::M_PATROL,
+                    MYCELIUM => state::S_SHAMBLE,
+                    _ => state::H_ALERT,
+                };
+                self.a.state_t[p as usize] = 60;
+            }
+        }
+        self.a.partner[i] = NO_AGENT;
+    }
+
+    fn t_dormant(&mut self, w: u32) {
+        let (i, _, _) = unpack(w);
+        self.tentacle_sync_chain(i, 0.0, self.a.heading[i], false);
+        if self.a.ability[i] > 0 { return; }
+        let (ax, ay) = (self.a.x[i], self.a.y[i]);
+        let r = self.p.tentacle_sense_range;
+        let r2 = r * r;
+        let danger = if self.live.danger_near(ax, ay) { self.live.danger_at(ax, ay) } else { 0.0 };
+        let mut vib_target: Option<(f32, f32)> = None;
+        let mut seen = 0usize;
+        self.live.grid.for_within(ax, ay, r, |j| {
+            let j = j as usize;
+            seen += 1;
+            if j != i
+                && j < self.a.len()
+                && self.a.kind[j] != TENTACLE
+                && self.a.flags[j] & (flag::DEAD | flag::EXITED) == 0
+                && (self.a.x[j] - ax).powi(2) + (self.a.y[j] - ay).powi(2) <= r2
+                && (self.a.flags[j] & flag::MOVING != 0 || danger >= self.p.tentacle_vibration_thresh)
+            {
+                vib_target = Some((self.a.x[j], self.a.y[j]));
+                return false;
+            }
+            seen < 24
+        });
+        if let Some((gx, gy)) = vib_target {
+            self.a.goal_x[i] = gx;
+            self.a.goal_y[i] = gy;
+            self.a.behavior[i] = state::T_SENSE;
+            self.a.state_t[i] = self.p.tentacle_sense_ticks;
+            self.a.heading[i] = (gy - ay).atan2(gx - ax);
+        }
+    }
+
+    fn t_sense(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let (ax, ay) = (self.a.x[i], self.a.y[i]);
+        let ang = (self.a.goal_y[i] - ay).atan2(self.a.goal_x[i] - ax);
+        self.a.heading[i] = ang;
+        self.tentacle_sync_chain(i, 0.08, ang, false);
+        if self.tick_timer(i, step) {
+            self.a.behavior[i] = state::T_ERUPT;
+            self.a.state_t[i] = self.p.tentacle_erupt_ticks;
+            self.a.flash[i] = 4;
+            self.noise.push(Noise { x: ax, y: ay, r: 32.0, kind: NoiseKind::Bash });
+        }
+    }
+
+    fn t_erupt(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let (ax, ay) = (self.a.x[i], self.a.y[i]);
+        let ang = (self.a.goal_y[i] - ay).atan2(self.a.goal_x[i] - ax);
+        let total = self.p.tentacle_erupt_ticks.max(1) as f32;
+        let prog = 1.0 - (self.a.state_t[i] as f32 / total);
+        self.a.heading[i] = ang;
+        self.tentacle_sync_chain(i, prog.clamp(0.1, 1.0), ang, false);
+        if self.tick_timer(i, step) {
+            self.a.behavior[i] = state::T_SWEEP;
+            self.a.state_t[i] = self.p.tentacle_sweep_ticks;
+        }
+    }
+
+    fn t_sweep(&mut self, w: u32) {
+        let (i, step, full) = unpack(w);
+        let (ax, ay) = (self.a.x[i], self.a.y[i]);
+        let mut sweep_dir = 1.0f32;
+        if let Some(ci) = self.tentacle_chain_idx(i) {
+            sweep_dir = self.live.tentacles[ci].sweep_dir;
+        }
+        let ang = self.a.heading[i] + sweep_dir * 0.09 * step;
+        self.a.heading[i] = ang;
+        self.a.facing[i] = facing_from(self.a.facing[i], ang.cos(), ang.sin());
+        let (tip_x, tip_y) = self.tentacle_sync_chain(i, 1.0, ang, false);
+
+        let gr = self.p.tentacle_grapple_range;
+        let gr2 = gr * gr;
+        let mask = self.p.hostile_mask(faction::TENTACLE);
+        let mut victim = usize::MAX;
+        let mut bd = gr2;
+        let mut seen = 0usize;
+        self.live.grid.for_within(tip_x, tip_y, gr, |j| {
+            let j = j as usize;
+            seen += 1;
+            if j != i
+                && j < self.a.len()
+                && (mask & faction::bit(faction::of_kind(self.a.kind[j]))) != 0
+                && self.a.flags[j] & (flag::DEAD | flag::EXITED) == 0
+                && self.a.kind[j] != BLOB
+                && self.a.behavior[j] != state::H_CAPTURED
+                && self.a.chassis[j] == u16::MAX
+            {
+                let d2 = (self.a.x[j] - tip_x).powi(2) + (self.a.y[j] - tip_y).powi(2);
+                if d2 < bd {
+                    bd = d2;
+                    victim = j;
+                }
+            }
+            seen < 16
+        });
+        if victim != usize::MAX {
+            self.a.partner[i] = victim as u32;
+            self.a.partner[victim] = i as u32;
+            self.a.behavior[victim] = state::H_CAPTURED;
+            self.a.heading[i] = (self.a.y[victim] - ay).atan2(self.a.x[victim] - ax);
+            self.a.behavior[i] = state::T_DRAG;
+            self.a.state_t[i] = 90;
+            if full { self.a.flash[i] = 4; }
+            return;
+        }
+        if self.tick_timer(i, step) {
+            if let Some(ci) = self.tentacle_chain_idx(i) {
+                self.live.tentacles[ci].sweep_dir = -sweep_dir;
+            }
+            self.a.behavior[i] = state::T_RETRACT;
+            self.a.state_t[i] = self.p.tentacle_erupt_ticks;
+        }
+    }
+
+    fn t_drag(&mut self, w: u32) {
+        let (i, step, full) = unpack(w);
+        let p = self.a.partner[i];
+        let valid = p != NO_AGENT
+            && (p as usize) < self.a.len()
+            && self.a.flags[p as usize] & (flag::DEAD | flag::EXITED) == 0
+            && self.a.partner[p as usize] == i as u32;
+        if !valid {
+            self.a.partner[i] = NO_AGENT;
+            self.a.behavior[i] = state::T_RETRACT;
+            self.a.state_t[i] = self.p.tentacle_erupt_ticks;
+            return;
+        }
+        let v = p as usize;
+        let (ax, ay) = (self.a.x[i], self.a.y[i]);
+        let Some(ci) = self.tentacle_chain_idx(i) else {
+            self.tentacle_release_partner(i);
+            self.a.behavior[i] = state::T_RETRACT;
+            self.a.state_t[i] = self.p.tentacle_erupt_ticks;
+            return;
+        };
+        let next_ext = (self.live.tentacles[ci].extend - 0.045 * step).max(0.0);
+        let ang = (self.a.y[v] - ay).atan2(self.a.x[v] - ax);
+        self.a.heading[i] = ang;
+        let (tip_x, tip_y) = self.tentacle_sync_chain(i, next_ext, ang, true);
+        self.a.x[v] = tip_x;
+        self.a.y[v] = tip_y;
+        self.a.behavior[v] = state::H_CAPTURED;
+        if next_ext <= 0.12 {
+            self.tentacle_release_partner(i);
+            self.damage_agent(v, 99, full);
+            self.a.behavior[i] = state::T_RETRACT;
+            self.a.state_t[i] = self.p.tentacle_erupt_ticks;
+            if full { self.live.splat(self.rng, ax, ay, 3.5); }
+            return;
+        }
+        if self.tick_timer(i, step) {
+            self.tentacle_release_partner(i);
+            self.a.behavior[i] = state::T_RETRACT;
+            self.a.state_t[i] = self.p.tentacle_erupt_ticks;
+        }
+    }
+
+    fn t_retract(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let total = self.p.tentacle_erupt_ticks.max(1) as f32;
+        let prog = (self.a.state_t[i] as f32 / total).clamp(0.0, 1.0);
+        self.tentacle_sync_chain(i, prog, self.a.heading[i], false);
+        if self.tick_timer(i, step) {
+            self.tentacle_sync_chain(i, 0.0, self.a.heading[i], false);
+            self.a.behavior[i] = state::T_DORMANT;
+            self.a.ability[i] = self.p.tentacle_cooldown;
+        }
+    }
+
+    // ------------------------------------------------------------ Phase 2: Blob Monster (chassis ooze/engulf/digest/split FSM)
+
+    fn b_ooze(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let ci = self.a.chassis[i] as usize;
+        if ci >= self.live.chassis.len() || !self.live.chassis[ci].alive {
+            self.a.flags[i] |= flag::DEAD;
+            return;
+        }
+        let mass = self.live.chassis[ci].mass;
+        let radius = self.live.chassis[ci].radius;
+        if mass >= self.p.blob_split_mass {
+            self.a.behavior[i] = state::B_SPLIT;
+            return self.b_split(w);
+        }
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        let r_eng = radius + 2.5;
+        let r_eng2 = r_eng * r_eng;
+        let mask = self.p.hostile_mask(faction::BLOB);
+        let mut prey = false;
+        let mut seen = 0usize;
+        self.live.grid.for_within(x, y, r_eng, |j| {
+            let j = j as usize;
+            seen += 1;
+            if j != i
+                && j < self.a.len()
+                && (mask & faction::bit(faction::of_kind(self.a.kind[j]))) != 0
+                && self.a.flags[j] & (flag::DEAD | flag::EXITED) == 0
+                && (self.a.x[j] - x).powi(2) + (self.a.y[j] - y).powi(2) <= r_eng2
+            {
+                prey = true;
+                return false;
+            }
+            seen < 16
+        });
+        if prey {
+            self.a.behavior[i] = state::B_ENGULF;
+            self.a.state_t[i] = self.p.blob_engulf_ticks;
+            return self.b_engulf(w);
+        }
+
+        // Ooze toward the highest-density coarse grid cell in a 5×5 neighborhood.
+        let g = &self.live.grid;
+        let (cx, cy) = g.cell_xy(x, y);
+        let x0 = cx.saturating_sub(2);
+        let y0 = cy.saturating_sub(2);
+        let x1 = (cx + 2).min(g.cw - 1);
+        let y1 = (cy + 2).min(g.ch - 1);
+        let mut best_count = 1usize;
+        let mut target_h = self.a.heading[i] + (self.rng.f32() - 0.5) * 0.12;
+        for gy in y0..=y1 {
+            for gx in x0..=x1 {
+                if gx == cx && gy == cy { continue; }
+                let cnt = g.count(gy * g.cw + gx);
+                if cnt > best_count {
+                    best_count = cnt;
+                    let tx = g.ox + (gx as f32 + 0.5) * g.cell;
+                    let ty = g.oy + (gy as f32 + 0.5) * g.cell;
+                    target_h = (ty - y).atan2(tx - x);
+                }
+            }
+        }
+        self.mv_chassis(i, target_h, self.p.blob_speed, step);
+    }
+
+    fn b_engulf(&mut self, w: u32) {
+        let (i, step, full) = unpack(w);
+        let ci = self.a.chassis[i] as usize;
+        if ci >= self.live.chassis.len() || !self.live.chassis[ci].alive {
+            self.a.flags[i] |= flag::DEAD;
+            return;
+        }
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        let r = self.live.chassis[ci].radius + 2.5;
+        let r2 = r * r;
+        let mask = self.p.hostile_mask(faction::BLOB);
+        let mut victims = [usize::MAX; 3];
+        let mut vc = 0usize;
+        let mut seen = 0usize;
+        self.live.grid.for_within(x, y, r, |j| {
+            let j = j as usize;
+            seen += 1;
+            if j != i
+                && j < self.a.len()
+                && (mask & faction::bit(faction::of_kind(self.a.kind[j]))) != 0
+                && self.a.flags[j] & (flag::DEAD | flag::EXITED) == 0
+                && (self.a.x[j] - x).powi(2) + (self.a.y[j] - y).powi(2) <= r2
+                && vc < 3
+            {
+                victims[vc] = j;
+                vc += 1;
+            }
+            vc < 3 && seen < 20
+        });
+        for &v in &victims[..vc] {
+            if self.damage_agent(v, 99, full) {
+                let ch = &mut self.live.chassis[ci];
+                ch.cargo = ch.cargo.saturating_add(1).min(ch.max_cargo);
+            }
+        }
+        if self.live.chassis[ci].cargo > 0 || self.tick_timer(i, step) {
+            if self.live.chassis[ci].cargo > 0 {
+                self.a.behavior[i] = state::B_DIGEST;
+                self.a.state_t[i] = self.p.blob_digest_ticks;
+            } else {
+                self.a.behavior[i] = state::B_OOZE;
+            }
+        }
+    }
+
+    fn b_digest(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let ci = self.a.chassis[i] as usize;
+        if ci >= self.live.chassis.len() || !self.live.chassis[ci].alive {
+            self.a.flags[i] |= flag::DEAD;
+            return;
+        }
+        if self.tick_timer(i, step) {
+            let split_ready = {
+                let ch = &mut self.live.chassis[ci];
+                let gain = ch.cargo as f32 * self.p.blob_mass_per_kill;
+                ch.cargo = 0;
+                ch.mass += gain;
+                let updated = blob_chassis_from_mass(ch.mass, self.p.blob_speed);
+                ch.radius = updated.radius;
+                ch.half_extent = updated.half_extent;
+                ch.sprite_scale = updated.sprite_scale;
+                ch.max_hp = updated.max_hp;
+                ch.hp = updated.max_hp.min(ch.hp.saturating_add((gain * 2.0) as u16));
+                ch.mass >= self.p.blob_split_mass
+            };
+            if split_ready {
+                self.a.behavior[i] = state::B_SPLIT;
+            } else {
+                self.a.behavior[i] = state::B_OOZE;
+            }
+        }
+    }
+
+    fn b_split(&mut self, w: u32) {
+        let (i, _, full) = unpack(w);
+        let ci = self.a.chassis[i] as usize;
+        if ci >= self.live.chassis.len() || !self.live.chassis[ci].alive {
+            self.a.flags[i] |= flag::DEAD;
+            return;
+        }
+        let blob_cap = self.p.effective_faction_cap(faction::BLOB);
+        if self.faction_pop[faction::BLOB as usize] + self.blob_splits.len() >= blob_cap {
+            self.a.behavior[i] = state::B_OOZE;
+            return;
+        }
+        let child_mass = {
+            let ch = &mut self.live.chassis[ci];
+            let half = (ch.mass * 0.5).max(self.p.blob_init_mass * 0.75);
+            ch.mass = half;
+            let updated = blob_chassis_from_mass(half, self.p.blob_speed);
+            ch.radius = updated.radius;
+            ch.half_extent = updated.half_extent;
+            ch.sprite_scale = updated.sprite_scale;
+            ch.max_hp = updated.max_hp;
+            ch.hp = updated.hp;
+            half
+        };
+        let ang = self.rng.angle();
+        let off = 4.0;
+        self.blob_splits.push((self.a.x[i] + ang.cos() * off, self.a.y[i] + ang.sin() * off, child_mass));
+        if full { self.a.flash[i] = 6; }
+        self.a.behavior[i] = state::B_OOZE;
+    }
+
+    // ------------------------------------------------------------ Phase 2: Mycelium Spore-Walkers
+
+    fn s_shamble(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        if let Some((j, d2)) = self.nearest_hostile(i) {
+            self.a.goal_x[i] = self.a.x[j];
+            self.a.goal_y[i] = self.a.y[j];
+            let h = (self.a.y[j] - self.a.y[i]).atan2(self.a.x[j] - self.a.x[i]);
+            self.a.heading[i] = h;
+            let ar = self.p.spore_attack_range;
+            if d2 <= ar * ar {
+                self.a.behavior[i] = state::S_INFECT;
+                self.a.state_t[i] = 15;
+                return self.s_infect(w);
+            }
+            self.mv(i, self.p.spore_speed * 1.15, step, false, Some((self.a.x[j] - self.a.x[i], self.a.y[j] - self.a.y[i])));
+            return;
+        }
+        // Periodically bloom a fungal patch beneath itself.
+        if self.a.ability[i] == 0 {
+            let li = self.live.local_tile(self.a.x[i], self.a.y[i]);
+            if self.live.tiles[li] != tile::MYCELIUM && self.live.mycelium_tiles < self.p.max_mycelium_tiles {
+                self.a.behavior[i] = state::S_BLOOM;
+                self.a.state_t[i] = 20;
+                return;
+            }
+        }
+        self.a.heading[i] += (self.rng.f32() - 0.5) * 0.25;
+        self.mv(i, self.p.spore_speed, step, false, None);
+    }
+
+    fn s_infect(&mut self, w: u32) {
+        let (i, step, full) = unpack(w);
+        if let Some((j, d2)) = self.nearest_hostile(i) {
+            let ar = self.p.spore_attack_range;
+            if d2 <= ar * ar && self.a.cool[i] == 0 {
+                self.a.cool[i] = 25;
+                let li = self.live.local_tile(self.a.x[j], self.a.y[j]);
+                if self.live.tiles[li] != tile::MYCELIUM && self.live.walk[li] != 0 && self.live.tile_flags[li] & tile_flag::PROTECTED == 0 {
+                    self.live.set_tile(li, tile::MYCELIUM);
+                    self.live.mycelium_tiles += 1;
+                }
+                self.damage_agent(j, 1, full);
+            }
+        }
+        if self.tick_timer(i, step) {
+            self.a.behavior[i] = state::S_SHAMBLE;
+        }
+    }
+
+    fn s_bloom(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        if self.tick_timer(i, step) {
+            let (x, y) = (self.a.x[i], self.a.y[i]);
+            let li = self.live.local_tile(x, y);
+            if self.live.walk[li] != 0
+                && self.live.tiles[li] != tile::MYCELIUM
+                && self.live.tile_flags[li] & tile_flag::PROTECTED == 0
+                && self.live.mycelium_tiles < self.p.max_mycelium_tiles
+            {
+                self.live.set_tile(li, tile::MYCELIUM);
+                self.live.mycelium_tiles += 1;
+            }
+            let (ox, oy) = (self.live.ox as f32 * TILE, self.live.oy as f32 * TILE);
+            let dw = self.live.dw;
+            let cx = (((x - ox) / DANGER_CELL) as i32).clamp(0, dw as i32 - 1) as usize;
+            let cy = (((y - oy) / DANGER_CELL) as i32).clamp(0, dw as i32 - 1) as usize;
+            self.live.mycelium_coarse[cy * dw + cx] = (self.live.mycelium_coarse[cy * dw + cx] + 0.35).min(1.0);
+            self.a.ability[i] = 180;
+            self.a.behavior[i] = state::S_SHAMBLE;
+        }
+    }
+
+    // -------------------------------------------------------- Hazmat / Fire Crew (GOAP + FSM)
+
+    /// Fixed-priority zero-alloc GOAP planner for Hazmat crews weighing rescue vs. containment.
+    fn hazmat_replan(&mut self, i: usize) {
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        // 1. Retreat if injured or outnumbered by close hostiles.
+        if let Some((hj, d2)) = self.nearest_hostile(i) {
+            let near_cnt = self.count_hostiles_near(i, 8.0);
+            if d2 < 6.0 * 6.0 && (self.a.hit[i] > 0 || near_cnt >= 2) {
+                self.a.goal_x[i] = self.a.x[hj];
+                self.a.goal_y[i] = self.a.y[hj];
+                self.a.behavior[i] = state::HZ_RETREAT;
+                self.a.state_t[i] = 36;
+                self.a.ability[i] = self.p.hazmat_replan_ticks;
+                return;
+            }
+        }
+        // 2. Score nearest fire within hazmat_sense_fire.
+        let (ox, oy) = (self.live.ox as f32 * TILE, self.live.oy as f32 * TILE);
+        let s = self.live.s;
+        let max_f2 = self.p.hazmat_sense_fire * self.p.hazmat_sense_fire;
+        let mut best_fire: Option<(usize, f32, f32, f32)> = None;
+        for (fi, fc) in self.live.fires.iter().enumerate() {
+            let lx = (fc.li as usize % s) as f32;
+            let ly = (fc.li as usize / s) as f32;
+            let fx = ox + (lx + 0.5) * TILE;
+            let fy = oy + (ly + 0.5) * TILE;
+            let d2 = (fx - x).powi(2) + (fy - y).powi(2);
+            if d2 <= max_f2 && best_fire.map_or(true, |b| d2 < b.3) {
+                best_fire = Some((fi, fx, fy, d2));
+            }
+        }
+        // 3. Score nearest threatened/panicked civilian within SENSE.
+        let mut best_civ: Option<(usize, f32)> = None;
+        let a = &*self.a;
+        let mut bd = SENSE * SENSE;
+        let mut seen = 0u32;
+        self.live.grid.for_within(x, y, SENSE, |j| {
+            let j = j as usize;
+            seen += 1;
+            if j != i
+                && j < a.len()
+                && a.kind[j] == HUMAN
+                && a.flags[j] & (flag::DEAD | flag::EXITED) == 0
+                && matches!(a.behavior[j], state::H_FLEE | state::H_AVOID | state::H_ALERT | state::H_GRABBED)
+            {
+                let d2 = (a.x[j] - x).powi(2) + (a.y[j] - y).powi(2);
+                if d2 < bd { bd = d2; best_civ = Some((j, d2)); }
+            }
+            seen < SENSE_BUDGET
+        });
+
+        let rescue_score = best_civ
+            .map(|(_, d2)| self.p.hazmat_rescue_weight * (1.0 - (d2.sqrt() / SENSE).min(1.0) + 0.25))
+            .unwrap_or(0.0);
+        let contain_score = best_fire
+            .map(|(_, _, _, d2)| self.p.hazmat_contain_weight * (1.0 - (d2.sqrt() / self.p.hazmat_sense_fire).min(1.0) + 0.35))
+            .unwrap_or(0.0);
+
+        if rescue_score > contain_score && rescue_score > 0.0 {
+            if let Some((cj, _)) = best_civ {
+                self.a.partner[i] = cj as u32;
+                self.a.behavior[i] = state::HZ_RESCUE;
+                self.a.state_t[i] = 45;
+                self.a.ability[i] = self.p.hazmat_replan_ticks;
+                return;
+            }
+        }
+        if let Some((_, fx, fy, _)) = best_fire {
+            // Alternate between extinguishing fires and erecting a temporary quarantine barrier nearby.
+            if self.a.cool[i] == 0
+                && self.live.quarantines.len() < MAX_QUARANTINES
+                && (self.a.phase[i] & 3) == 0
+            {
+                self.a.goal_x[i] = fx;
+                self.a.goal_y[i] = fy;
+                self.a.behavior[i] = state::HZ_QUARANTINE;
+                self.a.state_t[i] = 40;
+            } else {
+                self.a.goal_x[i] = fx;
+                self.a.goal_y[i] = fy;
+                self.a.behavior[i] = state::HZ_EXTINGUISH;
+                self.a.state_t[i] = 60;
+            }
+            self.a.ability[i] = self.p.hazmat_replan_ticks;
+            return;
+        }
+        // Fallback: if standing near mycelium or elevated danger with barrier budget, quarantine a road tile.
+        if self.a.cool[i] == 0 && self.live.quarantines.len() < MAX_QUARANTINES {
+            let li = self.live.local_tile(x, y);
+            let danger_here = self.live.danger_at(x, y);
+            if self.live.tiles[li] == tile::MYCELIUM || danger_here > 1.5 {
+                self.a.goal_x[i] = x;
+                self.a.goal_y[i] = y;
+                self.a.behavior[i] = state::HZ_QUARANTINE;
+                self.a.state_t[i] = 30;
+                self.a.ability[i] = self.p.hazmat_replan_ticks;
+                return;
+            }
+        }
+        self.a.behavior[i] = state::HZ_PATROL;
+        self.a.ability[i] = self.p.hazmat_replan_ticks;
+    }
+
+    fn hz_patrol(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        if self.a.ability[i] == 0 {
+            self.hazmat_replan(i);
+            if self.a.behavior[i] != state::HZ_PATROL { return; }
+        }
+        self.a.heading[i] += (self.rng.f32() - 0.5) * 0.22;
+        self.mv(i, self.p.hazmat_speed * 0.75, step, false, None);
+    }
+
+    fn hz_extinguish(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        let (gx, gy) = (self.a.goal_x[i], self.a.goal_y[i]);
+        let dx = gx - x;
+        let dy = gy - y;
+        let d2 = dx * dx + dy * dy;
+        if d2 <= 5.5 * 5.5 {
+            let li = self.live.local_tile(gx, gy) as u32;
+            if let Some(pos) = self.live.fires.iter().position(|f| f.li == li) {
+                let fc = self.live.fires.swap_remove(pos);
+                self.live.set_tile(fc.li as usize, fc.prev_tile);
+                self.a.flash[i] = 5;
+                // Reduce local danger after extinguishing the fire.
+                let (ox, oy) = (self.live.ox as f32 * TILE, self.live.oy as f32 * TILE);
+                let dw = self.live.dw;
+                let cx = (((gx - ox) / DANGER_CELL) as i32).clamp(0, dw as i32 - 1) as usize;
+                let cy = (((gy - oy) / DANGER_CELL) as i32).clamp(0, dw as i32 - 1) as usize;
+                self.live.danger[cy * dw + cx] = (self.live.danger[cy * dw + cx] - 2.0).max(0.0);
+            }
+            self.a.behavior[i] = state::HZ_PATROL;
+            self.a.ability[i] = 10;
+            return;
+        }
+        if self.tick_timer(i, step) {
+            self.a.behavior[i] = state::HZ_PATROL;
+            return;
+        }
+        self.a.heading[i] = dy.atan2(dx);
+        self.mv(i, self.p.hazmat_speed, step, false, Some((gx, gy)));
+    }
+
+    fn hz_quarantine(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        let (tx, ty) = ((x * 0.25).floor() as i32, (y * 0.25).floor() as i32);
+        // Place barrier on an adjacent road/walkable tile so Hazmat doesn't trap itself inside.
+        let mut placed = false;
+        if self.live.quarantines.len() < MAX_QUARANTINES {
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let Some(li) = self.live.local_index(tx + dx, ty + dy) else { continue; };
+                let t = self.live.tiles[li];
+                if self.live.walk[li] == 0 || t == tile::QUARANTINE || t == tile::FIRE || t == tile::GATE || t == tile::SEWER {
+                    continue;
+                }
+                if self.live.tile_flags[li] & tile_flag::PROTECTED != 0 { continue; }
+                let is_road = matches!(t, tile::ROAD | tile::DASH_H | tile::DASH_V | tile::SIDEWALK);
+                if !is_road { continue; }
+                let prev = t;
+                // set_tile calls mark_dirty_region -> triggers localized flow-field updates.
+                self.live.set_tile(li, tile::QUARANTINE);
+                self.live.quarantines.push(QuarantineCell {
+                    li: li as u32,
+                    ttl: self.p.quarantine_ttl,
+                    prev_tile: prev,
+                });
+                self.a.cool[i] = 120;
+                self.a.flash[i] = 5;
+                placed = true;
+                break;
+            }
+        }
+        if placed || self.tick_timer(i, step) {
+            self.a.behavior[i] = state::HZ_PATROL;
+            self.a.ability[i] = self.p.hazmat_replan_ticks;
+        }
+    }
+
+    fn hz_rescue(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let p = self.a.partner[i] as usize;
+        if self.a.partner[i] == NO_AGENT
+            || p >= self.a.len()
+            || self.a.flags[p] & (flag::DEAD | flag::EXITED) != 0
+        {
+            self.a.partner[i] = NO_AGENT;
+            self.a.behavior[i] = state::HZ_PATROL;
+            return;
+        }
+        let (px, py) = (self.a.x[p], self.a.y[p]);
+        let (dx, dy) = (px - self.a.x[i], py - self.a.y[i]);
+        let d2 = dx * dx + dy * dy;
+        if d2 <= 5.5 * 5.5 {
+            // Calm the civilian and nudge them toward lower danger.
+            if matches!(self.a.behavior[p], state::H_FLEE | state::H_AVOID | state::H_ALERT) {
+                self.a.behavior[p] = state::H_EVAC;
+                self.a.state_t[p] = 60;
+            }
+            self.a.flash[i] = 3;
+            self.a.partner[i] = NO_AGENT;
+            self.a.behavior[i] = state::HZ_PATROL;
+            self.a.ability[i] = self.p.hazmat_replan_ticks;
+            return;
+        }
+        if self.tick_timer(i, step) {
+            self.a.partner[i] = NO_AGENT;
+            self.a.behavior[i] = state::HZ_PATROL;
+            return;
+        }
+        self.a.heading[i] = dy.atan2(dx);
+        self.mv(i, self.p.hazmat_speed, step, false, Some((px, py)));
+    }
+
+    fn hz_retreat(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let h = self.steer_cult_cover(i, Some((self.a.goal_x[i], self.a.goal_y[i])));
+        self.a.heading[i] = h;
+        self.mv(i, self.p.hazmat_speed * 1.15, step, true, None);
+        if self.tick_timer(i, step) {
+            self.a.behavior[i] = state::HZ_PATROL;
+            self.a.ability[i] = 15;
+        }
+    }
+
+    // -------------------------------------------------------- Scavengers (GOAP + FSM)
+
+    fn nearest_safehouse(&self, x: f32, y: f32) -> Option<(usize, f32)> {
+        let mut best: Option<(usize, f32)> = None;
+        for (idx, sh) in self.live.safehouses.iter().enumerate() {
+            let d2 = (sh.x - x).powi(2) + (sh.y - y).powi(2);
+            if best.map_or(true, |b| d2 < b.1) {
+                best = Some((idx, d2));
+            }
+        }
+        best
+    }
+
+    /// Fixed-priority zero-alloc GOAP planner for Scavengers (stealth/cover loot & hoard).
+    fn scav_replan(&mut self, i: usize) {
+        // Always flee active combat or visible hostiles.
+        if self.a.hit[i] > 0 {
+            if let Some((hj, _)) = self.nearest_hostile(i) {
+                self.a.goal_x[i] = self.a.x[hj];
+                self.a.goal_y[i] = self.a.y[hj];
+            } else {
+                self.a.goal_x[i] = self.a.x[i] - self.a.heading[i].cos() * 8.0;
+                self.a.goal_y[i] = self.a.y[i] - self.a.heading[i].sin() * 8.0;
+            }
+            self.a.behavior[i] = state::SC_FLEE;
+            self.a.state_t[i] = 45;
+            self.a.ability[i] = self.p.scav_replan_ticks;
+            return;
+        }
+        if let Some((hj, _)) = self.nearest_hostile(i) {
+            self.a.goal_x[i] = self.a.x[hj];
+            self.a.goal_y[i] = self.a.y[hj];
+            self.a.behavior[i] = state::SC_FLEE;
+            self.a.state_t[i] = 40;
+            self.a.ability[i] = self.p.scav_replan_ticks;
+            return;
+        }
+        if self.a.cargo[i] >= self.p.scav_carry_cap {
+            self.a.behavior[i] = state::SC_HOARD;
+            self.a.ability[i] = self.p.scav_replan_ticks;
+            return;
+        }
+        let li = self.live.local_tile(self.a.x[i], self.a.y[i]);
+        if self.live.indoor(li) && self.live.tiles[li] != tile::SAFEHOUSE {
+            self.a.behavior[i] = state::SC_LOOT;
+            self.a.state_t[i] = self.p.scav_loot_ticks;
+            self.a.ability[i] = self.p.scav_replan_ticks;
+            return;
+        }
+        self.a.behavior[i] = state::SC_SCOUT;
+        self.a.ability[i] = self.p.scav_replan_ticks;
+    }
+
+    fn sc_scout(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        if self.a.ability[i] == 0 {
+            self.scav_replan(i);
+            if self.a.behavior[i] != state::SC_SCOUT { return; }
+        }
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        let li = self.live.local_tile(x, y);
+        if self.live.indoor(li) && self.live.tiles[li] != tile::SAFEHOUSE {
+            self.a.behavior[i] = state::SC_LOOT;
+            self.a.state_t[i] = self.p.scav_loot_ticks;
+            return;
+        }
+        // Blend shelter flow-field direction (leads to buildings) with cover-hugging heuristic.
+        let sdir = self.live.shelter.dir[li];
+        if sdir != NONE {
+            let (vx, vy) = DIR_VEC[sdir as usize];
+            let base = vy.atan2(vx);
+            self.a.heading[i] = base;
+        }
+        let cover_h = self.steer_cult_cover(i, None);
+        self.a.heading[i] = cover_h;
+        self.mv(i, self.p.scav_speed, step, false, None);
+    }
+
+    fn sc_loot(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        if let Some((hj, _)) = self.nearest_hostile(i) {
+            self.a.goal_x[i] = self.a.x[hj];
+            self.a.goal_y[i] = self.a.y[hj];
+            self.a.behavior[i] = state::SC_FLEE;
+            self.a.state_t[i] = 45;
+            return;
+        }
+        if self.tick_timer(i, step) {
+            self.a.cargo[i] = self.a.cargo[i].saturating_add(2).min(self.p.scav_carry_cap);
+            self.a.flash[i] = 3;
+            if self.a.cargo[i] >= self.p.scav_carry_cap {
+                self.a.behavior[i] = state::SC_HOARD;
+            } else {
+                self.a.behavior[i] = state::SC_SCOUT;
+                self.a.ability[i] = self.p.scav_replan_ticks;
+            }
+        }
+    }
+
+    fn sc_hoard(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        if let Some((hj, _)) = self.nearest_hostile(i) {
+            self.a.goal_x[i] = self.a.x[hj];
+            self.a.goal_y[i] = self.a.y[hj];
+            self.a.behavior[i] = state::SC_FLEE;
+            self.a.state_t[i] = 45;
+            return;
+        }
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        let sh = self.nearest_safehouse(x, y);
+        if sh.is_none() {
+            let li = self.live.local_tile(x, y);
+            if self.live.safehouses.len() < self.p.max_safehouses
+                && self.live.walk[li] != 0
+                && self.live.tile_flags[li] & tile_flag::PROTECTED == 0
+            {
+                let (tx, ty) = ((x * 0.25).floor() as i32, (y * 0.25).floor() as i32);
+                self.live.set_tile(li, tile::SAFEHOUSE);
+                self.live.safehouses.push(Safehouse {
+                    tx,
+                    ty,
+                    x,
+                    y,
+                    stash: self.a.cargo[i] as u16,
+                });
+                self.a.cargo[i] = 0;
+                self.a.flash[i] = 6;
+                self.a.behavior[i] = state::SC_SCOUT;
+                self.a.ability[i] = self.p.scav_replan_ticks;
+                return;
+            }
+        }
+        if let Some((si, d2)) = sh {
+            let (sx, sy) = (self.live.safehouses[si].x, self.live.safehouses[si].y);
+            if d2 <= 6.0 * 6.0 {
+                self.live.safehouses[si].stash = self.live.safehouses[si].stash.saturating_add(self.a.cargo[i] as u16);
+                self.a.cargo[i] = 0;
+                self.a.flash[i] = 5;
+                self.a.behavior[i] = state::SC_SCOUT;
+                self.a.ability[i] = self.p.scav_replan_ticks;
+                return;
+            }
+            self.a.heading[i] = (sy - y).atan2(sx - x);
+            self.mv(i, self.p.scav_speed, step, false, Some((sx, sy)));
+        } else {
+            self.a.behavior[i] = state::SC_SCOUT;
+        }
+    }
+
+    fn sc_flee(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let h = self.steer_cult_cover(i, Some((self.a.goal_x[i], self.a.goal_y[i])));
+        self.a.heading[i] = h;
+        self.mv(i, self.p.scav_flee_speed, step, true, None);
+        if self.tick_timer(i, step) {
+            self.a.behavior[i] = state::SC_SCOUT;
+            self.a.ability[i] = 15;
+        }
+    }
+
+    // -------------------------------------------------------- Riot Police (FSM)
+
+    fn rp_hold(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        let (gx, gy) = (self.a.goal_x[i], self.a.goal_y[i]);
+        if (x - gx).powi(2) + (y - gy).powi(2) > 16.0 * 16.0 {
+            self.a.behavior[i] = state::RP_REFORM;
+            self.a.state_t[i] = 60;
+            return;
+        }
+        // Check for hostiles or dense/panicking crowd pressing the chokepoint.
+        let pr2 = self.p.riot_push_range * self.p.riot_push_range;
+        let my_f = faction::RIOT_POLICE;
+        let mask = self.p.hostile_mask(my_f);
+        let a = &*self.a;
+        let mut trigger = false;
+        let mut seen = 0u32;
+        self.live.grid.for_within(x, y, self.p.riot_push_range, |j| {
+            let j = j as usize;
+            seen += 1;
+            if j != i && j < a.len() && a.flags[j] & (flag::DEAD | flag::EXITED) == 0 {
+                let d2 = (a.x[j] - x).powi(2) + (a.y[j] - y).powi(2);
+                if d2 <= pr2 {
+                    let f = faction::of_kind(a.kind[j]);
+                    if (mask & faction::bit(f)) != 0
+                        || (a.kind[j] == HUMAN && matches!(a.behavior[j], state::H_FLEE | state::H_ALERT))
+                    {
+                        trigger = true;
+                        return false;
+                    }
+                }
+            }
+            seen < SENSE_BUDGET
+        });
+        if trigger {
+            self.a.behavior[i] = state::RP_PUSH;
+            self.a.state_t[i] = 20;
+            return;
+        }
+        let _ = step;
+    }
+
+    fn rp_push(&mut self, w: u32) {
+        let (i, step, full) = unpack(w);
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        let pr = self.p.riot_push_range;
+        let pr2 = pr * pr;
+        let force = self.p.riot_push_force;
+        let mask = self.p.hostile_mask(faction::RIOT_POLICE);
+        let crush_th = self.p.riot_crush_density;
+        let mut pushed = 0u32;
+        let mut first_target: Option<(usize, f32)> = None;
+        let mut targets = [(0usize, 0.0f32, false); 6];
+        let mut tcount = 0usize;
+        {
+            let g = &self.live.grid;
+            let (cx0, cy0) = g.cell_xy(x - pr, y - pr);
+            let (cx1, cy1) = g.cell_xy(x + pr, y + pr);
+            for gy in cy0..=cy1 {
+                for gx in cx0..=cx1 {
+                    if tcount >= 6 { break; }
+                    for &j in g.cell(gx, gy) {
+                        if tcount >= 6 { break; }
+                        let j = j as usize;
+                        if j == i || j >= self.a.len() || self.a.flags[j] & (flag::DEAD | flag::EXITED) != 0 {
+                            continue;
+                        }
+                        let fk = faction::of_kind(self.a.kind[j]);
+                        // Never shove allied Army/Hazmat/Riot Police.
+                        if fk == faction::RIOT_POLICE || fk == faction::ARMY || fk == faction::HAZMAT {
+                            continue;
+                        }
+                        let is_hostile = (mask & faction::bit(fk)) != 0;
+                        let dx = self.a.x[j] - x;
+                        let dy = self.a.y[j] - y;
+                        let d2 = dx * dx + dy * dy;
+                        if d2 > pr2 { continue; }
+                        targets[tcount] = (j, d2, is_hostile);
+                        tcount += 1;
+                    }
+                }
+            }
+        }
+        for &(j, d2, is_hostile) in &targets[..tcount] {
+            let dx = self.a.x[j] - x;
+            let dy = self.a.y[j] - y;
+            let d = d2.sqrt().max(0.1);
+            let (nx, ny) = (dx / d, dy / d);
+            let (mut px, mut py) = (self.a.x[j], self.a.y[j]);
+            self.live.try_move(&mut px, &mut py, nx * force, ny * force);
+            self.a.x[j] = px;
+            self.a.y[j] = py;
+            if !is_hostile && self.a.kind[j] == HUMAN && matches!(self.a.behavior[j], state::H_FLEE | state::H_ALERT) {
+                self.a.behavior[j] = state::H_AVOID;
+                self.a.state_t[j] = 15;
+            }
+            if is_hostile && first_target.is_none() {
+                first_target = Some((j, d2));
+            }
+            // Crush pileup risk: if pushed into a densely packed cell, inflict crush damage.
+            let (tcx, tcy) = self.live.grid.cell_xy(px, py);
+            if self.live.grid.cell(tcx, tcy).len() >= crush_th {
+                self.live.riot_crush_events += 1;
+                self.damage_agent(j, 1, full);
+            }
+            pushed += 1;
+        }
+        // Baton / shield strike on closest hostile.
+        if let Some((tj, d2)) = first_target {
+            if d2 <= 5.5 * 5.5 && self.a.cool[i] == 0 {
+                self.a.cool[i] = 18;
+                self.a.heading[i] = (self.a.y[tj] - y).atan2(self.a.x[tj] - x);
+                self.damage_agent(tj, 1, full);
+            }
+        }
+        if pushed > 0 {
+            self.a.flash[i] = 2;
+        }
+        if self.tick_timer(i, step) || pushed == 0 {
+            self.a.behavior[i] = state::RP_HOLD;
+        }
+    }
+
+    fn rp_reform(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let (gx, gy) = (self.a.goal_x[i], self.a.goal_y[i]);
+        let (dx, dy) = (gx - self.a.x[i], gy - self.a.y[i]);
+        if dx * dx + dy * dy <= 4.0 * 4.0 || self.tick_timer(i, step) {
+            self.a.behavior[i] = state::RP_HOLD;
+            return;
+        }
+        self.a.heading[i] = dy.atan2(dx);
+        self.mv(i, self.p.riot_speed, step, false, Some((gx, gy)));
+    }
+
+    // -------------------------------------------------------- Wild Dogs / Rats (FSM + boids + scent)
+
+    /// Cheap zero-alloc boids steering over up to 12 nearby packmates.
+    fn wildlife_boids(&self, i: usize) -> (f32, f32) {
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        let (mut sep_x, mut sep_y) = (0.0f32, 0.0f32);
+        let (mut ali_x, mut ali_y) = (0.0f32, 0.0f32);
+        let (mut coh_x, mut coh_y) = (0.0f32, 0.0f32);
+        let mut cnt = 0u32;
+        self.live.grid.for_within(x, y, 10.0, |j| {
+            let j = j as usize;
+            if j != i && j < self.a.len() && self.a.kind[j] == WILDLIFE && self.a.flags[j] & (flag::DEAD | flag::EXITED) == 0 {
+                let dx = self.a.x[j] - x;
+                let dy = self.a.y[j] - y;
+                let d2 = dx * dx + dy * dy;
+                if d2 > 0.001 && d2 < 20.0 {
+                    let inv = 1.0 / d2;
+                    sep_x -= dx * inv;
+                    sep_y -= dy * inv;
+                }
+                ali_x += self.a.heading[j].cos();
+                ali_y += self.a.heading[j].sin();
+                coh_x += self.a.x[j];
+                coh_y += self.a.y[j];
+                cnt += 1;
+            }
+            cnt < 12
+        });
+        if cnt == 0 { return (0.0, 0.0); }
+        let inv = 1.0 / cnt as f32;
+        let sx = sep_x * 1.4 + ali_x * inv * 0.4 + (coh_x * inv - x) * 0.08;
+        let sy = sep_y * 1.4 + ali_y * inv * 0.4 + (coh_y * inv - y) * 0.08;
+        (sx, sy)
+    }
+
+    /// O(1) 4-neighbor scent gradient on the coarse scent grid.
+    #[inline]
+    fn sample_scent_grad(&self, x: f32, y: f32) -> (f32, f32, f32) {
+        let w = self.live.dw;
+        let (ox, oy) = (self.live.ox as f32 * TILE, self.live.oy as f32 * TILE);
+        let cx = (((x - ox) / DANGER_CELL) as i32).clamp(1, w as i32 - 2) as usize;
+        let cy = (((y - oy) / DANGER_CELL) as i32).clamp(1, w as i32 - 2) as usize;
+        let c = cy * w + cx;
+        let val = self.live.scent[c];
+        let gx = self.live.scent[c + 1] - self.live.scent[c - 1];
+        let gy = self.live.scent[c + w] - self.live.scent[c - w];
+        (val, gx, gy)
+    }
+
+    fn wl_roam(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        // Drawn to corpses within 24 units.
+        for corpse in &self.live.corpses {
+            let d2 = (corpse.x - x).powi(2) + (corpse.y - y).powi(2);
+            if d2 <= 24.0 * 24.0 {
+                self.a.goal_x[i] = corpse.x;
+                self.a.goal_y[i] = corpse.y;
+                self.a.behavior[i] = state::WL_SCAVENGE;
+                self.a.state_t[i] = 90;
+                return;
+            }
+        }
+        if let Some((hj, _)) = self.nearest_hostile(i) {
+            self.a.partner[i] = hj as u32;
+            self.a.behavior[i] = state::WL_FLANK;
+            self.a.state_t[i] = 60;
+            return;
+        }
+        let (bx, by) = self.wildlife_boids(i);
+        let (sval, sgx, sgy) = self.sample_scent_grad(x, y);
+        let mut vx = self.a.heading[i].cos() * 0.4 + bx;
+        let mut vy = self.a.heading[i].sin() * 0.4 + by;
+        if sval >= self.p.wildlife_scent_thresh && (sgx.abs() + sgy.abs()) > 0.01 {
+            vx += sgx * 2.5;
+            vy += sgy * 2.5;
+        } else {
+            let j = (self.rng.f32() - 0.5) * 0.5;
+            let h = self.a.heading[i] + j;
+            vx += h.cos() * 0.5;
+            vy += h.sin() * 0.5;
+        }
+        self.a.heading[i] = vy.atan2(vx);
+        self.mv(i, self.p.wildlife_speed, step, false, None);
+    }
+
+    fn wl_scavenge(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        if self.a.hit[i] > 0 {
+            self.a.behavior[i] = state::WL_FLEE;
+            self.a.state_t[i] = 30;
+            return;
+        }
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        let (gx, gy) = (self.a.goal_x[i], self.a.goal_y[i]);
+        let (dx, dy) = (gx - x, gy - y);
+        let d2 = dx * dx + dy * dy;
+        if d2 <= 4.5 * 4.5 {
+            // Feed on nearest corpse if present.
+            if let Some(pos) = self.live.corpses.iter().position(|c| (c.x - x).powi(2) + (c.y - y).powi(2) <= 6.0 * 6.0) {
+                if self.live.corpses[pos].ttl > 120 {
+                    self.live.corpses[pos].ttl -= 120;
+                } else {
+                    self.live.corpses.swap_remove(pos);
+                }
+                self.a.flash[i] = 2;
+            }
+            self.a.behavior[i] = state::WL_ROAM;
+            return;
+        }
+        if self.tick_timer(i, step) {
+            self.a.behavior[i] = state::WL_ROAM;
+            return;
+        }
+        let (bx, by) = self.wildlife_boids(i);
+        self.a.heading[i] = (dy + by * 2.0).atan2(dx + bx * 2.0);
+        self.mv(i, self.p.wildlife_speed, step, false, Some((gx, gy)));
+    }
+
+    fn wl_flank(&mut self, w: u32) {
+        let (i, step, full) = unpack(w);
+        if self.a.hit[i] > 0 && self.a.ammo[i] <= 1 {
+            self.a.partner[i] = NO_AGENT;
+            self.a.behavior[i] = state::WL_FLEE;
+            self.a.state_t[i] = 36;
+            return;
+        }
+        let p = self.a.partner[i] as usize;
+        if self.a.partner[i] == NO_AGENT || p >= self.a.len() || self.a.flags[p] & (flag::DEAD | flag::EXITED) != 0 {
+            self.a.partner[i] = NO_AGENT;
+            self.a.behavior[i] = state::WL_ROAM;
+            return;
+        }
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        let (tx, ty) = (self.a.x[p], self.a.y[p]);
+        let (dx, dy) = (tx - x, ty - y);
+        let d2 = dx * dx + dy * dy;
+        if d2 <= 3.5 * 3.5 && self.a.cool[i] == 0 {
+            self.a.cool[i] = 16;
+            self.damage_agent(p, 1, full);
+            self.a.flash[i] = 2;
+        }
+        if d2 > 22.0 * 22.0 || self.tick_timer(i, step) {
+            self.a.partner[i] = NO_AGENT;
+            self.a.behavior[i] = state::WL_ROAM;
+            return;
+        }
+        // Tangential flank offset: phase bit picks left or right flank arc.
+        let side = if self.a.phase[i] & 1 == 0 { 1.0 } else { -1.0 };
+        let flank_w = if d2 > 5.0 * 5.0 { 0.45 * side } else { 0.0 };
+        let (bx, by) = self.wildlife_boids(i);
+        let vx = dx - dy * flank_w + bx * 2.0;
+        let vy = dy + dx * flank_w + by * 2.0;
+        self.a.heading[i] = vy.atan2(vx);
+        self.mv(i, self.p.wildlife_flank_speed, step, true, Some((tx, ty)));
+    }
+
+    fn wl_flee(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        if let Some((hj, _)) = self.nearest_hostile(i) {
+            self.a.heading[i] = (self.a.y[i] - self.a.y[hj]).atan2(self.a.x[i] - self.a.x[hj]);
+        }
+        self.mv(i, self.p.wildlife_flee_speed, step, true, None);
+        if self.tick_timer(i, step) {
+            self.a.behavior[i] = state::WL_ROAM;
+        }
+    }
+
+    // -------------------------------------------------------- Rogue Traffic (FSM)
+
+    fn steer_road_lane(&self, i: usize, cur_h: f32) -> f32 {
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        let ci = self.a.chassis[i] as usize;
+        let he = self.live.chassis.get(ci).map(|c| c.half_extent).unwrap_or(2.2);
+        let mut best_h = cur_h;
+        let mut best_score = f32::NEG_INFINITY;
+        for ang in [0.0f32, 0.5, -0.5, std::f32::consts::FRAC_PI_2, -std::f32::consts::FRAC_PI_2] {
+            let h = cur_h + ang;
+            let (px, py) = (x + h.cos() * 8.0, y + h.sin() * 8.0);
+            if !self.live.chassis_free(px, py, he) { continue; }
+            let li = self.live.local_tile(px, py);
+            let road_bonus = if (self.live.tile_flags[li] & tile_flag::ROAD) != 0 { 2.0 } else { 0.0 };
+            let cardinal_bonus = (h.cos().abs().max(h.sin().abs())) * 0.4;
+            let score = road_bonus + cardinal_bonus - ang.abs() * 0.6;
+            if score > best_score {
+                best_score = score;
+                best_h = h;
+            }
+        }
+        best_h
+    }
+
+    fn rt_cruise(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let ci = self.a.chassis[i] as usize;
+        let Some(ch) = self.live.chassis.get(ci).copied() else {
+            self.a.flags[i] |= flag::DEAD;
+            return;
+        };
+        if !ch.alive {
+            self.a.flags[i] |= flag::DEAD;
+            return;
+        }
+        if ch.hp * 3 <= ch.max_hp {
+            self.a.behavior[i] = state::RT_ABANDONED;
+            return self.rt_abandoned(w);
+        }
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        let panicked = (self.live.danger_near(x, y) && self.live.danger_at(x, y) >= self.p.rogue_panic_danger)
+            || self.nearest_hostile(i).is_some();
+        if panicked {
+            self.a.behavior[i] = state::RT_PANIC_RAM;
+            self.a.state_t[i] = 90;
+            return self.rt_panic_ram(w);
+        }
+        let h = self.steer_road_lane(i, self.a.heading[i]);
+        self.mv_chassis(i, h, self.p.rogue_cruise_speed, step);
+    }
+
+    fn rt_panic_ram(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let ci = self.a.chassis[i] as usize;
+        let Some(ch) = self.live.chassis.get(ci).copied() else {
+            self.a.flags[i] |= flag::DEAD;
+            return;
+        };
+        if !ch.alive {
+            self.a.flags[i] |= flag::DEAD;
+            return;
+        }
+        if ch.hp * 3 <= ch.max_hp {
+            self.a.behavior[i] = state::RT_ABANDONED;
+            return self.rt_abandoned(w);
+        }
+        self.a.flags[i] |= flag::FAST;
+        let h = if let Some((hj, _)) = self.nearest_hostile(i) {
+            (self.a.y[hj] - self.a.y[i]).atan2(self.a.x[hj] - self.a.x[i])
+        } else {
+            self.steer_road_lane(i, self.a.heading[i])
+        };
+        self.mv_chassis(i, h, self.p.rogue_panic_speed, step);
+        if self.tick_timer(i, step) {
+            let (x, y) = (self.a.x[i], self.a.y[i]);
+            let still_hot = self.live.danger_near(x, y) && self.live.danger_at(x, y) >= self.p.rogue_panic_danger;
+            if still_hot {
+                self.a.state_t[i] = 45;
+            } else {
+                self.a.behavior[i] = state::RT_CRUISE;
+            }
+        }
+    }
+
+    fn rt_abandoned(&mut self, _w: u32) {
+        let (i, _, _) = unpack(_w);
+        let ci = self.a.chassis[i] as usize;
+        if let Some(ch) = self.live.chassis.get_mut(ci) {
+            ch.speed *= 0.8;
+            if ch.speed < 0.01 { ch.speed = 0.0; }
+        }
+    }
+
+    // -------------------------------------------------------- Pigeons (FSM)
+
+    #[inline]
+    fn mv_sky(&mut self, i: usize, speed: f32, step: f32) {
+        let (x0, y0) = (self.live.ox as f32 * TILE + 12.0, self.live.oy as f32 * TILE + 12.0);
+        let (x1, y1) = ((self.live.ox + self.live.s as i32) as f32 * TILE - 12.0, (self.live.oy + self.live.s as i32) as f32 * TILE - 12.0);
+        let h = self.a.heading[i];
+        let mut nx = self.a.x[i] + h.cos() * speed * step;
+        let mut ny = self.a.y[i] + h.sin() * speed * step;
+        if nx < x0 || nx > x1 {
+            nx = nx.clamp(x0, x1);
+            self.a.heading[i] = std::f32::consts::PI - h;
+        }
+        if ny < y0 || ny > y1 {
+            ny = ny.clamp(y0, y1);
+            self.a.heading[i] = -self.a.heading[i];
+        }
+        self.a.x[i] = nx;
+        self.a.y[i] = ny;
+        self.a.flags[i] |= flag::MOVING;
+        self.a.facing[i] = facing_from(self.a.facing[i], h.cos(), h.sin());
+    }
+
+    fn pg_roost(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        if self.live.danger_near(x, y) && self.live.danger_at(x, y) >= self.p.danger_alert {
+            self.a.behavior[i] = state::PG_STARTLED;
+            self.a.state_t[i] = self.p.pigeon_startle_ticks;
+            let (gx, gy) = self.live.danger_grad(x, y);
+            self.a.heading[i] = if gx * gx + gy * gy > 1e-4 { (-gy).atan2(-gx) } else { self.rng.angle() };
+            return self.pg_startled(w);
+        }
+        if self.tick_timer(i, step) {
+            if self.rng.f32() < 0.25 {
+                self.a.behavior[i] = state::PG_FLOCK;
+                self.a.state_t[i] = 90 + self.rng.below(90) as u8;
+            } else {
+                self.a.state_t[i] = 45 + self.rng.below(60) as u8;
+            }
+        }
+    }
+
+    fn pg_flock(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        if self.live.danger_near(x, y) && self.live.danger_at(x, y) >= self.p.danger_alert {
+            self.a.behavior[i] = state::PG_STARTLED;
+            self.a.state_t[i] = self.p.pigeon_startle_ticks;
+            let (gx, gy) = self.live.danger_grad(x, y);
+            self.a.heading[i] = if gx * gx + gy * gy > 1e-4 { (-gy).atan2(-gx) } else { self.rng.angle() };
+            return self.pg_startled(w);
+        }
+        // Lightweight sky boids: align + cohere with nearby pigeons.
+        let (mut sx, mut sy, mut ax, mut ay, mut cnt) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0u32);
+        let a = &*self.a;
+        self.live.grid.for_within(x, y, SENSE, |j| {
+            let j = j as usize;
+            if j != i && j < a.len() && a.kind[j] == PIGEONS && a.flags[j] & (flag::DEAD | flag::EXITED) == 0 {
+                sx += a.x[j];
+                sy += a.y[j];
+                ax += a.heading[j].cos();
+                ay += a.heading[j].sin();
+                cnt += 1;
+            }
+            cnt < 6
+        });
+        if cnt > 0 {
+            let inv = 1.0 / cnt as f32;
+            let cx = sx * inv - x;
+            let cy = sy * inv - y;
+            let vx = self.a.heading[i].cos() * 2.0 + ax * inv + cx * 0.1;
+            let vy = self.a.heading[i].sin() * 2.0 + ay * inv + cy * 0.1;
+            if vx * vx + vy * vy > 1e-4 {
+                self.a.heading[i] = vy.atan2(vx);
+            }
+        } else {
+            self.a.heading[i] += (self.rng.f32() - 0.5) * 0.3;
+        }
+        self.mv_sky(i, self.p.pigeon_speed, step);
+        if self.tick_timer(i, step) {
+            if self.rng.f32() < 0.25 {
+                self.a.behavior[i] = state::PG_ROOST;
+                self.a.state_t[i] = 60 + self.rng.below(60) as u8;
+            } else {
+                self.a.state_t[i] = 90;
+            }
+        }
+    }
+
+    fn pg_startled(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        self.a.flags[i] |= flag::FAST;
+        self.a.heading[i] += (self.rng.f32() - 0.5) * 0.25;
+        self.mv_sky(i, self.p.pigeon_startle_speed, step);
+        // Trigger secondary panic alerts in calm ground civilians directly below (capped O(1)).
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        let mut startled_civs: [usize; 4] = [usize::MAX; 4];
+        let mut sc = 0usize;
+        let a = &*self.a;
+        self.live.grid.for_within(x, y, 8.0, |j| {
+            let j = j as usize;
+            if j < a.len()
+                && a.kind[j] == HUMAN
+                && a.flags[j] & (flag::DEAD | flag::EXITED) == 0
+                && matches!(a.behavior[j], state::H_IDLE | state::H_WANDER)
+            {
+                startled_civs[sc] = j;
+                sc += 1;
+            }
+            sc < 4
+        });
+        for &j in &startled_civs[..sc] {
+            self.a.behavior[j] = state::H_ALERT;
+            self.a.state_t[j] = 60;
+        }
+        if self.tick_timer(i, step) {
+            self.a.behavior[i] = state::PG_FLOCK;
+            self.a.state_t[i] = 90;
+        }
+    }
+
+    // -------------------------------------------------------- Time-Loop Tourist Bus (GOAP + FSM)
+
+    fn tb_route(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let ci = self.a.chassis[i] as usize;
+        let Some(ch) = self.live.chassis.get(ci).copied() else {
+            self.a.flags[i] |= flag::DEAD;
+            return;
+        };
+        if !ch.alive {
+            self.a.flags[i] |= flag::DEAD;
+            return;
+        }
+        if ch.hp * 4 <= ch.max_hp {
+            self.a.behavior[i] = state::TB_LOOP_RESET;
+            return self.tb_loop_reset(w);
+        }
+        let (gx, gy) = (self.a.goal_x[i], self.a.goal_y[i]);
+        let (dx, dy) = (gx - self.a.x[i], gy - self.a.y[i]);
+        if dx * dx + dy * dy <= 10.0 * 10.0 {
+            self.a.behavior[i] = state::TB_DROPOFF;
+            self.a.state_t[i] = self.p.bus_dropoff_ticks;
+            return self.tb_dropoff(w);
+        }
+        if self.a.ability[i] == 0 {
+            // Failsafe timeout advances stop so the bus never deadlocks on a ruined street.
+            self.tb_advance_stop(i);
+            return;
+        }
+        self.mv_chassis(i, dy.atan2(dx), self.p.bus_speed, step);
+    }
+
+    fn tb_advance_stop(&mut self, i: usize) {
+        let n = self.live.landmarks.len().max(1);
+        let next = (self.a.cargo[i] as usize + 1) % n;
+        self.a.cargo[i] = next as u8;
+        if next == 0 {
+            self.a.behavior[i] = state::TB_LOOP_RESET;
+        } else {
+            let (gx, gy) = self.live.landmarks[next];
+            self.a.goal_x[i] = gx;
+            self.a.goal_y[i] = gy;
+            self.a.ability[i] = 600;
+            self.a.behavior[i] = state::TB_ROUTE;
+        }
+    }
+
+    fn tb_dropoff(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let ci = self.a.chassis[i] as usize;
+        if let Some(ch) = self.live.chassis.get_mut(ci) {
+            ch.speed *= 0.7;
+        }
+        if self.tick_timer(i, step) {
+            let (bx, by) = (self.a.x[i], self.a.y[i]);
+            for k in 0..self.p.bus_tourists_per_stop {
+                let ang = k as f32 * 1.57 + self.a.heading[i] + std::f32::consts::FRAC_PI_2;
+                self.tourists_out.push((bx + ang.cos() * 4.5, by + ang.sin() * 4.5));
+            }
+            self.live.tourist_dropoffs += self.p.bus_tourists_per_stop as u64;
+            self.a.flash[i] = 4;
+            self.tb_advance_stop(i);
+        }
+    }
+
+    fn tb_loop_reset(&mut self, _w: u32) {
+        let (i, _, _) = unpack(_w);
+        let ci = self.a.chassis[i] as usize;
+        if let Some(ch) = self.live.chassis.get_mut(ci) {
+            ch.hp = ch.max_hp;
+            ch.alive = true;
+            ch.speed = 0.0;
+        }
+        self.a.flash[i] = 8;
+        self.a.cargo[i] = 0;
+        if let Some(&(gx, gy)) = self.live.landmarks.first() {
+            self.a.goal_x[i] = gx;
+            self.a.goal_y[i] = gy;
+        }
+        self.a.ability[i] = 600;
+        self.a.behavior[i] = state::TB_ROUTE;
+    }
+
+    // -------------------------------------------------------- Clowns / Mime Syndicate (GOAP + FSM)
+
+    fn find_hijackable_vehicle(&self, i: usize, range: f32) -> Option<usize> {
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        let r2 = range * range;
+        let mut best: Option<(usize, f32, bool)> = None; // (idx, d2, is_abandoned)
+        let a = &*self.a;
+        self.live.grid.for_within(x, y, range, |j| {
+            let j = j as usize;
+            if j == i || j >= a.len() || a.flags[j] & (flag::DEAD | flag::EXITED) != 0 { return true; }
+            if a.kind[j] == MIMES { return true; }
+            let ci = a.chassis[j];
+            if ci == u16::MAX { return true; }
+            let Some(ch) = self.live.chassis.get(ci as usize) else { return true; };
+            if !ch.alive { return true; }
+            let is_abandoned = a.kind[j] == ROGUE_TRAFFIC && a.behavior[j] == state::RT_ABANDONED;
+            if !is_abandoned && ch.speed >= 0.08 { return true; }
+            let d2 = (a.x[j] - x).powi(2) + (a.y[j] - y).powi(2);
+            if d2 <= r2 {
+                let better = match best {
+                    None => true,
+                    Some((_, bd, ba)) => (is_abandoned && !ba) || (is_abandoned == ba && d2 < bd),
+                };
+                if better { best = Some((j, d2, is_abandoned)); }
+            }
+            true
+        });
+        best.map(|b| b.0)
+    }
+
+    fn mime_replan(&mut self, i: usize) {
+        self.a.ability[i] = self.p.mime_replan_ticks;
+        if self.a.chassis[i] != u16::MAX {
+            self.a.behavior[i] = state::MM_DRIVE;
+            return;
+        }
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        if let Some((_, d2)) = self.nearest_hostile(i) {
+            if d2 <= 5.5 * 5.5 && self.count_hostiles_near(i, 10.0) >= 2 {
+                self.a.behavior[i] = state::MM_FLEE;
+                self.a.state_t[i] = 45;
+                return;
+            }
+        }
+        if let Some(v) = self.find_hijackable_vehicle(i, self.p.mime_hijack_range * 4.0) {
+            self.a.partner[i] = v as u32;
+            self.a.behavior[i] = state::MM_HIJACK;
+            self.a.state_t[i] = 120;
+            return;
+        }
+        let in_panic = (self.live.danger_near(x, y) && self.live.danger_at(x, y) >= self.p.danger_min)
+            || self.nearest_hostile(i).is_some();
+        if in_panic && self.a.cool[i] == 0 && self.live.mime_boxes.len() < MAX_MIME_BOXES {
+            self.a.behavior[i] = state::MM_BOX;
+            self.a.state_t[i] = 24;
+            return;
+        }
+        self.a.behavior[i] = state::MM_SNEAK;
+        if self.live.danger_near(x, y) {
+            let (gx, gy) = self.live.danger_grad(x, y);
+            if gx * gx + gy * gy > 1e-4 {
+                self.a.goal_x[i] = x + gx * 24.0;
+                self.a.goal_y[i] = y + gy * 24.0;
+                return;
+            }
+        }
+        let ang = self.rng.angle();
+        self.a.goal_x[i] = x + ang.cos() * 20.0;
+        self.a.goal_y[i] = y + ang.sin() * 20.0;
+    }
+
+    fn mm_sneak(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        if self.a.ability[i] == 0 {
+            self.mime_replan(i);
+            if self.a.behavior[i] != state::MM_SNEAK { return; }
+        }
+        let (dx, dy) = (self.a.goal_x[i] - self.a.x[i], self.a.goal_y[i] - self.a.y[i]);
+        if dx * dx + dy * dy <= 16.0 {
+            self.a.ability[i] = 0;
+        }
+        self.a.heading[i] = dy.atan2(dx);
+        self.mv(i, self.p.mime_speed, step, false, None);
+    }
+
+    fn mm_box(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        let (tx, ty) = ((x * 0.25).floor() as i32, (y * 0.25).floor() as i32);
+        let mut placed = false;
+        if self.live.mime_boxes.len() < MAX_MIME_BOXES {
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let Some(li) = self.live.local_index(tx + dx, ty + dy) else { continue; };
+                let t = self.live.tiles[li];
+                if self.live.walk[li] == 0 || t == tile::MIME_BOX || t == tile::QUARANTINE || t == tile::FIRE || t == tile::GATE || t == tile::SEWER {
+                    continue;
+                }
+                if self.live.tile_flags[li] & tile_flag::PROTECTED != 0 { continue; }
+                let is_street = matches!(t, tile::ROAD | tile::DASH_H | tile::DASH_V | tile::SIDEWALK);
+                if !is_street { continue; }
+                let prev = t;
+                self.live.set_tile(li, tile::MIME_BOX);
+                self.live.mime_boxes.push(MimeBoxCell {
+                    li: li as u32,
+                    ttl: self.p.mime_box_ttl,
+                    prev_tile: prev,
+                });
+                self.a.cool[i] = 90;
+                self.a.flash[i] = 5;
+                placed = true;
+                break;
+            }
+        }
+        if placed || self.tick_timer(i, step) {
+            self.a.behavior[i] = state::MM_SNEAK;
+            self.a.ability[i] = self.p.mime_replan_ticks;
+        }
+    }
+
+    fn mm_hijack(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let v = self.a.partner[i] as usize;
+        if self.a.partner[i] == NO_AGENT
+            || v >= self.a.len()
+            || self.a.flags[v] & (flag::DEAD | flag::EXITED) != 0
+            || self.a.chassis[v] == u16::MAX
+        {
+            self.a.partner[i] = NO_AGENT;
+            self.a.behavior[i] = state::MM_SNEAK;
+            self.a.ability[i] = 10;
+            return;
+        }
+        let (vx, vy) = (self.a.x[v], self.a.y[v]);
+        let (dx, dy) = (vx - self.a.x[i], vy - self.a.y[i]);
+        let r = self.p.mime_hijack_range;
+        if dx * dx + dy * dy <= r * r {
+            let ci = self.a.chassis[v];
+            if let Some(ch) = self.live.chassis.get_mut(ci as usize) {
+                ch.hp = ch.hp.max(ch.max_hp / 2).max(1);
+                ch.alive = true;
+            }
+            self.a.chassis[i] = ci;
+            self.a.chassis[v] = u16::MAX;
+            self.a.flags[v] |= flag::DEAD;
+            self.a.x[i] = vx;
+            self.a.y[i] = vy;
+            self.a.partner[i] = NO_AGENT;
+            self.a.flash[i] = 8;
+            self.live.mime_hijacks += 1;
+            self.a.behavior[i] = state::MM_DRIVE;
+            return;
+        }
+        if self.tick_timer(i, step) {
+            self.a.partner[i] = NO_AGENT;
+            self.a.behavior[i] = state::MM_SNEAK;
+            return;
+        }
+        self.a.heading[i] = dy.atan2(dx);
+        self.mv(i, self.p.mime_speed * 1.15, step, true, Some((vx, vy)));
+    }
+
+    fn mm_drive(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let ci = self.a.chassis[i] as usize;
+        if ci >= self.live.chassis.len() || !self.live.chassis[ci].alive {
+            self.a.chassis[i] = u16::MAX;
+            self.a.behavior[i] = state::MM_FLEE;
+            self.a.state_t[i] = 45;
+            return;
+        }
+        let road_speed = self.live.chassis[ci].road_speed;
+        let h = if let Some((hj, _)) = self.nearest_hostile(i) {
+            (self.a.y[hj] - self.a.y[i]).atan2(self.a.x[hj] - self.a.x[i])
+        } else {
+            self.steer_road_lane(i, self.a.heading[i])
+        };
+        self.a.flags[i] |= flag::FAST;
+        self.mv_chassis(i, h, road_speed, step);
+    }
+
+    fn mm_flee(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let h = self.steer_cult_cover(i, Some((self.a.goal_x[i], self.a.goal_y[i])));
+        self.a.heading[i] = h;
+        self.mv(i, self.p.mime_speed * 1.25, step, true, None);
+        if self.tick_timer(i, step) {
+            self.a.behavior[i] = state::MM_SNEAK;
+            self.a.ability[i] = 15;
+        }
+    }
 }
 
 #[inline]
@@ -4420,6 +7900,13 @@ mod tests {
         sim.live.hives.clear();
         sim.live.factories.clear();
         sim.live.shrines.clear();
+        sim.live.tentacles.clear();
+        sim.live.corpses.clear();
+        sim.live.mycelium_coarse.fill(0.0);
+        sim.live.mycelium_coarse_b.fill(0.0);
+        sim.live.mycelium_tiles = 0;
+        sim.pending_blob_splits.clear();
+        sim.pending_corpses.clear();
         sim.lod_enabled = false;
         sim.set_view(None);
         sim.params.zombie_gate = false;
@@ -4994,6 +8481,7 @@ mod tests {
             let v = sim.agents.push(x + 1.0, y, kind, 0, 0, 0.0, 0) as usize;
             sim.agents.behavior[v] = match kind { ROBOT => state::R_SCOUT, ALIEN => state::A_LURK, _ => state::C_PATROL };
             sim.agents.cool[v] = 200; // can't strike back, so the only death is the victim's
+            sim.agents.ammo[v] = 1; // aliens and robots have HP now; one swipe should finish it
             for _ in 0..3 { sim.step(); }
             assert!(sim.agents.kind.contains(&ZOMBIE), "the zombie should survive");
             assert!(sim.agents.kind.iter().all(|&k| k != kind), "the zombie should have killed it");
@@ -5064,11 +8552,47 @@ mod tests {
         sim.step();
         let veh = (0..sim.agents.len()).find(|&i| sim.agents.variant[i] == variant::ARMY_VEHICLE).expect("vehicle alive");
         assert!(
-            matches!(sim.agents.behavior[veh], state::M_ADVANCE | state::M_SUPPRESS),
-            "vehicle should advance/suppress hostile zombie (got {})",
+            matches!(sim.agents.behavior[veh], state::M_ADVANCE | state::M_DEPLOY | state::M_ENGAGE | state::M_SUPPRESS),
+            "vehicle should advance/deploy/engage/suppress hostile zombie (got {})",
             state::NAMES[sim.agents.behavior[veh] as usize]
         );
+        // Let the vehicle finish deploying its embarked infantry.
+        let init_cargo = sim.live.chassis[ci].cargo;
+        for _ in 0..24 { sim.step(); }
+        let veh = (0..sim.agents.len()).find(|&i| sim.agents.variant[i] == variant::ARMY_VEHICLE).expect("vehicle alive");
+        assert!(sim.live.chassis[ci].cargo < init_cargo, "vehicle should deploy embarked infantry");
+        let inf_count = (0..sim.agents.len()).filter(|&i| sim.agents.kind[i] == ARMY && sim.agents.variant[i] == variant::ARMY_INFANTRY).count();
+        assert!(inf_count >= 1, "deployed infantry should spawn");
 
+        // Test M_ENGAGE and M_SUPPRESS with 1 vs 2+ zombies in range and cargo depleted.
+        sim.live.chassis[ci].cargo = 0;
+        let (vx, vy) = (sim.agents.x[veh], sim.agents.y[veh]);
+        for k in 0..sim.agents.len() {
+            if sim.agents.kind[k] == ZOMBIE { sim.agents.flags[k] |= flag::DEAD; }
+            if sim.agents.kind[k] == ARMY { sim.agents.cool[k] = 20; }
+        }
+        let (zx1, zy1) = if sim.live.free(vx + 6.0, vy) { (vx + 6.0, vy) } else { (vx - 6.0, vy) };
+        let z1 = sim.agents.push(zx1, zy1, ZOMBIE, 0, 0, 0.0, 2) as usize;
+        sim.agents.behavior[z1] = state::Z_WANDER;
+        sim.agents.behavior[veh] = state::M_ENGAGE;
+        sim.step();
+        let veh = (0..sim.agents.len()).find(|&i| sim.agents.variant[i] == variant::ARMY_VEHICLE).expect("vehicle alive");
+        assert_eq!(sim.agents.behavior[veh], state::M_ENGAGE, "single hostile keeps vehicle in M_ENGAGE");
+
+        let (vx, vy) = (sim.agents.x[veh], sim.agents.y[veh]);
+        let (zx2, zy2) = if sim.live.free(vx + 7.0, vy + 1.0) { (vx + 7.0, vy + 1.0) } else { (vx - 7.0, vy - 1.0) };
+        let z2 = sim.agents.push(zx2, zy2, ZOMBIE, 0, 0, 0.0, 3) as usize;
+        sim.agents.behavior[z2] = state::Z_WANDER;
+        sim.agents.behavior[veh] = state::M_ENGAGE;
+        sim.agents.cool[veh] = 20;
+        sim.step();
+        let veh = (0..sim.agents.len()).find(|&i| sim.agents.variant[i] == variant::ARMY_VEHICLE).expect("vehicle alive");
+        assert_eq!(sim.agents.behavior[veh], state::M_SUPPRESS, "multiple hostiles transition vehicle to M_SUPPRESS");
+
+        // Clear hostiles so the RTB test isolates outpost repair and resupply.
+        for k in 0..sim.agents.len() {
+            if sim.agents.kind[k] == ZOMBIE { sim.agents.flags[k] |= flag::DEAD; }
+        }
         // Drain ammo and move away from outpost to trigger RTB, then verify repair/resupply.
         // Clear the zombie first: zombie melee now chips the chassis, so it would keep the
         // vehicle from reaching full HP and this phase is about the repair itself.
@@ -5087,6 +8611,53 @@ mod tests {
         let veh = (0..sim.agents.len()).find(|&i| sim.agents.variant[i] == variant::ARMY_VEHICLE).expect("vehicle alive");
         assert!(sim.agents.ammo[veh] > 0, "vehicle should resupply ammo at outpost");
         assert_eq!(sim.live.chassis[ci].hp, sim.live.chassis[ci].max_hp, "vehicle should repair at outpost");
+    }
+
+    #[test]
+    fn cultist_los_occlusion_steering_and_early_survival() {
+        let (mut sim, x, y) = lab();
+        // Place a wall slightly behind-left of the cultist to offer LoS occlusion from a threat to the right.
+        let cult = sim.agents.push(x, y, CULTIST, 0, 0, std::f32::consts::PI, 1) as usize;
+        let wall_tx = ((x - 4.0) * 0.25).floor() as i32;
+        let wall_ty = ((y - 4.0) * 0.25).floor() as i32;
+        if let Some(li) = sim.live.local_index(wall_tx, wall_ty) {
+            sim.live.set_tile(li, tile::WALL);
+        }
+        let ctx = Ctx {
+                cult_room: true,
+            a: &mut sim.agents,
+            live: &mut sim.live,
+            rng: &mut sim.rng,
+            p: &sim.params,
+            tracers: &mut sim.tracers,
+            flares: &sim.flares,
+            noise: &mut sim.pending_noise,
+            events: &mut sim.pending_events,
+            deploys: &mut sim.pending_deploys,
+            blob_splits: &mut sim.pending_blob_splits,
+            corpses_out: &mut sim.pending_corpses,
+            tourists_out: &mut sim.pending_tourists,
+            faction_pop: [0; faction::COUNT],
+            tick: 0,
+            night: 0.0,
+            weather: Weather::Clear,
+        };
+        let chosen = ctx.steer_cult_cover(cult, Some((x + 12.0, y)));
+        let (nx, ny) = (ctx.a.x[cult] + chosen.cos() * 6.0, ctx.a.y[cult] + chosen.sin() * 6.0);
+        assert!(
+            ctx.live.free(nx, ny),
+            "cultist cover steering must choose a walkable tile"
+        );
+        // Either it ducked behind LoS occlusion or angled away from the threat.
+        assert!(chosen.cos() <= 0.2, "cultist should steer away from threat (heading={chosen})");
+
+        // Early-match Metro survival: Cultists must not be spawn-wiped in the first 300 ticks (10s).
+        let mut metro = Sim::new(1);
+        let init_cult = metro.faction_counts()[faction::CULT as usize];
+        assert!(init_cult >= 10, "Metro should seed cultists");
+        for _ in 0..300 { metro.step(); }
+        let end_cult = metro.faction_counts()[faction::CULT as usize];
+        assert!(end_cult >= 10, "cultists should survive early match without being spawn-wiped (init={init_cult}, end={end_cult})");
     }
 
     #[test]
@@ -5169,4 +8740,568 @@ mod tests {
         assert_eq!(peak_with_cap(2), 2, "at its cap the cult must not convert anyone");
     }
 
+
+    #[test]
+    fn tile_flags_protect_and_mark_dirty_hooks() {
+        let (mut sim, x, y) = lab();
+        let li = sim.live.local_tile(x, y);
+        sim.live.tile_flags[li] = 0;
+        sim.live.set_tile(li, tile::BARRICADE);
+        assert!(sim.live.is_destructible(li));
+        assert!(sim.live.is_harvestable(li));
+        sim.live.rally_dirty = false;
+        sim.live.evac_stale = false;
+        sim.live.shelter_stale = false;
+        assert!(sim.live.harvest_tile(li));
+        assert_eq!(sim.live.tiles[li], tile::HARVESTED);
+        assert!(sim.live.rally_dirty && sim.live.evac_stale && sim.live.shelter_stale);
+
+        // Protected tiles cannot be destroyed or harvested, and PROTECTED survives set_tile.
+        sim.live.set_tile(li, tile::WALL);
+        sim.live.tile_flags[li] |= tile_flag::PROTECTED;
+        assert!(!sim.live.is_destructible(li));
+        assert!(!sim.live.is_harvestable(li));
+        assert!(!sim.live.harvest_tile(li));
+        assert!(!sim.live.destroy_tile(li, tile::HARVESTED));
+        sim.live.set_tile(li, tile::ROAD);
+        assert_ne!(sim.live.tile_flags[li] & tile_flag::PROTECTED, 0);
+        assert_ne!(sim.live.tile_flags[li] & tile_flag::ROAD, 0);
+    }
+
+    #[test]
+    fn chassis_momentum_surface_speed_passengers_and_render() {
+        let (mut sim, x, y) = lab();
+        let n = sim.spawn_army(x, y, 2, 1);
+        assert_eq!(n, 3);
+        let veh = (0..sim.agents.len()).find(|&i| sim.agents.variant[i] == variant::ARMY_VEHICLE).unwrap();
+        let ci = sim.agents.chassis[veh] as usize;
+
+        // Board & disembark passenger index slots + compaction remap.
+        let p0 = sim.agents.push(x + 2.0, y, HUMAN, 0, 0, 0.0, 1);
+        let p1 = sim.agents.push(x + 3.0, y, HUMAN, 0, 0, 0.0, 2);
+        assert!(sim.live.chassis[ci].board(p1));
+        assert_eq!(sim.live.chassis[ci].passenger_count(), 1);
+        // Kill p0 so p1 is swap-removed / compacted.
+        sim.agents.flags[p0 as usize] |= flag::DEAD;
+        let chassis = &mut sim.live.chassis;
+        sim.agents.compact(
+            &mut sim.compact_scratch,
+            &mut sim.compact_remap,
+            |_, _| {},
+            |remap| {
+                for ch in chassis.iter_mut() { ch.remap_passengers(remap); }
+            },
+        );
+        assert_eq!(sim.live.chassis[ci].passenger_count(), 1);
+        let remapped = sim.live.chassis[ci].disembark().unwrap();
+        assert_eq!(remapped, p0); // p1 moved into p0's slot after swap_remove
+
+        // Road vs. off-road speed cap & momentum accumulation (driven via sim.step()).
+        let road_li = sim.live.local_tile(sim.agents.x[veh], sim.agents.y[veh]);
+        sim.live.set_tile(road_li, tile::ROAD);
+        sim.live.chassis[ci].speed = 0.0;
+        sim.agents.behavior[veh] = state::M_PATROL;
+        for _ in 0..8 {
+            let li = sim.live.local_tile(sim.agents.x[veh], sim.agents.y[veh]);
+            sim.live.set_tile(li, tile::ROAD);
+            sim.step();
+        }
+        let veh = (0..sim.agents.len()).find(|&i| sim.agents.variant[i] == variant::ARMY_VEHICLE).unwrap();
+        let ci = sim.agents.chassis[veh] as usize;
+        let road_v = sim.live.chassis[ci].speed;
+        assert!(road_v > 0.0, "vehicle should accelerate with momentum");
+
+        let off_li = sim.live.local_tile(sim.agents.x[veh], sim.agents.y[veh]);
+        sim.live.set_tile(off_li, tile::PARK);
+        sim.live.chassis[ci].speed = sim.live.chassis[ci].road_speed;
+        sim.step();
+        let veh = (0..sim.agents.len()).find(|&i| sim.agents.variant[i] == variant::ARMY_VEHICLE).unwrap();
+        let ci = sim.agents.chassis[veh] as usize;
+        let offroad_v = sim.live.chassis[ci].speed;
+        assert!(offroad_v <= sim.live.chassis[ci].offroad_speed + 1e-4, "offroad speed ({offroad_v}) must respect offroad cap");
+        assert!(offroad_v < sim.live.chassis[ci].road_speed, "offroad speed must be slower than road speed");
+
+        // Smoke test rotated/scaled 4x4 chassis sprite rendering.
+        let mut renderer = crate::render::Renderer::new(&sim.world, crate::sprites::SpriteBank::default_bank());
+        let cam = crate::render::Camera { cx: sim.agents.x[veh], cy: sim.agents.y[veh], zoom: 4.0 };
+        let mut fb = vec![0u32; 64 * 64];
+        sim.live.grid.rebuild(&sim.agents.x, &sim.agents.y);
+        renderer.render(&sim, &cam, &mut fb, 64, 64);
+        assert!(fb.iter().any(|&px| px != 0), "rendered chassis frame must be non-empty");
+    }
+
+    #[test]
+    fn tentacle_fsm_senses_vibration_erupts_grapples_drags_and_retracts() {
+        let (mut sim, x, y) = lab();
+        sim.params.tentacle_sense_ticks = 3;
+        sim.params.tentacle_erupt_ticks = 3;
+        sim.params.tentacle_sweep_ticks = 60;
+        sim.params.tentacle_cooldown = 10;
+        let t = sim.spawn_tentacle(x, y).expect("spawn tentacle");
+        assert_eq!(sim.agents.behavior[t], state::T_DORMANT);
+        assert_eq!(sim.tile_at((x / TILE).floor() as i32, (y / TILE).floor() as i32), tile::SEWER);
+
+        // Place a moving human within sense range so vibration wakes the tentacle.
+        let (tx, ty) = (sim.agents.x[t], sim.agents.y[t]);
+        let h = sim.agents.push(tx + 12.0, ty, HUMAN, flag::MOVING, 0, 0.0, 1) as usize;
+        sim.agents.behavior[h] = state::H_IDLE;
+        sim.agents.state_t[h] = 255;
+
+        let mut saw_sense = false;
+        let mut saw_erupt = false;
+        let mut saw_sweep = false;
+        let mut saw_drag = false;
+        let mut saw_retract = false;
+        // Inject vibration noise to wake it cleanly, then step through the full FSM cycle.
+        sim.pending_noise.push(Noise { x: tx + 10.0, y: ty, r: 24.0, kind: NoiseKind::Gunshot });
+        for _ in 0..140 {
+            sim.step();
+            if let Some(ti) = (0..sim.agents.len()).find(|&i| sim.agents.kind[i] == TENTACLE) {
+                match sim.agents.behavior[ti] {
+                    state::T_SENSE => saw_sense = true,
+                    state::T_ERUPT => saw_erupt = true,
+                    state::T_SWEEP => {
+                        saw_sweep = true;
+                        // Position a victim right at the tip so grapple triggers deterministically.
+                        let ci = sim.agents.home[ti] as usize - 1;
+                        let (tip_x, tip_y) = sim.live.tentacles[ci].tip();
+                        if let Some(hi) = (0..sim.agents.len()).find(|&i| sim.agents.kind[i] == HUMAN && sim.agents.behavior[i] != state::H_CAPTURED) {
+                            sim.agents.x[hi] = tip_x;
+                            sim.agents.y[hi] = tip_y;
+                        }
+                    }
+                    state::T_DRAG => saw_drag = true,
+                    state::T_RETRACT => saw_retract = true,
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_sense, "tentacle must transition to T_SENSE");
+        assert!(saw_erupt, "tentacle must transition to T_ERUPT");
+        assert!(saw_sweep, "tentacle must transition to T_SWEEP");
+        assert!(saw_drag, "tentacle must grapple victim and enter T_DRAG");
+        assert!(saw_retract, "tentacle must retract after dragging victim to hole");
+    }
+
+    #[test]
+    fn blob_oozes_toward_dense_cell_engulfs_digests_and_splits() {
+        let (mut sim, x, y) = lab();
+        sim.params.blob_init_mass = 8.0;
+        sim.params.blob_mass_per_kill = 3.0;
+        sim.params.blob_split_mass = 10.0;
+        sim.params.blob_engulf_ticks = 4;
+        sim.params.blob_digest_ticks = 4;
+        let b = sim.spawn_blob(x, y, sim.params.blob_init_mass).expect("spawn blob");
+        let (bx, by) = (sim.agents.x[b], sim.agents.y[b]);
+        // Cluster prey immediately east so the Blob detects the dense cell, engulfs, digests, and splits.
+        for k in 0..4 {
+            let h = sim.agents.push(bx + 3.0 + (k % 2) as f32 * 0.5, by + (k / 2) as f32 * 0.5, HUMAN, 0, 0, 0.0, k as u8) as usize;
+            sim.agents.behavior[h] = state::H_IDLE;
+            sim.agents.state_t[h] = 255;
+        }
+        let mut saw_digest = false;
+        let mut engulfed_prey = false;
+        for _ in 0..80 {
+            sim.step();
+            let humans_alive = (0..sim.agents.len()).filter(|&i| sim.agents.kind[i] == HUMAN).count();
+            if humans_alive < 4 { engulfed_prey = true; }
+            for i in 0..sim.agents.len() {
+                if sim.agents.kind[i] == BLOB && sim.agents.behavior[i] == state::B_DIGEST {
+                    saw_digest = true;
+                }
+            }
+        }
+        let blob_count = (0..sim.agents.len()).filter(|&i| sim.agents.kind[i] == BLOB).count();
+        assert!(engulfed_prey, "blob must engulf nearby prey");
+        assert!(saw_digest, "blob must digest engulfed prey");
+        assert!(blob_count >= 2, "blob must split above mass threshold (count={blob_count})");
+    }
+
+    #[test]
+    fn mycelium_spreads_slows_adds_panic_and_reanimates_corpses() {
+        let (mut sim, x, y) = lab();
+        let seeded = sim.seed_mycelium(x, y, 1);
+        assert!(seeded >= 1, "seed_mycelium should stamp fungal tiles");
+        let init_tiles = sim.live.mycelium_tiles;
+
+        // Place a fresh human on mycelium and check slowdown under Ctx::mv.
+        let h = sim.agents.push(x, y, HUMAN, 0, 0, 0.0, 1) as usize;
+        sim.agents.behavior[h] = state::H_IDLE;
+        sim.agents.state_t[h] = 255;
+        let (hx0, hy0) = (sim.agents.x[h], sim.agents.y[h]);
+        let mut sim_clean = lab().0;
+        let hc = sim_clean.agents.push(x, y, HUMAN, 0, 0, 0.0, 1) as usize;
+        sim_clean.agents.behavior[hc] = state::H_IDLE;
+        sim_clean.agents.state_t[hc] = 255;
+        // Move both via Ctx::mv with identical heading.
+        {
+            let mut c_myc = Ctx {
+                cult_room: true,
+                a: &mut sim.agents, live: &mut sim.live, rng: &mut sim.rng, p: &sim.params,
+                tracers: &mut sim.tracers, flares: &sim.flares, noise: &mut sim.pending_noise,
+                events: &mut sim.pending_events, deploys: &mut sim.pending_deploys,
+                blob_splits: &mut sim.pending_blob_splits, corpses_out: &mut sim.pending_corpses,
+                tourists_out: &mut sim.pending_tourists,
+                faction_pop: [0; faction::COUNT],
+                tick: 0, night: 0.0, weather: Weather::Clear,
+            };
+            c_myc.mv(h, 0.5, 1.0, false, None);
+        }
+        {
+            let mut c_ok = Ctx {
+                cult_room: true,
+                a: &mut sim_clean.agents, live: &mut sim_clean.live, rng: &mut sim_clean.rng, p: &sim_clean.params,
+                tracers: &mut sim_clean.tracers, flares: &sim_clean.flares, noise: &mut sim_clean.pending_noise,
+                events: &mut sim_clean.pending_events, deploys: &mut sim_clean.pending_deploys,
+                blob_splits: &mut sim_clean.pending_blob_splits, corpses_out: &mut sim_clean.pending_corpses,
+                tourists_out: &mut sim_clean.pending_tourists,
+                faction_pop: [0; faction::COUNT],
+                tick: 0, night: 0.0, weather: Weather::Clear,
+            };
+            c_ok.mv(hc, 0.5, 1.0, false, None);
+        }
+        let d_myc = ((sim.agents.x[h] - hx0).powi(2) + (sim.agents.y[h] - hy0).powi(2)).sqrt();
+        let d_ok = ((sim_clean.agents.x[hc] - x).powi(2) + (sim_clean.agents.y[hc] - y).powi(2)).sqrt();
+        assert!(d_myc < d_ok, "mycelium must slow movement ({d_myc} vs {d_ok})");
+
+        // Place a corpse on the mycelium patch and run past MYCELIUM_EVERY ticks.
+        sim.live.corpses.push(Corpse { x, y, ttl: sim.params.corpse_ttl });
+        let init_spores = (0..sim.agents.len()).filter(|&i| sim.agents.kind[i] == MYCELIUM).count();
+        for _ in 0..(MYCELIUM_EVERY * 2 + 2) {
+            sim.step();
+        }
+        let end_spores = (0..sim.agents.len()).filter(|&i| sim.agents.kind[i] == MYCELIUM).count();
+        assert!(sim.live.mycelium_tiles > init_tiles, "mycelium should spread over walkable tiles");
+        assert!(sim.live.danger_at(x, y) > 0.0, "mycelium should deposit panic/danger pressure");
+        assert!(end_spores > init_spores, "mycelium should reanimate corpse into a spore-walker ({init_spores} -> {end_spores})");
+    }
+
+    #[test]
+    fn configurable_hostility_matrix_toggles_chaos() {
+        let (mut sim, _, _) = lab();
+        assert!(!sim.params.is_hostile(faction::ARMY, faction::RIOT_POLICE));
+        assert!(!sim.params.is_hostile(faction::CIVILIAN, faction::HAZMAT));
+        assert!(!sim.params.is_hostile(faction::HAZMAT, faction::RIOT_POLICE));
+        sim.set_all_vs_all_chaos(true);
+        for a in 0..faction::COUNT as u8 {
+            assert!(!sim.params.is_hostile(a, a));
+            for b in 0..faction::COUNT as u8 {
+                if a != b {
+                    assert!(sim.params.is_hostile(a, b), "chaos mode should make {a} hostile to {b}");
+                }
+            }
+        }
+        sim.set_all_vs_all_chaos(false);
+        assert!(!sim.params.is_hostile(faction::ARMY, faction::RIOT_POLICE));
+        sim.params.set_hostile(faction::ARMY, faction::RIOT_POLICE, true);
+        assert!(sim.params.is_hostile(faction::ARMY, faction::RIOT_POLICE));
+        assert!(sim.params.is_hostile(faction::RIOT_POLICE, faction::ARMY));
+    }
+
+    #[test]
+    fn hazmat_extinguishes_fire_and_erects_quarantine_updating_flow_fields() {
+        let (mut sim, x, y) = lab();
+        assert!(sim.ignite_fire(x + 8.0, y, 0) > 0);
+        assert_eq!(sim.live.fires.len(), 1);
+        let h_cnt = sim.spawn_hazmat(x, y, 2);
+        assert_eq!(h_cnt, 2);
+        // Set first Hazmat directly to extinguish the nearby fire, second to quarantine.
+        sim.agents.goal_x[0] = x + 8.0;
+        sim.agents.goal_y[0] = y;
+        sim.agents.behavior[0] = state::HZ_EXTINGUISH;
+        sim.agents.state_t[0] = 60;
+        sim.agents.cool[1] = 0;
+        sim.agents.behavior[1] = state::HZ_QUARANTINE;
+        sim.agents.state_t[1] = 30;
+        sim.live.rally_dirty = false;
+        for _ in 0..45 {
+            sim.step();
+        }
+        assert!(sim.live.fires.is_empty(), "hazmat should extinguish the nearby fire");
+        assert!(sim.live.quarantines.len() >= 1 || sim.live.rally_dirty || sim.live.evac_stale,
+            "quarantine placement should record a barrier or mark flow fields dirty");
+    }
+
+    #[test]
+    fn scavenger_loots_hoards_and_flees_combat() {
+        let (mut sim, x, y) = lab();
+        assert_eq!(sim.spawn_scavengers(x, y, 1), 1);
+        let si = 0usize;
+        // Simulate looting completion to fill cargo and hoard at a safehouse.
+        sim.agents.cargo[si] = sim.params.scav_carry_cap;
+        sim.agents.behavior[si] = state::SC_HOARD;
+        for _ in 0..5 {
+            sim.step();
+        }
+        assert!(!sim.live.safehouses.is_empty(), "scavenger should establish a safehouse when hoarding");
+        assert!(sim.live.safehouses[0].stash >= sim.params.scav_carry_cap as u16, "safehouse stash should receive cargo");
+
+        // Introduce a nearby hostile zombie and verify scavenger flees combat.
+        let _z = sim.agents.push(sim.agents.x[si] + 5.0, sim.agents.y[si], ZOMBIE, 0, 0, 0.0, 1);
+        sim.agents.ability[si] = 0;
+        sim.step();
+        assert_eq!(sim.agents.behavior[si], state::SC_FLEE, "scavenger must flee active combat");
+    }
+
+    #[test]
+    fn riot_police_holds_chokepoint_pushes_crowd_and_risks_crush() {
+        let (mut sim, x, y) = lab();
+        sim.params.riot_crush_density = 4;
+        assert_eq!(sim.spawn_riot_police(x, y, 1), 1);
+        let mut init_dists = Vec::new();
+        for k in 0..8 {
+            let ang = (k as f32) * std::f32::consts::TAU / 8.0;
+            let cx = x + ang.cos() * 3.0;
+            let cy = y + ang.sin() * 3.0;
+            let h = sim.agents.push(cx, cy, HUMAN, 0, 0, ang, k as u8) as usize;
+            sim.agents.behavior[h] = state::H_FLEE;
+            sim.agents.state_t[h] = 60;
+            init_dists.push(((cx - x).powi(2) + (cy - y).powi(2)).sqrt());
+        }
+        for _ in 0..10 {
+            sim.step();
+        }
+        let max_d = (1..sim.agents.len())
+            .filter(|&k| sim.agents.kind[k] == HUMAN)
+            .map(|k| ((sim.agents.x[k] - x).powi(2) + (sim.agents.y[k] - y).powi(2)).sqrt())
+            .fold(0.0f32, f32::max);
+        assert!(max_d > 3.5, "riot police should push panicking crowd back (max_d={max_d:.2})");
+        assert!(sim.live.riot_crush_events > 0, "dense push should risk crowd crush events");
+    }
+
+    #[test]
+    fn wildlife_follows_scent_to_corpse_and_flanks_in_pack() {
+        let (mut sim, x, y) = lab();
+        // A big carcass: the pack may reach it and start feeding before the first scent tick,
+        // and 600 ticks of meat is only five bites.
+        sim.live.corpses.push(Corpse { x: x + 12.0, y, ttl: 6000 });
+        assert_eq!(sim.spawn_wildlife(x, y, 4), 4);
+        for _ in 0..SCENT_EVERY + 2 {
+            sim.step();
+        }
+        let max_scent = sim.live.scent.iter().copied().fold(0.0f32, f32::max);
+        assert!(max_scent > 0.0, "corpse should emit scent on coarse scent grid");
+        let scav_or_moved = (0..sim.agents.len()).any(|i| {
+            sim.agents.kind[i] == WILDLIFE && (sim.agents.behavior[i] == state::WL_SCAVENGE || sim.agents.x[i] > x + 1.0)
+        });
+        assert!(scav_or_moved, "wildlife pack should react to corpse/scent");
+    }
+
+    #[test]
+    fn rogue_traffic_cruises_road_panics_rams_and_abandons() {
+        let (mut sim, x, y) = lab();
+        assert_eq!(sim.spawn_rogue_traffic(x, y, 1), 1);
+        let car = 0;
+        assert_eq!(sim.agents.kind[car], ROGUE_TRAFFIC);
+        assert_eq!(sim.agents.behavior[car], state::RT_CRUISE);
+        assert!(sim.agents.chassis[car] != u16::MAX);
+        // Spawn a nearby zombie -> rogue car should panic and accelerate/ram.
+        let z = sim.agents.push(x + 8.0, y, ZOMBIE, 0, 0, 0.0, 1) as usize;
+        sim.agents.behavior[z] = state::Z_WANDER;
+        for _ in 0..8 { sim.step(); }
+        let saw_panic = sim.agents.behavior[car] == state::RT_PANIC_RAM;
+        let moved = (sim.agents.x[car] - x).abs() + (sim.agents.y[car] - y).abs() > 0.2;
+        assert!(saw_panic || moved, "rogue car should panic or accelerate near hostile");
+        // Drop HP below abandon threshold -> transitions to RT_ABANDONED.
+        let ci = sim.agents.chassis[car] as usize;
+        sim.live.chassis[ci].hp = 1;
+        sim.live.chassis[ci].max_hp = 12;
+        sim.step();
+        assert_eq!(sim.agents.behavior[car], state::RT_ABANDONED);
+    }
+
+    #[test]
+    fn pigeons_startle_on_gunfire_and_spike_panic_below() {
+        let (mut sim, x, y) = lab();
+        let civ = sim.agents.push(x, y, HUMAN, 0, 0, 0.0, 1) as usize;
+        sim.agents.behavior[civ] = state::H_WANDER;
+        sim.agents.state_t[civ] = 120;
+        assert_eq!(sim.spawn_pigeons(x, y, 6), 6);
+        sim.pending_noise.push(Noise { x, y, r: 40.0, kind: NoiseKind::Gunshot });
+        for _ in 0..DANGER_EVERY + 2 { sim.step(); }
+        let startled = (0..sim.agents.len()).any(|i| sim.agents.kind[i] == PIGEONS && sim.agents.behavior[i] == state::PG_STARTLED);
+        assert!(startled, "gunfire should startle pigeons into PG_STARTLED");
+        let max_danger = sim.live.danger.iter().copied().fold(0.0f32, f32::max);
+        assert!(max_danger > 0.0, "startled pigeons should deposit panic spike into danger grid");
+    }
+
+    #[test]
+    fn tourist_bus_routes_landmarks_drops_oblivious_tourists_and_loops() {
+        let (mut sim, x, y) = lab();
+        sim.live.landmarks = vec![(x + 4.0, y), (x + 40.0, y)];
+        assert_eq!(sim.spawn_tourist_bus(x, y, 1), 1);
+        let bus = 0;
+        assert_eq!(sim.agents.kind[bus], TOURIST_BUS);
+        assert_eq!(sim.agents.behavior[bus], state::TB_ROUTE);
+        // Step enough ticks for bus to reach first landmark and finish drop-off (accounts for LOD stride).
+        for _ in 0..(sim.params.bus_dropoff_ticks as usize + 64) {
+            sim.step();
+        }
+        assert!(sim.live.tourist_dropoffs >= sim.params.bus_tourists_per_stop as u64, "bus should drop off oblivious tourists at landmark");
+        let humans = (0..sim.agents.len()).filter(|&i| sim.agents.kind[i] == HUMAN).count();
+        assert!(humans >= sim.params.bus_tourists_per_stop, "dropped-off tourists should spawn as HUMAN agents");
+        assert_eq!(sim.agents.cargo[bus], 1, "bus should advance to next landmark stop");
+        // Low HP triggers time-loop reset back to stop 0 with full HP.
+        let ci = sim.agents.chassis[bus] as usize;
+        sim.live.chassis[ci].hp = 1;
+        sim.live.chassis[ci].max_hp = 26;
+        sim.step();
+        assert_eq!(sim.agents.cargo[bus], 0, "time-loop reset should return bus to stop 0");
+        assert_eq!(sim.live.chassis[ci].hp, sim.live.chassis[ci].max_hp, "time-loop reset should restore bus HP");
+    }
+
+    #[test]
+    fn mimes_place_invisible_box_updating_flow_fields_and_hijack_abandoned_vehicle() {
+        let (mut sim, x, y) = lab();
+        // Place a mime near a zombie & panic zone (no vehicle) -> places a MIME_BOX tile.
+        assert_eq!(sim.spawn_mimes(x, y, 1), 1);
+        let m = 0;
+        let _z = sim.agents.push(x + 8.0, y, ZOMBIE, 0, 0, 0.0, 2);
+        sim.live.danger.fill(10.0);
+        sim.live.danger_mask.fill(1);
+        sim.agents.ability[m] = 0;
+        for _ in 0..4 { sim.step(); }
+        assert!(!sim.live.mime_boxes.is_empty(), "mime should place a temporary MIME_BOX in a panic zone");
+        let box_li = sim.live.mime_boxes[0].li as usize;
+        assert_eq!(sim.live.tiles[box_li], tile::MIME_BOX);
+        assert_eq!(sim.live.walk[box_li], 0, "MIME_BOX must block walkability / flow fields");
+        assert!(sim.live.evac_stale || sim.live.rally_dirty, "MIME_BOX placement must mark flow fields dirty");
+
+        // Now place an abandoned rogue car next to a fresh mime -> mime hijacks it.
+        let (mut sim2, x2, y2) = lab();
+        assert_eq!(sim2.spawn_rogue_traffic(x2 + 2.0, y2, 1), 1);
+        sim2.agents.behavior[0] = state::RT_ABANDONED;
+        let ci = sim2.agents.chassis[0];
+        assert_eq!(sim2.spawn_mimes(x2, y2, 1), 1);
+        let m2 = 1;
+        sim2.agents.ability[m2] = 0;
+        sim2.agents.phase[m2] = 0;
+        for _ in 0..48 { sim2.step(); }
+        assert!(sim2.live.mime_hijacks >= 1, "mime should hijack nearby abandoned vehicle");
+        let found_driver = (0..sim2.agents.len()).any(|i| sim2.agents.kind[i] == MIMES && sim2.agents.chassis[i] == ci);
+        assert!(found_driver, "hijacking mime should now own the vehicle chassis");
+    }
+
+    #[test]
+    fn faction_config_presets_pure_outbreak_5way_and_17faction_chaos() {
+        let outbreak = FactionConfig::pure_outbreak();
+        assert_eq!(outbreak.preset_label(), "OUTBREAK");
+        assert!(outbreak.is_enabled(faction::CIVILIAN));
+        assert!(outbreak.is_enabled(faction::ZOMBIE));
+        assert!(!outbreak.any_extra_enabled());
+        assert_eq!(outbreak.scaled_count(faction::MIMES, 10), 0);
+
+        let five = FactionConfig::five_way_war();
+        assert_eq!(five.preset_label(), "5-WAY");
+        assert!(five.is_enabled(faction::ARMY));
+        assert!(!five.is_enabled(faction::PIGEONS));
+
+        let mut chaos = FactionConfig::full_chaos();
+        assert_eq!(chaos.preset_label(), "17-CHAOS");
+        for f in 0..faction::COUNT as u8 {
+            assert!(chaos.is_enabled(f));
+        }
+        chaos.set_weight(faction::PIGEONS, 2.5);
+        assert_eq!(chaos.scaled_count(faction::PIGEONS, 4), 10);
+        assert_eq!(FactionConfig::from_preset_name("outbreak").unwrap().preset_label(), "OUTBREAK");
+        assert_eq!(FactionConfig::from_preset_name("5way").unwrap().preset_label(), "5-WAY");
+        assert_eq!(FactionConfig::from_preset_name("chaos").unwrap().preset_label(), "17-CHAOS");
+        assert_eq!(FactionConfig::faction_id_by_name("mimes"), Some(faction::MIMES));
+        assert_eq!(FactionConfig::faction_id_by_name("rogue"), Some(faction::ROGUE_TRAFFIC));
+    }
+
+    #[test]
+    fn faction_spawn_caps_bound_blob_mycelium_hive_and_factory() {
+        let mut sim = Sim::new(42);
+        sim.agents.clear();
+        sim.live.chassis.clear();
+        sim.live.hives.clear();
+        sim.live.factories.clear();
+        sim.live.corpses.clear();
+        sim.live.mycelium_tiles = 0;
+        sim.live.mycelium_coarse.fill(0.0);
+
+        let (cx, cy) = sim.world.cities[sim.live.city].center_units();
+        let (x, y) = sim.nearest_walkable(cx, cy).expect("walkable center");
+
+        // 1. Blob splits stop at caps[BLOB] without shrinking the parent Blob when capped.
+        sim.params.factions.set_cap(faction::BLOB, 2);
+        sim.params.max_blobs = 10;
+        let b0 = sim.spawn_blob(x, y, 12.0).expect("first blob");
+        assert!(sim.spawn_blob(x + 6.0, y, 6.0).is_some());
+        assert!(sim.spawn_blob(x + 12.0, y, 6.0).is_none(), "spawn_blob respects cap");
+        let ch0 = sim.agents.chassis[b0] as usize;
+        let mass_before = sim.live.chassis[ch0].mass;
+        sim.agents.behavior[b0] = state::B_SPLIT;
+        sim.pending_blob_splits.clear();
+        {
+            let mut ctx = Ctx {
+                cult_room: true,
+                a: &mut sim.agents, live: &mut sim.live, rng: &mut sim.rng, p: &sim.params,
+                tracers: &mut sim.tracers, flares: &sim.flares, noise: &mut sim.pending_noise,
+                events: &mut sim.pending_events, deploys: &mut sim.pending_deploys,
+                blob_splits: &mut sim.pending_blob_splits, corpses_out: &mut sim.pending_corpses,
+                tourists_out: &mut sim.pending_tourists,
+                faction_pop: {
+                    let mut fp = [0; faction::COUNT];
+                    fp[faction::BLOB as usize] = 2;
+                    fp
+                },
+                tick: 0, night: 0.0, weather: Weather::Clear,
+            };
+            ctx.b_split(b0 as u32);
+        }
+        assert!(sim.pending_blob_splits.is_empty(), "capped blob must not queue split");
+        assert_eq!(sim.live.chassis[ch0].mass, mass_before, "capped blob must not halve mass");
+        assert_eq!(sim.agents.behavior[b0], state::B_OOZE, "capped blob returns to B_OOZE");
+
+        // 2. Mycelium corpse reanimation stops at caps[MYCELIUM].
+        sim.params.factions.set_cap(faction::MYCELIUM, 2);
+        let _ = sim.seed_mycelium(x, y, 2);
+        assert_eq!(sim.faction_count(faction::MYCELIUM), 2);
+        sim.live.corpses.push(Corpse { x, y, ttl: sim.params.corpse_ttl });
+        sim.tick = MYCELIUM_EVERY;
+        sim.update_mycelium();
+        assert_eq!(sim.faction_count(faction::MYCELIUM), 2, "mycelium reanimation respects cap");
+        assert_eq!(sim.live.corpses.len(), 1, "corpse remains un-reanimated when capped");
+
+        // 3. Alien Hive incubation stops at caps[ALIEN], preserves hosts, and resumes when one dies.
+        sim.params.factions.set_cap(faction::ALIEN, 1);
+        sim.params.alien_gestation_ticks = 2;
+        sim.live.hives.push(Hive { tx: 0, ty: 0, x, y, hosts: 2, gestation: 0 });
+        assert_eq!(sim.spawn_aliens(x, y, 3), 1, "spawn_aliens respects cap");
+        sim.update_structures();
+        sim.update_structures();
+        assert_eq!(sim.faction_count(faction::ALIEN), 1);
+        assert_eq!(sim.live.hives[0].hosts, 2, "hive preserves hosts when capped");
+        assert_eq!(sim.live.hives[0].gestation, 2, "hive clamps gestation at ready when capped");
+        // Kill the existing alien; next update should incubate immediately.
+        let a_idx = (0..sim.agents.len()).find(|&i| sim.agents.kind[i] == ALIEN).unwrap();
+        sim.agents.flags[a_idx] |= flag::DEAD;
+        sim.update_structures();
+        assert_eq!(sim.faction_count(faction::ALIEN), 1, "hive resumes once slot opens");
+        assert_eq!(sim.live.hives[0].hosts, 1);
+
+        // 4. Robot Factory production stops at caps[ROBOT], preserves materials, and resumes when one dies.
+        sim.params.factions.set_cap(faction::ROBOT, 1);
+        sim.params.robot_build_cost = 2;
+        sim.params.robot_build_ticks = 2;
+        sim.live.factories.push(Factory { tx: 0, ty: 0, x, y, materials: 4, progress: 0 });
+        assert_eq!(sim.spawn_robots(x, y, 3), 1, "spawn_robots respects cap");
+        sim.update_structures();
+        sim.update_structures();
+        assert_eq!(sim.faction_count(faction::ROBOT), 1);
+        assert_eq!(sim.live.factories[0].materials, 4, "factory preserves materials when capped");
+        assert_eq!(sim.live.factories[0].progress, 2, "factory clamps progress at ready when capped");
+        let r_idx = (0..sim.agents.len()).find(|&i| sim.agents.kind[i] == ROBOT).unwrap();
+        sim.agents.flags[r_idx] |= flag::DEAD;
+        sim.update_structures();
+        assert_eq!(sim.faction_count(faction::ROBOT), 1, "factory resumes once slot opens");
+        assert_eq!(sim.live.factories[0].materials, 2);
+
+        // 5. Setting cap to 0 means uncapped (bounded only by POOL).
+        sim.params.factions.set_cap(faction::ROBOT, 0);
+        assert_eq!(sim.params.effective_faction_cap(faction::ROBOT), POOL);
+        assert_eq!(sim.spawn_robots(x, y, 3), 3, "cap=0 allows spawning freely");
+    }
 }

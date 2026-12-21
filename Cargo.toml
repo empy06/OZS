@@ -1,6 +1,6 @@
 [package]
 name = "ozs"
-version = "0.3.1"
+version = "0.5.0"
 edition = "2021"
 description = "Open Zombie Sandbox: a multi-city top-down zombie outbreak sim with SoA agents, flow fields, LOD and indexed 4x4 sprites."
 license = "MIT"
