@@ -1,4 +1,5 @@
 # Legend: . empty   o head   H human body   z zombie body   c claw
+# Kinds: human, zombie, screamer (a zombie variant; same symbols as zombie).
 # Author facing north. E / S / W are baked by rotation at startup.
 
 [4x4 human.idle]
@@ -66,3 +67,37 @@ c z c
 . . c
 c z c
 . z .
+
+# Screamer: taller body, arms thrown wide.
+[4x4 screamer.idle]
+c . . c
+. z z .
+c z z c
+. z z .
+
+[4x4 screamer.reachA]
+c . . .
+. z z c
+c z z .
+. z z .
+
+[4x4 screamer.reachB]
+. . . c
+c z z .
+. z z c
+. z z .
+
+[3x3 screamer.idle]
+c . c
+. z .
+c z c
+
+[3x3 screamer.reachA]
+c . .
+. z c
+c z .
+
+[3x3 screamer.reachB]
+. . c
+c z .
+. z c
