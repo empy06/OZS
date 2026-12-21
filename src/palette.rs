@@ -34,7 +34,11 @@ pub mod slot {
     pub const SHRINE_TILE: u8 = 26;
     /// Alien blood: acid green.
     pub const ALIEN_BLOOD: u8 = 27;
-    pub const COUNT: usize = 28;
+    pub const ARMY_BODY: u8 = 28;
+    pub const ARMY_ACCENT: u8 = 29;
+    pub const ARMY_VEH: u8 = 30;
+    pub const OUTPOST_TILE: u8 = 31;
+    pub const COUNT: usize = 32;
 }
 
 pub struct Palette {
@@ -74,6 +78,10 @@ pub const URBAN_TRIAGE: Palette = Palette {
         0x334155, // factory tile (industrial pad)
         0x78350f, // shrine tile (ritual stone)
         0x22c55e, // alien blood (acid green)
+        0x4d6b3c, // army body (olive drab)
+        0xd6c79c, // army accent (khaki/helmet)
+        0x365314, // army vehicle hull (dark olive)
+        0x475569, // outpost tile (motor-pool pad)
     ],
 };
 
@@ -84,7 +92,7 @@ pub const TWO_BIT: Palette = Palette {
     name: "2-BIT",
     rgb: [
         T[1], T[1], T[1], T[1], T[1], T[2], T[2], T[0], T[0], T[3], T[3], T[3], T[0], T[0], T[1], T[1], T[0],
-        T[2], T[0], T[3], T[0], T[2], T[0], T[1], T[3], T[2], T[2], T[3],
+        T[2], T[0], T[3], T[0], T[2], T[0], T[1], T[3], T[2], T[2], T[3], T[2], T[0], T[3], T[2],
     ],
 };
 
@@ -106,8 +114,8 @@ pub fn with_night(p: usize, night: f32) -> [u32; slot::COUNT] {
     if night <= 0.0 { return base; }
     if p == 1 {
         if night < 0.5 { return base; }
-        //            empty land  asph  side  floor wall  barr  hbody hhead zbody zclaw blood flare flash civic park  cop   cbody cacc  abody aclaw rbody reye  harv  hive  fact  shrn  ablood
-        let map = [2usize, 2, 2, 2, 2, 3, 3, 0, 0, 1, 1, 3, 0, 0, 2, 2, 0, 1, 0, 1, 0, 1, 0, 2, 3, 3, 3, 3];
+        //            empty land  asph  side  floor wall  barr  hbody hhead zbody zclaw blood flare flash civic park  cop   cbody cacc  abody aclaw rbody reye  harv  hive  fact  shrn  ablood army  aacc  aveh  opst
+        let map = [2usize, 2, 2, 2, 2, 3, 3, 0, 0, 1, 1, 3, 0, 0, 2, 2, 0, 1, 0, 1, 0, 1, 0, 2, 3, 3, 3, 3, 1, 0, 1, 3];
         let mut out = base;
         for (k, m) in map.iter().enumerate() { out[k] = T[*m]; }
         return out;
@@ -117,9 +125,9 @@ pub fn with_night(p: usize, night: f32) -> [u32; slot::COUNT] {
     for (k, c) in out.iter_mut().enumerate() {
         let t = match k as u8 {
             slot::LAND | slot::ASPHALT | slot::SIDEWALK | slot::FLOOR | slot::CIVIC | slot::PARK | slot::HARVESTED => 0.7,
-            slot::WALL | slot::BARRICADE | slot::HIVE_TILE | slot::FACTORY_TILE | slot::SHRINE_TILE => 0.6,
-            slot::HUMAN_BODY | slot::COP_BODY | slot::ZOMBIE_BODY | slot::CULT_BODY | slot::ALIEN_BODY | slot::ROBOT_BODY => 0.3,
-            slot::HUMAN_HEAD => 0.15,
+            slot::WALL | slot::BARRICADE | slot::HIVE_TILE | slot::FACTORY_TILE | slot::SHRINE_TILE | slot::OUTPOST_TILE => 0.6,
+            slot::HUMAN_BODY | slot::COP_BODY | slot::ZOMBIE_BODY | slot::CULT_BODY | slot::ALIEN_BODY | slot::ROBOT_BODY | slot::ARMY_BODY | slot::ARMY_VEH => 0.3,
+            slot::HUMAN_HEAD | slot::ARMY_ACCENT => 0.15,
             _ => 0.0,
         };
         *c = mix(*c, dark, t * night);

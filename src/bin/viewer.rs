@@ -106,6 +106,10 @@ fn main() {
             let (wx, wy) = cam.to_world(mx, my, fw, fh);
             sim.spawn_robots(wx, wy, 5);
         }
+        if win.is_key_pressed(Key::M, KeyRepeat::No) {
+            let (wx, wy) = cam.to_world(mx, my, fw, fh);
+            sim.spawn_army(wx, wy, 4, 1);
+        }
         if win.is_key_pressed(Key::R, KeyRepeat::No) { sim.cycle_weather(); }
         if win.is_key_pressed(Key::H, KeyRepeat::No) { r.show_danger = !r.show_danger; }
 

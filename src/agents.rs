@@ -7,33 +7,38 @@ pub const ZOMBIE: u8 = 2;
 pub const CULTIST: u8 = 3;
 pub const ALIEN: u8 = 4;
 pub const ROBOT: u8 = 5;
+pub const ARMY: u8 = 6;
 
-/// Compact 5-faction IDs and all-vs-all bitmask hostility lookup table.
-/// Keeping hostility in a fixed `[u8; 5]` mask table avoids nested branching in hot loops.
+/// Compact 6-faction IDs and bitmask hostility lookup table.
+/// Keeping hostility in a fixed `[u8; 6]` mask table avoids nested branching in hot loops.
+/// `CIVILIAN` and `ARMY` are mutually non-hostile; all other cross-faction pairs are hostile.
 pub mod faction {
     pub const CIVILIAN: u8 = 0;
     pub const ZOMBIE: u8 = 1;
     pub const CULT: u8 = 2;
     pub const ALIEN: u8 = 3;
     pub const ROBOT: u8 = 4;
-    pub const COUNT: usize = 5;
-    pub const NAMES: [&str; COUNT] = ["CIVILIAN", "ZOMBIE", "CULT", "ALIEN", "ROBOT"];
+    pub const ARMY: u8 = 5;
+    pub const COUNT: usize = 6;
+    pub const NAMES: [&str; COUNT] = ["CIVILIAN", "ZOMBIE", "CULT", "ALIEN", "ROBOT", "ARMY"];
 
-    /// Bitmask covering all 5 factions (`0b1_1111`).
+    /// Bitmask covering all 6 factions (`0b11_1111`).
     pub const ALL_MASK: u8 = (1 << COUNT) - 1;
 
-    /// All-vs-all hostility: every faction is hostile to every other faction.
+    /// Hostility mask table: `CIVILIAN` and `ARMY` are friendly to each other;
+    /// `ZOMBIE`, `CULT`, `ALIEN`, and `ROBOT` are hostile to every other faction.
     pub const HOSTILITY_MASK: [u8; COUNT] = [
-        ALL_MASK & !(1 << CIVILIAN),
+        ALL_MASK & !(1 << CIVILIAN) & !(1 << ARMY),
         ALL_MASK & !(1 << ZOMBIE),
         ALL_MASK & !(1 << CULT),
         ALL_MASK & !(1 << ALIEN),
         ALL_MASK & !(1 << ROBOT),
+        ALL_MASK & !(1 << ARMY) & !(1 << CIVILIAN),
     ];
 
-    /// Maps compact agent `kind` IDs (`HUMAN`/`INFECTED`/`ZOMBIE`/`CULTIST`/`ALIEN`/`ROBOT`)
+    /// Maps compact agent `kind` IDs (`HUMAN`/`INFECTED`/`ZOMBIE`/`CULTIST`/`ALIEN`/`ROBOT`/`ARMY`)
     /// to their faction ID. `HUMAN` and `INFECTED` share `CIVILIAN`.
-    pub const KIND_TO_FACTION: [u8; 6] = [CIVILIAN, CIVILIAN, ZOMBIE, CULT, ALIEN, ROBOT];
+    pub const KIND_TO_FACTION: [u8; 7] = [CIVILIAN, CIVILIAN, ZOMBIE, CULT, ALIEN, ROBOT, ARMY];
 
     #[inline]
     pub const fn of_kind(kind: u8) -> u8 {
@@ -148,7 +153,16 @@ pub mod state {
     pub const R_RETURN: u8 = 40;
     pub const R_BUILD: u8 = 41;
     pub const R_ELIMINATE: u8 = 42;
-    pub const COUNT: usize = 43;
+    /// Cultist evasion / crowd-shielding & tactical scatter.
+    pub const C_EVADE: u8 = 43;
+    pub const C_SCATTER: u8 = 44;
+    /// Army FSM (shared by infantry and vehicle chassis).
+    pub const M_PATROL: u8 = 45;
+    pub const M_ADVANCE: u8 = 46;
+    pub const M_SUPPRESS: u8 = 47;
+    pub const M_REGROUP: u8 = 48;
+    pub const M_RTB: u8 = 49;
+    pub const COUNT: usize = 50;
     pub const NAMES: [&str; COUNT] = [
         "IDLE", "WANDER", "ALERT", "FLEE", "AVOID", "EVAC", "Z-WANDER", "HUNT", "LURED", "CHASE",
         "GRABBED", "INVESTIGATE", "SCREAM", "FEED", "RALLY", "HOLD", "FORTIFY", "LEAD", "FOLLOW", "SIEGE", "BASH",
@@ -157,10 +171,12 @@ pub mod state {
         "C-PATROL", "C-APPROACH", "C-CONVERT", "C-GATHER", "C-RETREAT", "C-FIGHT",
         "A-LURK", "A-AMBUSH", "A-CARRY", "A-DELIVER", "A-HIVE", "A-DEFEND",
         "R-SCOUT", "R-HARVEST", "R-RETURN", "R-BUILD", "R-ELIM",
+        "C-EVADE", "C-SCATTER",
+        "M-PATROL", "M-ADVANCE", "M-SUPPRESS", "M-REGROUP", "M-RTB",
     ];
 }
 
-/// Zombie variants (`Agents::variant`).
+/// Zombie and Army variants (`Agents::variant`).
 pub mod variant {
     pub const NORMAL: u8 = 0;
     pub const SCREAMER: u8 = 1;
@@ -168,6 +184,10 @@ pub mod variant {
     pub const BRUTE: u8 = 2;
     /// Fast flanker/chaser variant with higher top speed and faster animation cycle.
     pub const SPRINTER: u8 = 3;
+    /// Army foot infantry.
+    pub const ARMY_INFANTRY: u8 = 0;
+    /// Army armored vehicle backed by `Live::chassis`.
+    pub const ARMY_VEHICLE: u8 = 1;
 }
 
 #[derive(Default)]
@@ -214,6 +234,13 @@ pub struct Agents {
     pub partner: Vec<u32>,
     /// Robot harvested material count / Cultist current GOAP goal ID.
     pub cargo: Vec<u8>,
+    /// Cultist disguise state: `0` = exposed, `1` = steady Civilian disguise,
+    /// `>= 2` = active blend-in grace window (`disguise - 1` ticks remaining).
+    pub disguise: Vec<u16>,
+    /// Ticks left before an exposed Cultist can re-blend into Civilian disguise.
+    pub exposure: Vec<u16>,
+    /// Index into `Live::chassis` for multi-cell vehicles (`u16::MAX` = foot agent).
+    pub chassis: Vec<u16>,
 }
 
 macro_rules! each_field {
@@ -225,6 +252,7 @@ macro_rules! each_field {
         $s.variant.$m($($a),*); $s.goal_x.$m($($a),*); $s.goal_y.$m($($a),*); $s.ability.$m($($a),*);
         $s.leader.$m($($a),*); $s.squad.$m($($a),*); $s.home.$m($($a),*);
         $s.partner.$m($($a),*); $s.cargo.$m($($a),*);
+        $s.disguise.$m($($a),*); $s.exposure.$m($($a),*); $s.chassis.$m($($a),*);
     };
 }
 
@@ -249,14 +277,19 @@ impl Agents {
             CULTIST => state::C_PATROL,
             ALIEN => state::A_LURK,
             ROBOT => state::R_SCOUT,
+            ARMY => state::M_PATROL,
             _ => state::H_WANDER,
         };
+        let init_ammo = if kind == ARMY { 12 } else if flags & flag::ARMED != 0 { 6 } else { 0 };
         self.behavior.push(init_behavior);
-        self.state_t.push(phase); self.cool.push(0); self.ammo.push(if flags & flag::ARMED != 0 { 6 } else { 0 });
+        self.state_t.push(phase); self.cool.push(0); self.ammo.push(init_ammo);
         self.facing.push(phase & 3); self.phase.push(phase); self.flash.push(0); self.hit.push(0); self.gate.push(255);
         self.variant.push(variant::NORMAL); self.goal_x.push(x); self.goal_y.push(y); self.ability.push(0);
         self.leader.push(NO_AGENT); self.squad.push(0); self.home.push(0);
         self.partner.push(NO_AGENT); self.cargo.push(0);
+        self.disguise.push(if kind == CULTIST { 1 } else { 0 });
+        self.exposure.push(0);
+        self.chassis.push(u16::MAX);
         i
     }
 
@@ -325,22 +358,31 @@ mod tests {
         for a in 0..faction::COUNT as u8 {
             assert!(!faction::is_hostile(a, a), "faction {} must not be hostile to itself", faction::NAMES[a as usize]);
             for b in 0..faction::COUNT as u8 {
-                if a != b {
-                    assert!(
-                        faction::is_hostile(a, b),
-                        "{} should be hostile to {}",
-                        faction::NAMES[a as usize],
-                        faction::NAMES[b as usize]
-                    );
-                    assert_eq!(faction::is_hostile(a, b), faction::is_hostile(b, a));
-                }
+                if a == b { continue; }
+                let friendly_pair = (a == faction::CIVILIAN && b == faction::ARMY)
+                    || (a == faction::ARMY && b == faction::CIVILIAN);
+                assert_eq!(
+                    faction::is_hostile(a, b),
+                    !friendly_pair,
+                    "{} vs {} hostility mismatch",
+                    faction::NAMES[a as usize],
+                    faction::NAMES[b as usize]
+                );
+                assert_eq!(faction::is_hostile(a, b), faction::is_hostile(b, a));
             }
         }
         assert_eq!(faction::of_kind(HUMAN), faction::CIVILIAN);
         assert_eq!(faction::of_kind(INFECTED), faction::CIVILIAN);
+        assert_eq!(faction::of_kind(ARMY), faction::ARMY);
         assert!(!faction::kinds_hostile(HUMAN, INFECTED));
+        assert!(!faction::kinds_hostile(HUMAN, ARMY));
+        assert!(!faction::kinds_hostile(ARMY, HUMAN));
         assert!(faction::kinds_hostile(HUMAN, ZOMBIE));
         assert!(faction::kinds_hostile(HUMAN, CULTIST));
+        assert!(faction::kinds_hostile(ARMY, ZOMBIE));
+        assert!(faction::kinds_hostile(ARMY, CULTIST));
+        assert!(faction::kinds_hostile(ARMY, ALIEN));
+        assert!(faction::kinds_hostile(ARMY, ROBOT));
         assert!(faction::kinds_hostile(ZOMBIE, ALIEN));
         assert!(faction::kinds_hostile(ALIEN, ROBOT));
         assert!(faction::kinds_hostile(ROBOT, CULTIST));
