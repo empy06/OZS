@@ -2,14 +2,15 @@ name: release
 
 # Publishes a GitHub Release with the Windows build attached.
 # Start it by pushing a version tag (git tag v0.2.0 && git push origin v0.2.0),
-# or from the Actions tab: "release" → "Run workflow" → enter a tag like v0.2.0.
+# or from the Actions tab: "release" → "Run workflow" → enter a version like 0.31.
+# Put the player-facing "What's new" for that version in .github/changes/<version>.md.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Version tag, e.g. v0.2.0"
+        description: "Version, e.g. 0.31"
         required: true
 
 permissions:
@@ -43,7 +44,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # "What's new" for this version (if written), then the standing description;
+          # GitHub appends the list of merged pull requests since the previous release.
+          : > notes.md
+          if [ -f ".github/changes/$TAG.md" ]; then cat ".github/changes/$TAG.md" >> notes.md; printf '\n---\n\n' >> notes.md; fi
+          cat .github/release-notes.md >> notes.md
           gh release create "$TAG" "OpenZombieSandbox-$TAG-windows.zip" \
             --title "Open Zombie Sandbox $TAG" \
-            --notes-file .github/release-notes.md \
+            --notes-file notes.md --generate-notes \
             --target "${{ github.sha }}"
