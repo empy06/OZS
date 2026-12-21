@@ -34,6 +34,9 @@ cargo test --release
 | X | airstrike at the cursor |
 | R | cycle weather (clear → rain → fog) |
 | H | danger heatmap on / off |
+| K | spawn 5 cultists at the cursor |
+| V | spawn 5 aliens at the cursor |
+| B | spawn 5 robots at the cursor |
 
 If a `sprites.txt` exists in the working directory, the viewer loads it in place of the built-in table (`assets/sprites.txt`). Invalid tables are reported line by line, and the viewer falls back to the defaults.
 
@@ -231,6 +234,20 @@ Every push builds `OpenZombieSandbox.exe` on GitHub Actions (`.github/workflows/
 - **Bench telemetry:** `--weather <clear|rain|fog|auto>`, `--supply-every <secs>`, `--no-sprinters`, `--danger-overlay`, `--csv <path>` and `--json <path>`.
 
 These came from a fork (PlayG); merged in with no change to tick cost (5.4–5.8 ms mean over 3 min, same as before) or frame rate.
+
+## Factions and organic cities
+
+Five factions share one hostility table (`agents::faction`), and by default every faction is hostile to every other one. Survivors flee from and shoot at any hostile, not only zombies. Zombies kill non-human hostiles outright instead of infecting them.
+
+- **Cults** (hybrid bounded GOAP + FSM): patrol, approach and convert humans, gather into congregations that raise Shrines, and retreat or fight when outnumbered.
+- **Aliens:** lurk and ambush, capture humans and carry them to Hives, which incubate the hosts into new Aliens.
+- **Robots:** scout, harvest scenery for materials, return them to Factories that build more Robots, and shoot hostiles in range.
+
+None of these three spawn on their own. Use K, V and B in the viewer, or `Sim::spawn_cultists` / `spawn_aliens` / `spawn_robots`.
+
+Cities are now organic rather than a grid: an irregular outline with a ring road, radial avenues meeting at a central plaza, and side streets in between. The same populations live in less walkable space, so crowds are denser. That costs tick time: 8.0 ms mean against 4.7 ms on the grid cities, mostly in separation. Frame rate at 4× speed drops from 56–61 fps to 36–40.
+
+These came from the PlayG fork (TICKET-1628).
 
 ## Licence
 

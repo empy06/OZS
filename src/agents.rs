@@ -4,6 +4,66 @@
 pub const HUMAN: u8 = 0;
 pub const INFECTED: u8 = 1;
 pub const ZOMBIE: u8 = 2;
+pub const CULTIST: u8 = 3;
+pub const ALIEN: u8 = 4;
+pub const ROBOT: u8 = 5;
+
+/// Compact 5-faction IDs and all-vs-all bitmask hostility lookup table.
+/// Keeping hostility in a fixed `[u8; 5]` mask table avoids nested branching in hot loops.
+pub mod faction {
+    pub const CIVILIAN: u8 = 0;
+    pub const ZOMBIE: u8 = 1;
+    pub const CULT: u8 = 2;
+    pub const ALIEN: u8 = 3;
+    pub const ROBOT: u8 = 4;
+    pub const COUNT: usize = 5;
+    pub const NAMES: [&str; COUNT] = ["CIVILIAN", "ZOMBIE", "CULT", "ALIEN", "ROBOT"];
+
+    /// Bitmask covering all 5 factions (`0b1_1111`).
+    pub const ALL_MASK: u8 = (1 << COUNT) - 1;
+
+    /// All-vs-all hostility: every faction is hostile to every other faction.
+    pub const HOSTILITY_MASK: [u8; COUNT] = [
+        ALL_MASK & !(1 << CIVILIAN),
+        ALL_MASK & !(1 << ZOMBIE),
+        ALL_MASK & !(1 << CULT),
+        ALL_MASK & !(1 << ALIEN),
+        ALL_MASK & !(1 << ROBOT),
+    ];
+
+    /// Maps compact agent `kind` IDs (`HUMAN`/`INFECTED`/`ZOMBIE`/`CULTIST`/`ALIEN`/`ROBOT`)
+    /// to their faction ID. `HUMAN` and `INFECTED` share `CIVILIAN`.
+    pub const KIND_TO_FACTION: [u8; 6] = [CIVILIAN, CIVILIAN, ZOMBIE, CULT, ALIEN, ROBOT];
+
+    #[inline]
+    pub const fn of_kind(kind: u8) -> u8 {
+        if (kind as usize) < KIND_TO_FACTION.len() {
+            KIND_TO_FACTION[kind as usize]
+        } else {
+            CIVILIAN
+        }
+    }
+
+    #[inline]
+    pub const fn bit(f: u8) -> u8 {
+        1u8 << f
+    }
+
+    #[inline]
+    pub const fn hostile_mask(f: u8) -> u8 {
+        HOSTILITY_MASK[f as usize]
+    }
+
+    #[inline]
+    pub const fn is_hostile(a: u8, b: u8) -> bool {
+        (HOSTILITY_MASK[a as usize] & (1u8 << b)) != 0
+    }
+
+    #[inline]
+    pub const fn kinds_hostile(ka: u8, kb: u8) -> bool {
+        is_hostile(of_kind(ka), of_kind(kb))
+    }
+}
 
 pub mod flag {
     pub const ARMED: u8 = 1;
@@ -66,11 +126,37 @@ pub mod state {
     pub const H_GUARD: u8 = 23;
     /// Night: heading indoors.
     pub const H_SHELTER: u8 = 24;
-    pub const COUNT: usize = 25;
+    /// Held captive by a carrying Alien.
+    pub const H_CAPTURED: u8 = 25;
+    /// Cults (hybrid bounded GOAP + FSM).
+    pub const C_PATROL: u8 = 26;
+    pub const C_APPROACH: u8 = 27;
+    pub const C_CONVERT: u8 = 28;
+    pub const C_GATHER: u8 = 29;
+    pub const C_RETREAT: u8 = 30;
+    pub const C_FIGHT: u8 = 31;
+    /// Aliens (Xenomorph-style FSM).
+    pub const A_LURK: u8 = 32;
+    pub const A_AMBUSH: u8 = 33;
+    pub const A_CARRY: u8 = 34;
+    pub const A_DELIVER: u8 = 35;
+    pub const A_BUILD_HIVE: u8 = 36;
+    pub const A_DEFEND: u8 = 37;
+    /// Robots (scenery harvesting + Factories FSM).
+    pub const R_SCOUT: u8 = 38;
+    pub const R_HARVEST: u8 = 39;
+    pub const R_RETURN: u8 = 40;
+    pub const R_BUILD: u8 = 41;
+    pub const R_ELIMINATE: u8 = 42;
+    pub const COUNT: usize = 43;
     pub const NAMES: [&str; COUNT] = [
         "IDLE", "WANDER", "ALERT", "FLEE", "AVOID", "EVAC", "Z-WANDER", "HUNT", "LURED", "CHASE",
         "GRABBED", "INVESTIGATE", "SCREAM", "FEED", "RALLY", "HOLD", "FORTIFY", "LEAD", "FOLLOW", "SIEGE", "BASH",
         "CONCEAL", "QUEUE", "GUARD", "SHELTER",
+        "CAPTURED",
+        "C-PATROL", "C-APPROACH", "C-CONVERT", "C-GATHER", "C-RETREAT", "C-FIGHT",
+        "A-LURK", "A-AMBUSH", "A-CARRY", "A-DELIVER", "A-HIVE", "A-DEFEND",
+        "R-SCOUT", "R-HARVEST", "R-RETURN", "R-BUILD", "R-ELIM",
     ];
 }
 
@@ -124,6 +210,10 @@ pub struct Agents {
     pub squad: Vec<u8>,
     /// Holders: the building id (world index + 1) they're holding, 0 = none.
     pub home: Vec<u16>,
+    /// Bidirectional Alien↔Victim capture index, or Cultist→Target conversion index (`NO_AGENT` = none).
+    pub partner: Vec<u32>,
+    /// Robot harvested material count / Cultist current GOAP goal ID.
+    pub cargo: Vec<u8>,
 }
 
 macro_rules! each_field {
@@ -134,6 +224,7 @@ macro_rules! each_field {
         $s.phase.$m($($a),*); $s.flash.$m($($a),*); $s.hit.$m($($a),*); $s.gate.$m($($a),*);
         $s.variant.$m($($a),*); $s.goal_x.$m($($a),*); $s.goal_y.$m($($a),*); $s.ability.$m($($a),*);
         $s.leader.$m($($a),*); $s.squad.$m($($a),*); $s.home.$m($($a),*);
+        $s.partner.$m($($a),*); $s.cargo.$m($($a),*);
     };
 }
 
@@ -153,11 +244,19 @@ impl Agents {
         let i = self.len() as u32;
         self.x.push(x); self.y.push(y); self.px.push(x); self.py.push(y);
         self.heading.push(heading); self.kind.push(kind); self.flags.push(flags); self.timer.push(timer);
-        self.behavior.push(if kind == ZOMBIE { state::Z_WANDER } else { state::H_WANDER });
+        let init_behavior = match kind {
+            ZOMBIE => state::Z_WANDER,
+            CULTIST => state::C_PATROL,
+            ALIEN => state::A_LURK,
+            ROBOT => state::R_SCOUT,
+            _ => state::H_WANDER,
+        };
+        self.behavior.push(init_behavior);
         self.state_t.push(phase); self.cool.push(0); self.ammo.push(if flags & flag::ARMED != 0 { 6 } else { 0 });
         self.facing.push(phase & 3); self.phase.push(phase); self.flash.push(0); self.hit.push(0); self.gate.push(255);
         self.variant.push(variant::NORMAL); self.goal_x.push(x); self.goal_y.push(y); self.ability.push(0);
         self.leader.push(NO_AGENT); self.squad.push(0); self.home.push(0);
+        self.partner.push(NO_AGENT); self.cargo.push(0);
         i
     }
 
@@ -203,13 +302,47 @@ impl Agents {
                 i += 1;
             }
         }
-        if removed > 0 && self.leader.iter().any(|&l| l != NO_AGENT) {
+        if removed > 0 && (self.leader.iter().any(|&l| l != NO_AGENT) || self.partner.iter().any(|&p| p != NO_AGENT)) {
             let mut remap = vec![NO_AGENT; n];
             for (k, &orig) in scratch.iter().enumerate() { remap[orig as usize] = k as u32; }
             for l in self.leader.iter_mut() {
                 if *l != NO_AGENT { *l = remap.get(*l as usize).copied().unwrap_or(NO_AGENT); }
             }
+            for p in self.partner.iter_mut() {
+                if *p != NO_AGENT { *p = remap.get(*p as usize).copied().unwrap_or(NO_AGENT); }
+            }
         }
         removed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn faction_hostility_matrix_is_all_vs_all_and_irreflexive() {
+        for a in 0..faction::COUNT as u8 {
+            assert!(!faction::is_hostile(a, a), "faction {} must not be hostile to itself", faction::NAMES[a as usize]);
+            for b in 0..faction::COUNT as u8 {
+                if a != b {
+                    assert!(
+                        faction::is_hostile(a, b),
+                        "{} should be hostile to {}",
+                        faction::NAMES[a as usize],
+                        faction::NAMES[b as usize]
+                    );
+                    assert_eq!(faction::is_hostile(a, b), faction::is_hostile(b, a));
+                }
+            }
+        }
+        assert_eq!(faction::of_kind(HUMAN), faction::CIVILIAN);
+        assert_eq!(faction::of_kind(INFECTED), faction::CIVILIAN);
+        assert!(!faction::kinds_hostile(HUMAN, INFECTED));
+        assert!(faction::kinds_hostile(HUMAN, ZOMBIE));
+        assert!(faction::kinds_hostile(HUMAN, CULTIST));
+        assert!(faction::kinds_hostile(ZOMBIE, ALIEN));
+        assert!(faction::kinds_hostile(ALIEN, ROBOT));
+        assert!(faction::kinds_hostile(ROBOT, CULTIST));
     }
 }
