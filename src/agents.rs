@@ -238,7 +238,9 @@ pub mod state {
     pub const M_SUPPRESS: u8 = 47;
     pub const M_REGROUP: u8 = 48;
     pub const M_RTB: u8 = 49;
-    pub const COUNT: usize = 50;
+    pub const M_ENGAGE: u8 = 50;
+    pub const M_DEPLOY: u8 = 51;
+    pub const COUNT: usize = 52;
     pub const NAMES: [&str; COUNT] = [
         "IDLE", "WANDER", "ALERT", "FLEE", "AVOID", "EVAC", "Z-WANDER", "HUNT", "LURED", "CHASE",
         "GRABBED", "INVESTIGATE", "SCREAM", "FEED", "RALLY", "HOLD", "FORTIFY", "LEAD", "FOLLOW", "SIEGE", "BASH",
@@ -249,6 +251,7 @@ pub mod state {
         "R-SCOUT", "R-HARVEST", "R-RETURN", "R-BUILD", "R-ELIM",
         "C-EVADE", "C-SCATTER",
         "M-PATROL", "M-ADVANCE", "M-SUPPRESS", "M-REGROUP", "M-RTB",
+        "M-ENGAGE", "M-DEPLOY",
     ];
 }
 
@@ -356,7 +359,13 @@ impl Agents {
             ARMY => state::M_PATROL,
             _ => state::H_WANDER,
         };
-        let init_ammo = if kind == ARMY { 12 } else if flags & flag::ARMED != 0 { 6 } else { 0 };
+        let init_ammo = match kind {
+            ARMY => 12,
+            ALIEN => 3,
+            ROBOT => 4,
+            _ if flags & flag::ARMED != 0 => 6,
+            _ => 0,
+        };
         self.behavior.push(init_behavior);
         self.state_t.push(phase); self.cool.push(0); self.ammo.push(init_ammo);
         self.facing.push(phase & 3); self.phase.push(phase); self.flash.push(0); self.hit.push(0); self.gate.push(255);

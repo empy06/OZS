@@ -82,6 +82,8 @@ fn main() {
     let cam = Camera { cx, cy, zoom: 3.0 };
     sim.set_view(Some(cam.view_rect(FW, FH)));
 
+    let init_fc = sim.faction_counts();
+    let mut min_cult = init_fc[2];
     let mut totals = Vec::with_capacity(ticks);
     let mut sums = [0.0f64; 6];
     let mut processed = 0usize;
@@ -114,6 +116,8 @@ fn main() {
                 }
             }
             if z_cnt > peak_zombies { peak_zombies = z_cnt; }
+            let cur_cult = sim.agents.kind.iter().filter(|&&kd| kd == ozs::agents::CULTIST).count();
+            if cur_cult < min_cult { min_cult = cur_cult; }
             if let Some(f) = csv_file.as_mut() {
                 let vc = sim.agents.variant_counts();
                 let (th, ti, tz) = sim.graph.in_transit();
@@ -175,6 +179,10 @@ fn main() {
         println!(
             "factions: civ {}  zombie {}  cult {} (shrines {})  alien {} (hives {})  robot {} (factories {})  army {} (outposts {}, vehicles {})",
             fc[0], fc[1], fc[2], sim.live.shrines.len(), fc[3], sim.live.hives.len(), fc[4], sim.live.factories.len(), fc[5], sim.live.outposts.len(), veh_alive
+        );
+        println!(
+            "early-match survival: cult {}->{} (min {})  alien {}->{}  robot {}->{}  army {}->{}",
+            init_fc[2], fc[2], min_cult, init_fc[3], fc[3], init_fc[4], fc[4], init_fc[5], fc[5]
         );
     }
     if let Some(p) = json_path {

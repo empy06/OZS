@@ -1971,6 +1971,8 @@ impl Sim {
                 state::M_SUPPRESS => for &w in list { c.m_suppress(w) },
                 state::M_REGROUP => for &w in list { c.m_regroup(w) },
                 state::M_RTB => for &w in list { c.m_rtb(w) },
+                state::M_ENGAGE => for &w in list { c.m_engage(w) },
+                state::M_DEPLOY => for &w in list { c.m_deploy(w) },
                 _ => unreachable!("unknown behaviour state {s}"),
             }
         }
@@ -1990,8 +1992,11 @@ impl Sim {
             }
             self.pending_deploys = deploys;
         }
-        let events: Vec<String> = self.pending_events.drain(..).collect();
-        for e in events { self.log(e); }
+        if !self.pending_events.is_empty() {
+            let mut events = std::mem::take(&mut self.pending_events);
+            for e in events.drain(..) { self.log(e); }
+            self.pending_events = events;
+        }
         processed
     }
 
@@ -2406,7 +2411,8 @@ impl Ctx<'_> {
         true
     }
 
-    /// Apply lethal damage to foot agents, or subtract HP from an Army vehicle chassis.
+    /// Apply lethal damage to foot agents, or subtract HP from an Army vehicle chassis
+    /// (and multi-hit Alien/Robot foot agents using `ammo` as HP).
     #[inline]
     fn damage_agent(&mut self, j: usize, dmg: u16, full: bool) -> bool {
         let ci = self.a.chassis[j];
@@ -2422,6 +2428,14 @@ impl Ctx<'_> {
                     ch.alive = false;
                 }
             }
+        } else if matches!(self.a.kind[j], ALIEN | ROBOT) {
+            let d = dmg.min(u8::MAX as u16) as u8;
+            if self.a.ammo[j] > d {
+                self.a.ammo[j] -= d;
+                self.a.hit[j] = 6;
+                return false;
+            }
+            self.a.ammo[j] = 0;
         }
         self.a.flags[j] |= flag::DEAD;
         if full {
@@ -2810,16 +2824,16 @@ impl Ctx<'_> {
         let a = &mut *self.a;
         let (dx, dy) = (a.x[j] - a.x[i], a.y[j] - a.y[i]);
         a.heading[i] = dy.atan2(dx);
-        if d2.sqrt() < self.p.bite_range && a.cool[i] == 0 {
-            if a.kind[j] != HUMAN {
-                // Non-human hostiles (Cultist / Alien / Robot) take a lethal melee strike
-                // instead of converting into an INFECTED human.
-                a.flags[j] |= flag::DEAD;
-                a.cool[i] = 30;
-                if full { let (tx, ty) = (a.x[j], a.y[j]); self.live.splat(self.rng, tx, ty, 2.0); }
+        if d2.sqrt() < self.p.bite_range && self.a.cool[i] == 0 {
+            if self.a.kind[j] != HUMAN {
+                // Non-human hostiles (Cultist / Alien / Robot / Army) take damage via
+                // damage_agent so armored vehicles and multi-hit factions survive bites.
+                self.damage_agent(j, 1, full);
+                self.a.cool[i] = 30;
                 self.mv(i, 0.0, step, false, Some((dx, dy)));
                 return;
             }
+            let a = &mut *self.a;
             // Bite: the victim is infected and held; the zombie feeds and is busy.
             let hold = self.p.feed_min + self.rng.below(self.p.feed_span as u32) as u8;
             a.kind[j] = INFECTED;
@@ -3876,6 +3890,9 @@ impl Ctx<'_> {
             let mut score = -ang.abs() * 0.4;
             if self.tile_is_open_road(nx, ny) { score -= 1.2; }
             if self.near_wall_cover(nx, ny) { score += 1.0; }
+            if let Some((tx, ty)) = away_from {
+                if !self.live.los(nx, ny, tx, ty) { score += 1.6; }
+            }
             // Bias slightly toward panicked civilians to crowd-shield.
             let mut civs = 0usize;
             self.live.grid.for_within(nx, ny, 6.0, |k| {
@@ -3926,35 +3943,37 @@ impl Ctx<'_> {
             self.a.ability[i] = self.p.cult_replan_ticks;
             return;
         }
-        // Look for a convertible Civilian not already captured by an Alien.
-        let victim = {
-            let a = &*self.a;
-            let (x, y) = (a.x[i], a.y[i]);
-            let sense = if self.weather == Weather::Fog { SENSE * self.p.fog_sense_mult } else { SENSE };
-            let mut best = usize::MAX;
-            let mut bd = sense * sense;
-            let mut seen = 0;
-            self.live.grid.for_within(x, y, sense, |j| {
-                let j = j as usize;
-                seen += 1;
-                if j != i
-                    && matches!(a.kind[j], HUMAN | INFECTED)
-                    && a.flags[j] & (flag::DEAD | flag::EXITED) == 0
-                    && a.behavior[j] != state::H_CAPTURED
-                {
-                    let d2 = (a.x[j] - x).powi(2) + (a.y[j] - y).powi(2);
-                    if d2 < bd { bd = d2; best = j; }
-                }
-                seen < SENSE_BUDGET
-            });
-            (best != usize::MAX && self.live.los(x, y, a.x[best], a.y[best])).then_some(best)
-        };
-        if let Some(v) = victim {
-            self.a.cargo[i] = 1; // ConvertTarget
-            self.a.partner[i] = v as u32;
-            self.a.behavior[i] = state::C_APPROACH;
-            self.a.ability[i] = self.p.cult_replan_ticks;
-            return;
+        // Look for a convertible Civilian not already captured by an Alien (when conversion cooldown is ready).
+        if self.a.cool[i] == 0 {
+            let victim = {
+                let a = &*self.a;
+                let (x, y) = (a.x[i], a.y[i]);
+                let sense = if self.weather == Weather::Fog { SENSE * self.p.fog_sense_mult } else { SENSE };
+                let mut best = usize::MAX;
+                let mut bd = sense * sense;
+                let mut seen = 0;
+                self.live.grid.for_within(x, y, sense, |j| {
+                    let j = j as usize;
+                    seen += 1;
+                    if j != i
+                        && matches!(a.kind[j], HUMAN | INFECTED)
+                        && a.flags[j] & (flag::DEAD | flag::EXITED) == 0
+                        && a.behavior[j] != state::H_CAPTURED
+                    {
+                        let d2 = (a.x[j] - x).powi(2) + (a.y[j] - y).powi(2);
+                        if d2 < bd { bd = d2; best = j; }
+                    }
+                    seen < SENSE_BUDGET
+                });
+                (best != usize::MAX && self.live.los(x, y, a.x[best], a.y[best])).then_some(best)
+            };
+            if let Some(v) = victim {
+                self.a.cargo[i] = 1; // ConvertTarget
+                self.a.partner[i] = v as u32;
+                self.a.behavior[i] = state::C_APPROACH;
+                self.a.ability[i] = self.p.cult_replan_ticks;
+                return;
+            }
         }
         if self.live.shrines.len() < self.p.max_shrines
             && allies + 1 >= self.p.cult_shrine_threshold
@@ -3985,10 +4004,8 @@ impl Ctx<'_> {
         } else {
             self.a.heading[i] += (self.rng.f32() - 0.5) * 0.45;
         }
-        // Avoid lingering in open avenues when armed units are nearby.
-        if self.tile_is_open_road(self.a.x[i], self.a.y[i])
-            && self.nearest_mask(i, faction::bit(faction::ARMY) | faction::bit(faction::ROBOT), u8::MAX).is_some()
-        {
+        // Avoid lingering in open avenues; gently prefer wall cover/alleys even when calm.
+        if self.tile_is_open_road(self.a.x[i], self.a.y[i]) {
             self.a.heading[i] = self.steer_cult_cover(i, None);
         }
         self.mv(i, self.p.cult_speed, step, false, None);
@@ -4085,6 +4102,8 @@ impl Ctx<'_> {
         self.a.disguise[t] = grace;
         self.a.exposure[t] = 0;
         self.a.flash[t] = 8;
+        self.a.cool[i] = 75;
+        self.a.cool[t] = 75;
         self.a.partner[i] = NO_AGENT;
         if self.cultist_crowd_shield(i) >= 1 {
             self.a.disguise[i] = grace;
@@ -4315,22 +4334,62 @@ impl Ctx<'_> {
         }
     }
 
-    fn army_shoot(&mut self, w: u32, j: usize) {
+    #[inline]
+    fn count_hostiles_near(&self, i: usize, r: f32) -> usize {
+        let a = &*self.a;
+        let (x, y) = (a.x[i], a.y[i]);
+        let r2 = r * r;
+        let mask = faction::hostile_mask(faction::of_kind(a.kind[i]));
+        let vk = a.kind[i];
+        let check_stealth = vk == ARMY || vk == ROBOT || (vk == HUMAN && a.flags[i] & flag::ARMED != 0);
+        let mut count = 0usize;
+        self.live.grid.for_within(x, y, r, |j| {
+            let j = j as usize;
+            if j != i
+                && j < a.len()
+                && (mask & faction::bit(faction::of_kind(a.kind[j]))) != 0
+                && a.flags[j] & (flag::DEAD | flag::EXITED) == 0
+            {
+                let d2 = (a.x[j] - x).powi(2) + (a.y[j] - y).powi(2);
+                if d2 <= r2 && (!check_stealth || self.can_acquire_target(i, j, d2)) {
+                    count += 1;
+                }
+            }
+            count < 3
+        });
+        count
+    }
+
+    fn army_shoot(&mut self, w: u32, j: usize, suppress: bool) {
         let (i, _, full) = unpack(w);
         if self.a.ammo[i] == 0 || self.a.cool[i] > 0 { return; }
         let is_veh = self.is_vehicle(i);
         self.a.ammo[i] -= 1;
-        self.a.cool[i] = if is_veh { 18 } else { 28 };
+        self.a.cool[i] = match (is_veh, suppress) {
+            (true, true) => 12,
+            (true, false) => 18,
+            (false, true) => 18,
+            (false, false) => 28,
+        };
+        let noise_mult = if suppress { 1.15 } else { 1.0 };
         self.noise.push(Noise {
             x: self.a.x[i],
             y: self.a.y[i],
-            r: if is_veh { self.p.gun_noise * 1.25 } else { self.p.gun_noise },
+            r: (if is_veh { self.p.gun_noise * 1.25 } else { self.p.gun_noise }) * noise_mult,
             kind: NoiseKind::Gunshot,
         });
         if full {
             self.tracers.push(Tracer { x0: self.a.x[i], y0: self.a.y[i], x1: self.a.x[j], y1: self.a.y[j], t: 3 });
         }
-        let hit_p = if is_veh { 0.65 } else { 0.45 };
+        if suppress {
+            self.a.hit[j] = self.a.hit[j].max(6);
+        }
+        let hit_p = match (is_veh, suppress) {
+            (true, true) => 0.45,
+            (true, false) => 0.65,
+            (false, true) => 0.30,
+            (false, false) => 0.45,
+        };
         if self.rng.f32() < hit_p {
             let dmg = if is_veh { 3 } else { 1 };
             if self.a.variant[j] == variant::BRUTE && self.a.kind[j] == ZOMBIE && self.a.ammo[j] > dmg as u8 {
@@ -4369,8 +4428,13 @@ impl Ctx<'_> {
         }
         let (x, y) = (self.a.x[i], self.a.y[i]);
         let mut h = self.a.heading[i] + (self.rng.f32() - 0.5) * 0.25;
-        if let Some((oidx, d2)) = self.nearest_outpost(x, y) {
-            if d2 > 140.0 * 140.0 {
+        if self.live.danger_near(x, y) && self.live.danger_at(x, y) >= self.p.danger_alert {
+            let (gx, gy) = self.live.danger_grad(x, y);
+            if gx * gx + gy * gy > 1e-4 {
+                h = gy.atan2(gx);
+            }
+        } else if let Some((oidx, d2)) = self.nearest_outpost(x, y) {
+            if d2 > 180.0 * 180.0 {
                 let op = &self.live.outposts[oidx];
                 h = (op.y - y).atan2(op.x - x);
             }
@@ -4395,18 +4459,60 @@ impl Ctx<'_> {
             return;
         };
         let (dx, dy) = (self.a.x[j] - self.a.x[i], self.a.y[j] - self.a.y[i]);
-        let range = if self.is_vehicle(i) { self.p.vehicle_shoot_range } else { self.p.army_shoot_range };
+        let is_veh = self.is_vehicle(i);
+        let range = if is_veh { self.p.vehicle_shoot_range } else { self.p.army_shoot_range };
         if d2 <= range * range {
-            self.a.behavior[i] = state::M_SUPPRESS;
-            return self.m_suppress(w);
+            if is_veh {
+                let has_cargo = self.live.chassis.get(self.a.chassis[i] as usize).map_or(false, |ch| ch.cargo > 0);
+                if has_cargo {
+                    self.a.behavior[i] = state::M_DEPLOY;
+                    self.a.state_t[i] = 18;
+                    return self.m_deploy(w);
+                }
+            }
+            self.a.behavior[i] = state::M_ENGAGE;
+            return self.m_engage(w);
         }
         let h = dy.atan2(dx);
-        if self.is_vehicle(i) {
+        if is_veh {
             self.mv_chassis(i, h, self.p.vehicle_speed, step);
         } else {
             self.a.heading[i] = h;
             self.mv(i, self.p.army_speed * 1.15, step, true, Some((dx, dy)));
         }
+    }
+
+    fn m_engage(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        if self.army_needs_rtb(i) {
+            self.a.behavior[i] = state::M_RTB;
+            return self.m_rtb(w);
+        }
+        let Some((j, d2)) = self.nearest_hostile(i) else {
+            self.a.behavior[i] = state::M_REGROUP;
+            self.a.state_t[i] = 45;
+            return;
+        };
+        let is_veh = self.is_vehicle(i);
+        let range = if is_veh { self.p.vehicle_shoot_range } else { self.p.army_shoot_range };
+        if d2 > (range * 1.2).powi(2) {
+            self.a.behavior[i] = state::M_ADVANCE;
+            return;
+        }
+        if is_veh {
+            let has_cargo = self.live.chassis.get(self.a.chassis[i] as usize).map_or(false, |ch| ch.cargo > 0);
+            if has_cargo && d2 <= range * range {
+                self.a.behavior[i] = state::M_DEPLOY;
+                self.a.state_t[i] = 18;
+                return self.m_deploy(w);
+            }
+        }
+        if self.count_hostiles_near(i, range) >= 2 {
+            self.a.behavior[i] = state::M_SUPPRESS;
+            return self.m_suppress(w);
+        }
+        self.army_shoot(w, j, false);
+        let _ = step;
     }
 
     fn m_suppress(&mut self, w: u32) {
@@ -4426,19 +4532,45 @@ impl Ctx<'_> {
             self.a.behavior[i] = state::M_ADVANCE;
             return;
         }
-        self.army_shoot(w, j);
-        // Vehicles with embarked infantry deploy them when suppressing.
+        if self.count_hostiles_near(i, range) < 2 {
+            self.a.behavior[i] = state::M_ENGAGE;
+            return;
+        }
+        self.army_shoot(w, j, true);
+        let _ = step;
+    }
+
+    fn m_deploy(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        if self.army_needs_rtb(i) {
+            self.a.behavior[i] = state::M_RTB;
+            return self.m_rtb(w);
+        }
+        let is_veh = self.is_vehicle(i);
+        let done = self.tick_timer(i, step);
         if is_veh {
             let ci = self.a.chassis[i] as usize;
+            let mut cargo_left = 0u8;
+            let mut deployed = false;
             if let Some(ch) = self.live.chassis.get_mut(ci) {
-                if ch.cargo > 0 && self.rng.below(120) == 0 {
+                ch.speed *= 0.5;
+                if ch.cargo > 0 && (done || self.a.state_t[i] % 6 == 0) {
                     ch.cargo -= 1;
-                    let (dx, dy) = (self.a.x[i] - self.a.heading[i].cos() * 4.0, self.a.y[i] - self.a.heading[i].sin() * 4.0);
-                    self.deploys.push((dx, dy, self.a.home[i]));
+                    deployed = true;
                 }
+                cargo_left = ch.cargo;
             }
+            if deployed {
+                let h = self.a.heading[i];
+                let (dx, dy) = (self.a.x[i] - h.cos() * 4.0, self.a.y[i] - h.sin() * 4.0);
+                self.deploys.push((dx, dy, self.a.home[i]));
+            }
+            if cargo_left == 0 || done {
+                self.a.behavior[i] = if self.nearest_hostile(i).is_some() { state::M_ENGAGE } else { state::M_PATROL };
+            }
+        } else if done {
+            self.a.behavior[i] = state::M_ENGAGE;
         }
-        let _ = step;
     }
 
     fn m_regroup(&mut self, w: u32) {
@@ -5130,11 +5262,47 @@ mod tests {
         sim.step();
         let veh = (0..sim.agents.len()).find(|&i| sim.agents.variant[i] == variant::ARMY_VEHICLE).expect("vehicle alive");
         assert!(
-            matches!(sim.agents.behavior[veh], state::M_ADVANCE | state::M_SUPPRESS),
-            "vehicle should advance/suppress hostile zombie (got {})",
+            matches!(sim.agents.behavior[veh], state::M_ADVANCE | state::M_DEPLOY | state::M_ENGAGE | state::M_SUPPRESS),
+            "vehicle should advance/deploy/engage/suppress hostile zombie (got {})",
             state::NAMES[sim.agents.behavior[veh] as usize]
         );
+        // Let the vehicle finish deploying its embarked infantry.
+        let init_cargo = sim.live.chassis[ci].cargo;
+        for _ in 0..24 { sim.step(); }
+        let veh = (0..sim.agents.len()).find(|&i| sim.agents.variant[i] == variant::ARMY_VEHICLE).expect("vehicle alive");
+        assert!(sim.live.chassis[ci].cargo < init_cargo, "vehicle should deploy embarked infantry");
+        let inf_count = (0..sim.agents.len()).filter(|&i| sim.agents.kind[i] == ARMY && sim.agents.variant[i] == variant::ARMY_INFANTRY).count();
+        assert!(inf_count >= 1, "deployed infantry should spawn");
 
+        // Test M_ENGAGE and M_SUPPRESS with 1 vs 2+ zombies in range and cargo depleted.
+        sim.live.chassis[ci].cargo = 0;
+        let (vx, vy) = (sim.agents.x[veh], sim.agents.y[veh]);
+        for k in 0..sim.agents.len() {
+            if sim.agents.kind[k] == ZOMBIE { sim.agents.flags[k] |= flag::DEAD; }
+            if sim.agents.kind[k] == ARMY { sim.agents.cool[k] = 20; }
+        }
+        let (zx1, zy1) = if sim.live.free(vx + 6.0, vy) { (vx + 6.0, vy) } else { (vx - 6.0, vy) };
+        let z1 = sim.agents.push(zx1, zy1, ZOMBIE, 0, 0, 0.0, 2) as usize;
+        sim.agents.behavior[z1] = state::Z_WANDER;
+        sim.agents.behavior[veh] = state::M_ENGAGE;
+        sim.step();
+        let veh = (0..sim.agents.len()).find(|&i| sim.agents.variant[i] == variant::ARMY_VEHICLE).expect("vehicle alive");
+        assert_eq!(sim.agents.behavior[veh], state::M_ENGAGE, "single hostile keeps vehicle in M_ENGAGE");
+
+        let (vx, vy) = (sim.agents.x[veh], sim.agents.y[veh]);
+        let (zx2, zy2) = if sim.live.free(vx + 7.0, vy + 1.0) { (vx + 7.0, vy + 1.0) } else { (vx - 7.0, vy - 1.0) };
+        let z2 = sim.agents.push(zx2, zy2, ZOMBIE, 0, 0, 0.0, 3) as usize;
+        sim.agents.behavior[z2] = state::Z_WANDER;
+        sim.agents.behavior[veh] = state::M_ENGAGE;
+        sim.agents.cool[veh] = 20;
+        sim.step();
+        let veh = (0..sim.agents.len()).find(|&i| sim.agents.variant[i] == variant::ARMY_VEHICLE).expect("vehicle alive");
+        assert_eq!(sim.agents.behavior[veh], state::M_SUPPRESS, "multiple hostiles transition vehicle to M_SUPPRESS");
+
+        // Clear hostiles so the RTB test isolates outpost repair and resupply.
+        for k in 0..sim.agents.len() {
+            if sim.agents.kind[k] == ZOMBIE { sim.agents.flags[k] |= flag::DEAD; }
+        }
         // Drain ammo and move away from outpost to trigger RTB, then verify repair/resupply.
         sim.agents.x[veh] = x + 28.0;
         sim.agents.y[veh] = y;
@@ -5147,6 +5315,48 @@ mod tests {
         let veh = (0..sim.agents.len()).find(|&i| sim.agents.variant[i] == variant::ARMY_VEHICLE).expect("vehicle alive");
         assert!(sim.agents.ammo[veh] > 0, "vehicle should resupply ammo at outpost");
         assert_eq!(sim.live.chassis[ci].hp, sim.live.chassis[ci].max_hp, "vehicle should repair at outpost");
+    }
+
+    #[test]
+    fn cultist_los_occlusion_steering_and_early_survival() {
+        let (mut sim, x, y) = lab();
+        // Place a wall slightly behind-left of the cultist to offer LoS occlusion from a threat to the right.
+        let cult = sim.agents.push(x, y, CULTIST, 0, 0, std::f32::consts::PI, 1) as usize;
+        let wall_tx = ((x - 4.0) * 0.25).floor() as i32;
+        let wall_ty = ((y - 4.0) * 0.25).floor() as i32;
+        if let Some(li) = sim.live.local_index(wall_tx, wall_ty) {
+            sim.live.set_tile(li, tile::WALL);
+        }
+        let ctx = Ctx {
+            a: &mut sim.agents,
+            live: &mut sim.live,
+            rng: &mut sim.rng,
+            p: &sim.params,
+            tracers: &mut sim.tracers,
+            flares: &sim.flares,
+            noise: &mut sim.pending_noise,
+            events: &mut sim.pending_events,
+            deploys: &mut sim.pending_deploys,
+            tick: 0,
+            night: 0.0,
+            weather: Weather::Clear,
+        };
+        let chosen = ctx.steer_cult_cover(cult, Some((x + 12.0, y)));
+        let (nx, ny) = (ctx.a.x[cult] + chosen.cos() * 6.0, ctx.a.y[cult] + chosen.sin() * 6.0);
+        assert!(
+            ctx.live.free(nx, ny),
+            "cultist cover steering must choose a walkable tile"
+        );
+        // Either it ducked behind LoS occlusion or angled away from the threat.
+        assert!(chosen.cos() <= 0.2, "cultist should steer away from threat (heading={chosen})");
+
+        // Early-match Metro survival: Cultists must not be spawn-wiped in the first 300 ticks (10s).
+        let mut metro = Sim::new(1);
+        let init_cult = metro.faction_counts()[faction::CULT as usize];
+        assert!(init_cult >= 10, "Metro should seed cultists");
+        for _ in 0..300 { metro.step(); }
+        let end_cult = metro.faction_counts()[faction::CULT as usize];
+        assert!(end_cult >= 10, "cultists should survive early match without being spawn-wiped (init={init_cult}, end={end_cult})");
     }
 
     #[test]
