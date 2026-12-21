@@ -11,7 +11,7 @@ use crate::font::{draw_text, fill_rect, text_width};
 use crate::macro_graph::MacroGraph;
 use crate::palette::{slot, PALETTES};
 use crate::rng::hash01;
-use crate::sim::{NoiseKind, Sim, Weather, RIPPLE_TICKS, SLOW_EVERY};
+use crate::sim::{decal, NoiseKind, Sim, Weather, RIPPLE_TICKS, SLOW_EVERY};
 use crate::sprites::{
     SpriteBank, KIND_ALIEN, KIND_BRUTE, KIND_CULTIST, KIND_HUMAN, KIND_ROBOT, KIND_SCREAMER, KIND_ZOMBIE,
 };
@@ -250,7 +250,12 @@ impl Renderer {
                 };
                 let (dx, dy) = (ux - lux, uy - luy);
                 if dx >= 0 && dy >= 0 && dx < lsz && dy < lsz {
-                    if live.decals[(dy * lsz + dx) as usize] != 0 { s = slot::BLOOD; }
+                    match live.decals[(dy * lsz + dx) as usize] {
+                        0 => {}
+                        decal::OIL => s = slot::FACTORY_TILE,
+                        decal::SCRAP => s = slot::ROBOT_BODY,
+                        _ => s = slot::BLOOD,
+                    }
                 } else if (1..=2).contains(&sx) && (1..=2).contains(&sy) {
                     // Dormant city: dithered crowd from district buckets.
                     if let Some(ci) = w.cities.iter().position(|c| c.contains_tile(tx, ty)) {
