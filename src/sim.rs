@@ -1,7 +1,7 @@
 //! The simulation: one hydrated ("live") city of SoA agents, aggregated buckets for every
 //! other city, and the macro graph between them. Deterministic fixed timestep.
 
-use crate::agents::{faction, flag, state, variant, Agents, ALIEN, CULTIST, HUMAN, INFECTED, NO_AGENT, POOL, ROBOT, ZOMBIE};
+use crate::agents::{faction, flag, state, variant, Agents, ALIEN, ARMY, CULTIST, HUMAN, INFECTED, NO_AGENT, POOL, ROBOT, ZOMBIE};
 use crate::buildings::{Door, Kind};
 use std::collections::HashMap;
 use crate::flow::{DirtyTracker, FlowField, DIR_VEC, NONE, UNREACHED};
@@ -192,6 +192,21 @@ pub struct Params {
     pub robot_build_ticks: u16,
     pub robot_shoot_range: f32,
     pub max_factories: usize,
+    /// Same-city starter bases (Army, Cult, Alien, Robot).
+    pub seed_same_city_bases: bool,
+    /// Cultist stealth / blend-in grace / crowd-shielding.
+    pub cult_blend_grace_ticks: u16,
+    pub cult_exposure_ticks: u16,
+    pub cult_detect_range: f32,
+    /// Army infantry & vehicle chassis tuning knobs.
+    pub army_speed: f32,
+    pub army_shoot_range: f32,
+    pub army_ammo: u8,
+    pub vehicle_speed: f32,
+    pub vehicle_shoot_range: f32,
+    pub vehicle_ammo: u8,
+    pub vehicle_hp: u16,
+    pub max_outposts: usize,
 }
 
 impl Default for Params {
@@ -270,7 +285,7 @@ impl Default for Params {
             cult_speed: 0.50,
             cult_replan_ticks: 45,
             cult_convert_range: 6.0,
-            cult_convert_ticks: 60,
+            cult_convert_ticks: 26,
             cult_shrine_threshold: 4,
             max_shrines: 8,
             alien_speed: 0.86,
@@ -288,6 +303,18 @@ impl Default for Params {
             robot_build_ticks: 120,
             robot_shoot_range: 18.0,
             max_factories: 8,
+            seed_same_city_bases: true,
+            cult_blend_grace_ticks: 90,
+            cult_exposure_ticks: 45,
+            cult_detect_range: 4.5,
+            army_speed: 0.22,
+            army_shoot_range: 13.0,
+            army_ammo: 16,
+            vehicle_speed: 0.34,
+            vehicle_shoot_range: 16.5,
+            vehicle_ammo: 40,
+            vehicle_hp: 18,
+            max_outposts: 4,
         }
     }
 }
@@ -354,6 +381,32 @@ pub struct Shrine {
     pub y: f32,
 }
 
+/// Army Outpost / motor-pool pad that repairs and resupplies Army units and vehicles.
+#[derive(Clone, Copy, Debug)]
+pub struct Outpost {
+    pub tx: i32,
+    pub ty: i32,
+    pub x: f32,
+    pub y: f32,
+    pub vehicles: u8,
+}
+
+/// Shared large-entity chassis state for Army vehicles (multi-cell footprint, turn inertia,
+/// road bias, ramming/crush, cargo/passenger slots, HP).
+#[derive(Clone, Copy, Debug)]
+pub struct Chassis {
+    pub hp: u16,
+    pub max_hp: u16,
+    pub turn_rate: f32,
+    pub max_speed: f32,
+    pub half_extent: f32,
+    pub cargo: u8,
+    pub max_cargo: u8,
+    pub ram_cool: u8,
+    pub outpost: u16,
+    pub alive: bool,
+}
+
 /// The hydrated city: tile walkability, flow fields, decals and the spatial grid.
 pub struct Live {
     pub city: usize,
@@ -412,6 +465,9 @@ pub struct Live {
     pub hives: Vec<Hive>,
     pub factories: Vec<Factory>,
     pub shrines: Vec<Shrine>,
+    pub outposts: Vec<Outpost>,
+    /// Shared large-entity chassis slots indexed by `Agents::chassis`.
+    pub chassis: Vec<Chassis>,
 }
 
 impl Live {
@@ -542,7 +598,18 @@ impl Live {
             hives: Vec::new(),
             factories: Vec::new(),
             shrines: Vec::new(),
+            outposts: Vec::new(),
+            chassis: Vec::new(),
         }
+    }
+
+    /// Multi-cell footprint walkability check for large chassis (checks all 4 corners).
+    #[inline]
+    pub fn chassis_free(&self, x: f32, y: f32, r: f32) -> bool {
+        self.free(x - r, y - r)
+            && self.free(x + r, y - r)
+            && self.free(x - r, y + r)
+            && self.free(x + r, y + r)
     }
 
     #[inline]
@@ -774,6 +841,7 @@ pub struct Sim {
     /// Noises heard so far, by kind (gunshot, scream, cry).
     pub noise_count: [u64; 4],
     pending_events: Vec<String>,
+    pending_deploys: Vec<(f32, f32, u16)>,
     compact_scratch: Vec<u32>,
     /// Checkpoint guards per city (dormant cities keep the number; the live city has agents).
     pub guards: Vec<f32>,
@@ -842,6 +910,7 @@ impl Sim {
             pending_noise: Vec::new(),
             noise_count: [0; 4],
             pending_events: Vec::new(),
+            pending_deploys: Vec::new(),
             compact_scratch: Vec::new(),
             guards: Vec::new(),
             sep_list: Vec::with_capacity(POOL),
@@ -863,6 +932,9 @@ impl Sim {
         };
         sim.guards = sim.world.cities.iter().map(|c| (c.gates.len() as u32 * sim.params.guards_per_gate) as f32).collect();
         sim.hydrate(0);
+        if sim.params.seed_same_city_bases {
+            sim.seed_same_city_bases();
+        }
         sim
     }
 
@@ -1200,7 +1272,194 @@ impl Sim {
         self.spawn_faction_near(x, y, count, ROBOT, "ROBOTS")
     }
 
-    /// Live agent counts per faction: `[CIVILIAN, ZOMBIE, CULT, ALIEN, ROBOT]`.
+    /// Spawn Army infantry and armored vehicles (backed by `Live::chassis`) near `(x, y)`.
+    pub fn spawn_army(&mut self, x: f32, y: f32, infantry: usize, vehicles: usize) -> usize {
+        if !self.world.cities[self.live.city].contains_unit(x, y) || (infantry == 0 && vehicles == 0) {
+            return 0;
+        }
+        let outpost_idx = self.live.outposts.iter().enumerate().min_by(|a, b| {
+            let da = (a.1.x - x).powi(2) + (a.1.y - y).powi(2);
+            let db = (b.1.x - x).powi(2) + (b.1.y - y).powi(2);
+            da.partial_cmp(&db).unwrap()
+        }).map(|(i, _)| i as u16).unwrap_or(0);
+        let mut spawned = 0usize;
+        for _ in 0..infantry {
+            if self.agents.len() >= POOL { break; }
+            for _try in 0..16 {
+                let ox = (self.rng.f32() - 0.5) * 16.0;
+                let oy = (self.rng.f32() - 0.5) * 16.0;
+                if let Some((sx, sy)) = self.nearest_walkable(x + ox, y + oy) {
+                    let h = self.rng.angle();
+                    let ph = self.rng.below(256) as u8;
+                    let idx = self.agents.push(sx, sy, ARMY, flag::ARMED, 0, h, ph) as usize;
+                    self.agents.variant[idx] = variant::ARMY_INFANTRY;
+                    self.agents.ammo[idx] = self.params.army_ammo;
+                    self.agents.home[idx] = outpost_idx.saturating_add(1);
+                    self.agents.behavior[idx] = state::M_PATROL;
+                    spawned += 1;
+                    break;
+                }
+            }
+        }
+        for _ in 0..vehicles {
+            if self.agents.len() >= POOL || self.live.chassis.len() >= u16::MAX as usize { break; }
+            for _try in 0..24 {
+                let ox = (self.rng.f32() - 0.5) * 20.0;
+                let oy = (self.rng.f32() - 0.5) * 20.0;
+                if let Some((sx, sy)) = self.nearest_walkable(x + ox, y + oy) {
+                    if !self.live.chassis_free(sx, sy, 2.5) { continue; }
+                    let ci = self.live.chassis.len() as u16;
+                    self.live.chassis.push(Chassis {
+                        hp: self.params.vehicle_hp,
+                        max_hp: self.params.vehicle_hp,
+                        turn_rate: 0.14,
+                        max_speed: self.params.vehicle_speed,
+                        half_extent: 2.5,
+                        cargo: 3,
+                        max_cargo: 3,
+                        ram_cool: 0,
+                        outpost: outpost_idx,
+                        alive: true,
+                    });
+                    let h = self.rng.angle();
+                    let ph = self.rng.below(256) as u8;
+                    let idx = self.agents.push(sx, sy, ARMY, flag::ARMED, 0, h, ph) as usize;
+                    self.agents.variant[idx] = variant::ARMY_VEHICLE;
+                    self.agents.ammo[idx] = self.params.vehicle_ammo;
+                    self.agents.chassis[idx] = ci;
+                    self.agents.home[idx] = outpost_idx.saturating_add(1);
+                    self.agents.behavior[idx] = state::M_PATROL;
+                    if let Some(op) = self.live.outposts.get_mut(outpost_idx as usize) {
+                        op.vehicles = op.vehicles.saturating_add(1);
+                    }
+                    spawned += 1;
+                    break;
+                }
+            }
+        }
+        if spawned > 0 {
+            self.markers.push(Marker { x, y, t: 90 });
+            self.log(format!("SPAWNED {spawned} ARMY UNIT(S)"));
+        }
+        spawned
+    }
+
+    /// Find a walkable tile near `(tx0, ty0)` satisfying `prefer`, falling back to any walkable tile.
+    fn find_base_tile(&self, tx0: i32, ty0: i32, max_r: i32, prefer: impl Fn(u8, i32, i32) -> bool) -> Option<(i32, i32)> {
+        let s = self.live.s as i32;
+        let mut fallback = None;
+        for r in 0..=max_r {
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    if r > 0 && dx.abs() != r && dy.abs() != r { continue; }
+                    let (tx, ty) = (tx0 + dx, ty0 + dy);
+                    let (lx, ly) = (tx - self.live.ox, ty - self.live.oy);
+                    if lx < 4 || ly < 4 || lx >= s - 4 || ly >= s - 4 { continue; }
+                    let li = (ly * s + lx) as usize;
+                    if self.live.walk[li] == 0 { continue; }
+                    let t = self.live.tiles[li];
+                    if matches!(t, tile::HIVE | tile::FACTORY | tile::SHRINE | tile::OUTPOST) { continue; }
+                    if prefer(t, tx, ty) {
+                        return Some((tx, ty));
+                    }
+                    if fallback.is_none() {
+                        fallback = Some((tx, ty));
+                    }
+                }
+            }
+        }
+        fallback
+    }
+
+    fn stamp_base(&mut self, tx: i32, ty: i32, size: i32, t: u8) {
+        for dy in 0..size {
+            for dx in 0..size {
+                if let Some(li) = self.live.local_index(tx + dx, ty + dy) {
+                    if self.live.walk[li] != 0 {
+                        self.live.set_tile(li, t);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Place Army, Cult, Alien, and Robot starter bases in distinct quadrants of the same
+    /// starting city (Metro) with separation buffers so they don't overlap on tick 0.
+    pub fn seed_same_city_bases(&mut self) {
+        let c = self.world.cities[self.live.city].clone();
+        let (ccx, ccy) = c.center_units();
+        let ctx = (ccx / TILE) as i32;
+        let cty = (ccy / TILE) as i32;
+        let off = 42; // ~168 world units from center, >200 units between opposite quadrants
+
+        // 1. Army Outpost (NW-central road/parking pad)
+        if let Some((tx, ty)) = self.find_base_tile(ctx - off, cty - off, 24, |t, _, _| {
+            matches!(t, tile::ROAD | tile::DASH_H | tile::DASH_V | tile::PARKING)
+        }) {
+            self.stamp_base(tx, ty, 3, tile::OUTPOST);
+            let (ox, oy) = ((tx as f32 + 1.5) * TILE, (ty as f32 + 1.5) * TILE);
+            self.live.outposts.push(Outpost { tx, ty, x: ox, y: oy, vehicles: 0 });
+            self.spawn_army(ox, oy, 12, 2);
+            self.log("ARMY OUTPOST ESTABLISHED".into());
+        }
+        let army_pos = self.live.outposts.first().map(|o| (o.x, o.y));
+
+        // 2. Alien Hive (NE-central)
+        if let Some((tx, ty)) = self.find_base_tile(ctx + off, cty - off, 24, |t, _, _| {
+            !matches!(t, tile::ROAD | tile::DASH_H | tile::DASH_V)
+        }) {
+            self.stamp_base(tx, ty, 2, tile::HIVE);
+            let (hx, hy) = ((tx as f32 + 1.0) * TILE, (ty as f32 + 1.0) * TILE);
+            self.live.hives.push(Hive { tx, ty, x: hx, y: hy, hosts: 0, gestation: 0 });
+            self.spawn_aliens(hx, hy, 12);
+            self.log("ALIEN HIVE ESTABLISHED".into());
+        }
+
+        // 3. Robot Factory (SW-central)
+        if let Some((tx, ty)) = self.find_base_tile(ctx - off, cty + off, 24, |t, _, _| {
+            matches!(t, tile::SIDEWALK | tile::PARKING | tile::FLOOR | tile::FLOOR_CIVIC)
+        }) {
+            self.stamp_base(tx, ty, 2, tile::FACTORY);
+            let (fx, fy) = ((tx as f32 + 1.0) * TILE, (ty as f32 + 1.0) * TILE);
+            self.live.factories.push(Factory { tx, ty, x: fx, y: fy, materials: 0, progress: 0 });
+            self.spawn_robots(fx, fy, 12);
+            self.log("ROBOT FACTORY ESTABLISHED".into());
+        }
+
+        // 4. Cult Hidden Shrine (SE-central alley/side-street, away from roads, Army, and checkpoints)
+        let checkpoints: Vec<(f32, f32)> = self.live.checkpoints.iter().map(|cp| cp.post).collect();
+        if let Some((tx, ty)) = self.find_base_tile(ctx + off, cty + off, 28, |t, wx, wy| {
+            if matches!(t, tile::ROAD | tile::DASH_H | tile::DASH_V) { return false; }
+            let (ux, uy) = ((wx as f32 + 0.5) * TILE, (wy as f32 + 0.5) * TILE);
+            if let Some((ax, ay)) = army_pos {
+                if (ux - ax).powi(2) + (uy - ay).powi(2) < 96.0 * 96.0 { return false; }
+            }
+            if checkpoints.iter().any(|&(px, py)| (ux - px).powi(2) + (uy - py).powi(2) < 80.0 * 80.0) {
+                return false;
+            }
+            // Prefer alley/side-street tiles tucked next to a wall.
+            let near_wall = [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|&(dx, dy)| {
+                self.tile_at(wx + dx, wy + dy) == tile::WALL
+            });
+            near_wall
+        }) {
+            self.stamp_base(tx, ty, 2, tile::SHRINE);
+            let (sx, sy) = ((tx as f32 + 1.0) * TILE, (ty as f32 + 1.0) * TILE);
+            self.live.shrines.push(Shrine { tx, ty, x: sx, y: sy });
+            let start = self.agents.len();
+            self.spawn_cultists(sx, sy, 18);
+            // Spawn blend-in grace window so Cultists slip into the city organically.
+            for idx in start..self.agents.len() {
+                if self.agents.kind[idx] == CULTIST {
+                    self.agents.disguise[idx] = 1 + 180;
+                }
+            }
+            self.log("CULT SHRINE HIDDEN IN ALLEY".into());
+        }
+        self.live.grid.rebuild(&self.agents.x, &self.agents.y);
+    }
+
+    /// Live agent counts per faction: `[CIVILIAN, ZOMBIE, CULT, ALIEN, ROBOT, ARMY]`.
     pub fn faction_counts(&self) -> [usize; faction::COUNT] {
         let mut c = [0usize; faction::COUNT];
         for i in 0..self.agents.len() {
@@ -1511,6 +1770,16 @@ impl Sim {
             a.hit[i] = a.hit[i].saturating_sub(st);
             a.cool[i] = a.cool[i].saturating_sub(st);
             a.ability[i] = a.ability[i].saturating_sub(st as u16);
+            if a.disguise[i] > 1 {
+                a.disguise[i] = (a.disguise[i].saturating_sub(st as u16)).max(1);
+            }
+            a.exposure[i] = a.exposure[i].saturating_sub(st as u16);
+            let ci = a.chassis[i];
+            if ci != u16::MAX {
+                if let Some(ch) = live.chassis.get_mut(ci as usize) {
+                    ch.ram_cool = ch.ram_cool.saturating_sub(st);
+                }
+            }
             a.flags[i] &= !(flag::MOVING | flag::FAST);
             // Lifecycle FSM: INFECTED → ZOMBIE when the countdown runs out.
             if a.kind[i] == INFECTED {
@@ -1532,8 +1801,9 @@ impl Sim {
 
         let night = self.night();
         let weather = self.weather;
-        let Sim { agents, live, rng, params, tracers, flares, lists, pending_noise, pending_events, .. } = self;
-        let mut c = Ctx { a: agents, live, rng, p: params, tracers, flares: &flares[..], noise: pending_noise, events: pending_events, tick, night, weather };
+        let Sim { agents, live, rng, params, tracers, flares, lists, pending_noise, pending_events, pending_deploys, .. } = self;
+        pending_deploys.clear();
+        let mut c = Ctx { a: agents, live, rng, p: params, tracers, flares: &flares[..], noise: pending_noise, events: pending_events, deploys: pending_deploys, tick, night, weather };
         let mut processed = 0;
         for (s, list) in lists.iter().enumerate() {
             processed += list.len();
@@ -1570,6 +1840,8 @@ impl Sim {
                 state::C_GATHER => for &w in list { c.c_gather(w) },
                 state::C_RETREAT => for &w in list { c.c_retreat(w) },
                 state::C_FIGHT => for &w in list { c.c_fight(w) },
+                state::C_EVADE => for &w in list { c.c_evade(w) },
+                state::C_SCATTER => for &w in list { c.c_scatter(w) },
                 state::A_LURK => for &w in list { c.a_lurk(w) },
                 state::A_AMBUSH => for &w in list { c.a_ambush(w) },
                 state::A_CARRY => for &w in list { c.a_carry(w) },
@@ -1581,8 +1853,29 @@ impl Sim {
                 state::R_RETURN => for &w in list { c.r_return(w) },
                 state::R_BUILD => for &w in list { c.r_build(w) },
                 state::R_ELIMINATE => for &w in list { c.r_eliminate(w) },
+                state::M_PATROL => for &w in list { c.m_patrol(w) },
+                state::M_ADVANCE => for &w in list { c.m_advance(w) },
+                state::M_SUPPRESS => for &w in list { c.m_suppress(w) },
+                state::M_REGROUP => for &w in list { c.m_regroup(w) },
+                state::M_RTB => for &w in list { c.m_rtb(w) },
                 _ => unreachable!("unknown behaviour state {s}"),
             }
+        }
+        // Apply deferred infantry deployments from Army vehicles (outside the borrow of Ctx).
+        if !self.pending_deploys.is_empty() {
+            let mut deploys = std::mem::take(&mut self.pending_deploys);
+            for (dx, dy, home) in deploys.drain(..) {
+                if self.agents.len() < POOL && self.live.free(dx, dy) {
+                    let h = self.rng.angle();
+                    let ph = self.rng.below(256) as u8;
+                    let idx = self.agents.push(dx, dy, ARMY, flag::ARMED, 0, h, ph) as usize;
+                    self.agents.variant[idx] = variant::ARMY_INFANTRY;
+                    self.agents.ammo[idx] = self.params.army_ammo;
+                    self.agents.home[idx] = home;
+                    self.agents.behavior[idx] = state::M_ADVANCE;
+                }
+            }
+            self.pending_deploys = deploys;
         }
         let events: Vec<String> = self.pending_events.drain(..).collect();
         for e in events { self.log(e); }
@@ -1656,7 +1949,9 @@ impl Sim {
                 (ZOMBIE, state::Z_SCREAM) => 4.0,
                 (ZOMBIE, _) if a.variant[k] == variant::BRUTE => 2.0,
                 (ZOMBIE, state::Z_WANDER) => 0.5,
+                (CULTIST, _) if a.disguise[k] > 0 => 0.0,
                 (ZOMBIE | CULTIST | ALIEN | ROBOT, _) => 1.0,
+                (ARMY, _) => 0.0,
                 (_, state::H_FLEE | state::H_AVOID | state::H_GRABBED | state::H_CAPTURED) => 0.4,
                 _ => 0.0,
             };
@@ -1910,6 +2205,7 @@ struct Ctx<'a> {
     flares: &'a [Flare],
     noise: &'a mut Vec<Noise>,
     events: &'a mut Vec<String>,
+    deploys: &'a mut Vec<(f32, f32, u16)>,
     tick: u64,
     /// 0 day … 1 night.
     night: f32,
@@ -1949,6 +2245,84 @@ impl Ctx<'_> {
         if self.a.state_t[i] <= st { self.a.state_t[i] = 0; true } else { self.a.state_t[i] -= st; false }
     }
 
+    /// Count nearby live civilians (HUMAN/INFECTED) acting as a crowd-shield body-buffer
+    /// around agent `j`. Early-exits at 3 for minimal hot-loop cost.
+    #[inline]
+    fn cultist_crowd_shield(&self, j: usize) -> usize {
+        let a = &*self.a;
+        let (x, y) = (a.x[j], a.y[j]);
+        let mut count = 0usize;
+        self.live.grid.for_within(x, y, 8.0, |k| {
+            let k = k as usize;
+            if k != j
+                && k < a.len()
+                && matches!(a.kind[k], HUMAN | INFECTED)
+                && a.flags[k] & (flag::DEAD | flag::EXITED) == 0
+            {
+                count += 1;
+            }
+            count < 3
+        });
+        count
+    }
+
+    /// Disguise, blend-in grace window, and crowd-shielding target acquisition filter.
+    /// Armed factions (`ARMY`, `ROBOT`, armed `HUMAN`) cannot instantly lock onto
+    /// Civilian-disguised or blend-in-grace Cultists, or exposed Cultists buffered by a crowd.
+    #[inline]
+    fn can_acquire_target(&self, viewer: usize, target: usize, d2: f32) -> bool {
+        let a = &*self.a;
+        if a.kind[target] != CULTIST { return true; }
+        let vk = a.kind[viewer];
+        let is_armed_watcher = vk == ARMY || vk == ROBOT || (vk == HUMAN && a.flags[viewer] & flag::ARMED != 0);
+        if !is_armed_watcher { return true; }
+        let d = a.disguise[target];
+        if d >= 2 { return false; } // active blend-in grace window
+        let b = a.behavior[target];
+        if d == 1 {
+            if matches!(b, state::C_CONVERT | state::C_FIGHT) {
+                return true;
+            }
+            let det = self.p.cult_detect_range;
+            return d2 <= det * det && self.cultist_crowd_shield(target) < 2;
+        }
+        // Even when exposed (`disguise == 0`), a panicked civilian crowd buffers ranged acquisition.
+        if d2 > 5.0 * 5.0 && self.cultist_crowd_shield(target) >= 2 {
+            return false;
+        }
+        true
+    }
+
+    /// Apply lethal damage to foot agents, or subtract HP from an Army vehicle chassis.
+    #[inline]
+    fn damage_agent(&mut self, j: usize, dmg: u16, full: bool) -> bool {
+        let ci = self.a.chassis[j];
+        if ci != u16::MAX {
+            if let Some(ch) = self.live.chassis.get_mut(ci as usize) {
+                if ch.alive {
+                    if ch.hp > dmg {
+                        ch.hp -= dmg;
+                        self.a.hit[j] = 6;
+                        return false;
+                    }
+                    ch.hp = 0;
+                    ch.alive = false;
+                }
+            }
+        }
+        self.a.flags[j] |= flag::DEAD;
+        if full {
+            let (tx, ty, tk) = (self.a.x[j], self.a.y[j], self.a.kind[j]);
+            if ci != u16::MAX {
+                // A destroyed vehicle leaves a bigger wreck of oil and scrap, not blood.
+                self.live.spray(self.rng, tx, ty, 3.0, decal::OIL, decal::SCRAP, 0.4);
+            } else {
+                self.live.remains(self.rng, tx, ty, 2.0, tk);
+            }
+        }
+        true
+    }
+
     /// Nearest live agent matching a faction bitmask (excluding `exclude_kind` when < 255)
     /// within sense radius with line of sight. Zero-allocation, branch-light hot path.
     #[inline]
@@ -1956,6 +2330,8 @@ impl Ctx<'_> {
         let a = &*self.a;
         let (x, y) = (a.x[i], a.y[i]);
         let sense = if self.weather == Weather::Fog { SENSE * self.p.fog_sense_mult } else { SENSE };
+        let vk = a.kind[i];
+        let check_stealth = vk == ARMY || vk == ROBOT || (vk == HUMAN && a.flags[i] & flag::ARMED != 0);
         let mut best = usize::MAX;
         let mut bd = sense * sense;
         let mut seen = 0;
@@ -1969,7 +2345,10 @@ impl Ctx<'_> {
                 && a.flags[j] & (flag::DEAD | flag::EXITED) == 0
             {
                 let d2 = (a.x[j] - x).powi(2) + (a.y[j] - y).powi(2);
-                if d2 < bd { bd = d2; best = j; }
+                if d2 < bd && (!check_stealth || self.can_acquire_target(i, j, d2)) {
+                    bd = d2;
+                    best = j;
+                }
             }
             seen < SENSE_BUDGET
         });
@@ -2072,7 +2451,10 @@ impl Ctx<'_> {
         self.noise.push(Noise { x: a.x[i], y: a.y[i], r: self.p.gun_noise, kind: NoiseKind::Gunshot });
         if full { self.tracers.push(Tracer { x0: a.x[i], y0: a.y[i], x1: a.x[j], y1: a.y[j], t: 3 }); }
         if self.rng.f32() < self.p.hit_chance {
-            if a.variant[j] == variant::BRUTE && a.ammo[j] > 1 {
+            if a.chassis[j] != u16::MAX {
+                // Armoured vehicle: a rifle round chips the chassis instead of killing outright.
+                self.damage_agent(j, 1, full);
+            } else if a.variant[j] == variant::BRUTE && a.ammo[j] > 1 {
                 a.ammo[j] -= 1;
                 a.hit[j] = 6;
             } else {
@@ -2080,6 +2462,7 @@ impl Ctx<'_> {
                 if full { let (zx, zy, zk) = (a.x[j], a.y[j], a.kind[j]); self.live.remains(self.rng, zx, zy, 3.0, zk); }
             }
         }
+        let a = &mut *self.a;
         let (dx, dy) = (a.x[j] - a.x[i], a.y[j] - a.y[i]);
         a.facing[i] = facing_from(a.facing[i], dx, dy);
     }
@@ -2325,11 +2708,16 @@ impl Ctx<'_> {
         a.heading[i] = dy.atan2(dx);
         if d2.sqrt() < self.p.bite_range && a.cool[i] == 0 {
             if a.kind[j] != HUMAN {
-                // Non-human hostiles (Cultist / Alien / Robot) take a lethal melee strike
-                // instead of converting into an INFECTED human.
-                a.flags[j] |= flag::DEAD;
+                // Non-human hostiles (Cultist / Alien / Robot / Army) take a lethal melee strike
+                // instead of converting into an INFECTED human; an armoured vehicle only takes
+                // chassis damage.
                 a.cool[i] = 30;
-                if full { let (tx, ty, tk) = (a.x[j], a.y[j], a.kind[j]); self.live.remains(self.rng, tx, ty, 2.0, tk); }
+                if a.chassis[j] != u16::MAX {
+                    self.damage_agent(j, 2, full);
+                } else {
+                    a.flags[j] |= flag::DEAD;
+                    if full { let (tx, ty, tk) = (a.x[j], a.y[j], a.kind[j]); self.live.remains(self.rng, tx, ty, 2.0, tk); }
+                }
                 self.mv(i, 0.0, step, false, Some((dx, dy)));
                 return;
             }
@@ -2935,7 +3323,7 @@ impl Ctx<'_> {
 
     #[inline]
     fn structure_tile(t: u8) -> bool {
-        matches!(t, tile::HIVE | tile::FACTORY | tile::SHRINE)
+        matches!(t, tile::HIVE | tile::FACTORY | tile::SHRINE | tile::OUTPOST)
     }
 
     /// Bounded spiral scan around `(x, y)` for a harvestable tile, excluding the outer 2-tile border.
@@ -3112,10 +3500,8 @@ impl Ctx<'_> {
             self.noise.push(Noise { x: self.a.x[i], y: self.a.y[i], r: self.p.gun_noise * 0.85, kind: NoiseKind::Gunshot });
             if full {
                 self.tracers.push(Tracer { x0: self.a.x[i], y0: self.a.y[i], x1: self.a.x[j], y1: self.a.y[j], t: 3 });
-                let (tx, ty, tk) = (self.a.x[j], self.a.y[j], self.a.kind[j]);
-                self.live.remains(self.rng, tx, ty, 2.0, tk);
             }
-            self.a.flags[j] |= flag::DEAD;
+            self.damage_agent(j, 2, full);
             self.a.facing[i] = facing_from(self.a.facing[i], dx, dy);
             return;
         }
@@ -3330,12 +3716,8 @@ impl Ctx<'_> {
         let (dx, dy) = (self.a.x[j] - self.a.x[i], self.a.y[j] - self.a.y[i]);
         let r = self.p.bite_range * 1.1;
         if d2 <= r * r && self.a.cool[i] == 0 {
-            self.a.flags[j] |= flag::DEAD;
+            self.damage_agent(j, 2, full);
             self.a.cool[i] = 20;
-            if full {
-                let (tx, ty, tk) = (self.a.x[j], self.a.y[j], self.a.kind[j]);
-                self.live.remains(self.rng, tx, ty, 2.0, tk);
-            }
             self.a.facing[i] = facing_from(self.a.facing[i], dx, dy);
             return;
         }
@@ -3359,20 +3741,95 @@ impl Ctx<'_> {
         }
     }
 
-    // ------------------------------------------------------------ Phase 2: Cults (bounded zero-alloc GOAP + FSM)
+    // ------------------------------------------------------------ Phase 2: Cults (bounded zero-alloc GOAP + FSM + Stealth)
+
+    const CULT_THREAT_MASK: u8 = faction::bit(faction::ZOMBIE)
+        | faction::bit(faction::ALIEN)
+        | faction::bit(faction::ROBOT)
+        | faction::bit(faction::ARMY);
+
+    #[inline]
+    fn tile_is_open_road(&self, x: f32, y: f32) -> bool {
+        let li = self.live.local_tile(x, y);
+        matches!(self.live.tiles[li], tile::ROAD | tile::DASH_H | tile::DASH_V)
+    }
+
+    #[inline]
+    fn near_wall_cover(&self, x: f32, y: f32) -> bool {
+        let (tx, ty) = ((x * 0.25).floor() as i32, (y * 0.25).floor() as i32);
+        [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|&(dx, dy)| {
+            if let Some(li) = self.live.local_index(tx + dx, ty + dy) {
+                self.live.tiles[li] == tile::WALL
+            } else {
+                false
+            }
+        })
+    }
+
+    /// Steer away from open roads toward nearby wall-adjacent alleys or civilian crowds.
+    fn steer_cult_cover(&self, i: usize, away_from: Option<(f32, f32)>) -> f32 {
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        let base_h = match away_from {
+            Some((tx, ty)) => (y - ty).atan2(x - tx),
+            None => self.a.heading[i],
+        };
+        let mut best_h = base_h;
+        let mut best_score = f32::NEG_INFINITY;
+        // Sample 5 fan angles: zero-alloc.
+        for ang in [-1.05f32, -0.52, 0.0, 0.52, 1.05] {
+            let h = base_h + ang;
+            let (nx, ny) = (x + h.cos() * 6.0, y + h.sin() * 6.0);
+            if !self.live.free(nx, ny) { continue; }
+            let mut score = -ang.abs() * 0.4;
+            if self.tile_is_open_road(nx, ny) { score -= 1.2; }
+            if self.near_wall_cover(nx, ny) { score += 1.0; }
+            // Bias slightly toward panicked civilians to crowd-shield.
+            let mut civs = 0usize;
+            self.live.grid.for_within(nx, ny, 6.0, |k| {
+                let k = k as usize;
+                if k != i && k < self.a.len() && matches!(self.a.kind[k], HUMAN | INFECTED) && self.a.flags[k] & (flag::DEAD | flag::EXITED) == 0 {
+                    civs += 1;
+                }
+                civs < 4
+            });
+            score += (civs as f32) * 0.35;
+            if score > best_score {
+                best_score = score;
+                best_h = h;
+            }
+        }
+        best_h
+    }
 
     /// Fixed-priority zero-alloc GOAP goal evaluator for Cultists.
     /// Goal IDs stored in `a.cargo[i]`: 0 = GrowCongregation, 1 = ConvertTarget,
     /// 2 = EstablishShrine, 3 = Survive.
     fn cult_replan(&mut self, i: usize) {
-        const THREAT_MASK: u8 =
-            faction::bit(faction::ZOMBIE) | faction::bit(faction::ALIEN) | faction::bit(faction::ROBOT);
-        let threat = self.nearest_mask(i, THREAT_MASK, u8::MAX);
+        let threat = self.nearest_mask(i, Self::CULT_THREAT_MASK, u8::MAX);
         let allies = self.count_allies_near(i, CULTIST);
-        if threat.is_some() {
+        if self.a.hit[i] > 0 {
+            self.a.cargo[i] = 3;
+            self.a.partner[i] = NO_AGENT;
+            // Smoke/decoy brief blend-in grace when scattering from fire.
+            self.a.disguise[i] = 1 + 75;
+            self.a.behavior[i] = state::C_SCATTER;
+            self.a.state_t[i] = 36;
+            self.a.ability[i] = self.p.cult_replan_ticks;
+            return;
+        }
+        if let Some((_, d2)) = threat {
             self.a.cargo[i] = 3; // Survive
             self.a.partner[i] = NO_AGENT;
-            self.a.behavior[i] = if allies >= 2 { state::C_FIGHT } else { state::C_RETREAT };
+            if d2 < 5.5 * 5.5 && allies < 2 {
+                self.a.behavior[i] = state::C_SCATTER;
+                self.a.state_t[i] = 30;
+            } else if allies >= 3 && self.a.disguise[i] == 0 {
+                self.a.behavior[i] = state::C_FIGHT;
+            } else if self.a.disguise[i] > 0 {
+                self.a.behavior[i] = state::C_EVADE;
+            } else {
+                self.a.behavior[i] = state::C_RETREAT;
+            }
             self.a.ability[i] = self.p.cult_replan_ticks;
             return;
         }
@@ -3406,9 +3863,9 @@ impl Ctx<'_> {
             self.a.ability[i] = self.p.cult_replan_ticks;
             return;
         }
-        if self.live.shrines.is_empty()
-            && self.live.shrines.len() < self.p.max_shrines
+        if self.live.shrines.len() < self.p.max_shrines
             && allies + 1 >= self.p.cult_shrine_threshold
+            && self.live.shrines.iter().all(|s| (s.x - self.a.x[i]).powi(2) + (s.y - self.a.y[i]).powi(2) > 120.0 * 120.0)
         {
             self.a.cargo[i] = 2; // EstablishShrine
             self.a.partner[i] = NO_AGENT;
@@ -3424,7 +3881,7 @@ impl Ctx<'_> {
 
     fn c_patrol(&mut self, w: u32) {
         let (i, step, _) = unpack(w);
-        if self.a.ability[i] == 0 {
+        if self.a.hit[i] > 0 || self.a.ability[i] == 0 {
             self.cult_replan(i);
             if self.a.behavior[i] != state::C_PATROL { return; }
         }
@@ -3435,15 +3892,23 @@ impl Ctx<'_> {
         } else {
             self.a.heading[i] += (self.rng.f32() - 0.5) * 0.45;
         }
+        // Avoid lingering in open avenues when armed units are nearby.
+        if self.tile_is_open_road(self.a.x[i], self.a.y[i])
+            && self.nearest_mask(i, faction::bit(faction::ARMY) | faction::bit(faction::ROBOT), u8::MAX).is_some()
+        {
+            self.a.heading[i] = self.steer_cult_cover(i, None);
+        }
         self.mv(i, self.p.cult_speed, step, false, None);
     }
 
     fn c_approach(&mut self, w: u32) {
         let (i, step, _) = unpack(w);
-        const THREAT_MASK: u8 =
-            faction::bit(faction::ZOMBIE) | faction::bit(faction::ALIEN) | faction::bit(faction::ROBOT);
-        if let Some((_, d2)) = self.nearest_mask(i, THREAT_MASK, u8::MAX) {
-            if d2 < 8.0 * 8.0 {
+        if self.a.hit[i] > 0 {
+            self.cult_replan(i);
+            return;
+        }
+        if let Some((_, d2)) = self.nearest_mask(i, Self::CULT_THREAT_MASK, u8::MAX) {
+            if d2 < 7.5 * 7.5 && self.a.disguise[i] == 0 {
                 self.cult_replan(i);
                 return;
             }
@@ -3467,6 +3932,9 @@ impl Ctx<'_> {
             let dur = if near_shrine { (self.p.cult_convert_ticks * 3) / 4 } else { self.p.cult_convert_ticks };
             self.a.behavior[i] = state::C_CONVERT;
             self.a.timer[i] = dur.max(1);
+            // Active chanting pulse temporarily breaks disguise.
+            self.a.disguise[i] = 0;
+            self.a.exposure[i] = self.p.cult_exposure_ticks;
             self.a.facing[i] = facing_from(self.a.facing[i], dx, dy);
             return;
         }
@@ -3476,9 +3944,12 @@ impl Ctx<'_> {
 
     fn c_convert(&mut self, w: u32) {
         let (i, step, _) = unpack(w);
-        const THREAT_MASK: u8 =
-            faction::bit(faction::ZOMBIE) | faction::bit(faction::ALIEN) | faction::bit(faction::ROBOT);
-        if let Some((_, d2)) = self.nearest_mask(i, THREAT_MASK, u8::MAX) {
+        if self.a.hit[i] > 0 {
+            self.a.partner[i] = NO_AGENT;
+            self.cult_replan(i);
+            return;
+        }
+        if let Some((_, d2)) = self.nearest_mask(i, Self::CULT_THREAT_MASK, u8::MAX) {
             if d2 < 6.0 * 6.0 {
                 self.a.partner[i] = NO_AGENT;
                 self.cult_replan(i);
@@ -3510,15 +3981,22 @@ impl Ctx<'_> {
             self.a.timer[i] -= st;
             return;
         }
-        // Conversion complete!
+        // Conversion complete! Grant brief blend-in grace to both so they slip into the crowd.
         self.a.timer[i] = 0;
+        let grace = 1 + self.p.cult_blend_grace_ticks;
         self.a.kind[t] = CULTIST;
         self.a.flags[t] &= !(flag::ARMED | flag::CONCEALED);
         self.a.behavior[t] = state::C_PATROL;
         self.a.leader[t] = NO_AGENT;
         self.a.partner[t] = NO_AGENT;
+        self.a.disguise[t] = grace;
+        self.a.exposure[t] = 0;
         self.a.flash[t] = 8;
         self.a.partner[i] = NO_AGENT;
+        if self.cultist_crowd_shield(i) >= 1 {
+            self.a.disguise[i] = grace;
+            self.a.exposure[i] = 0;
+        }
         self.cult_replan(i);
     }
 
@@ -3540,41 +4018,358 @@ impl Ctx<'_> {
 
     fn c_retreat(&mut self, w: u32) {
         let (i, step, _) = unpack(w);
-        const THREAT_MASK: u8 =
-            faction::bit(faction::ZOMBIE) | faction::bit(faction::ALIEN) | faction::bit(faction::ROBOT);
-        let Some((j, _)) = self.nearest_mask(i, THREAT_MASK, u8::MAX) else {
+        let Some((j, d2)) = self.nearest_mask(i, Self::CULT_THREAT_MASK, u8::MAX) else {
+            if self.a.exposure[i] == 0 {
+                self.a.disguise[i] = 1 + self.p.cult_blend_grace_ticks;
+            }
             self.cult_replan(i);
             return;
         };
-        let (ax, ay) = (self.a.x[i] - self.a.x[j], self.a.y[i] - self.a.y[j]);
-        self.a.heading[i] = ay.atan2(ax) + (self.rng.f32() - 0.5) * 0.4;
+        if d2 > 9.0 * 9.0 || self.cultist_crowd_shield(i) >= 2 {
+            self.a.behavior[i] = state::C_EVADE;
+            return self.c_evade(w);
+        }
+        self.a.heading[i] = self.steer_cult_cover(i, Some((self.a.x[j], self.a.y[j])));
         self.mv(i, self.p.cult_speed * 1.25, step, true, None);
         if self.a.ability[i] == 0 { self.cult_replan(i); }
     }
 
+    fn c_evade(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let threat = self.nearest_mask(i, Self::CULT_THREAT_MASK, u8::MAX);
+        if let Some((j, d2)) = threat {
+            self.a.heading[i] = self.steer_cult_cover(i, Some((self.a.x[j], self.a.y[j])));
+            self.mv(i, self.p.cult_speed * 1.15, step, false, None);
+            if d2 > 7.0 * 7.0 && self.cultist_crowd_shield(i) >= 2 && self.a.exposure[i] == 0 {
+                self.a.disguise[i] = 1 + self.p.cult_blend_grace_ticks;
+                self.cult_replan(i);
+            }
+            return;
+        }
+        if self.a.exposure[i] == 0 {
+            self.a.disguise[i] = 1 + self.p.cult_blend_grace_ticks;
+        }
+        self.cult_replan(i);
+    }
+
+    fn c_scatter(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        if self.a.state_t[i] == 36 || self.a.state_t[i] == 30 {
+            self.noise.push(Noise { x: self.a.x[i], y: self.a.y[i], r: 22.0, kind: NoiseKind::Cry });
+        }
+        let away = self.nearest_mask(i, Self::CULT_THREAT_MASK, u8::MAX).map(|(j, _)| (self.a.x[j], self.a.y[j]));
+        self.a.heading[i] = self.steer_cult_cover(i, away);
+        self.mv(i, self.p.cult_speed * 1.35, step, true, None);
+        if self.tick_timer(i, step) {
+            self.a.behavior[i] = state::C_EVADE;
+            self.a.ability[i] = self.p.cult_replan_ticks;
+        }
+    }
+
     fn c_fight(&mut self, w: u32) {
         let (i, step, full) = unpack(w);
-        const THREAT_MASK: u8 =
-            faction::bit(faction::ZOMBIE) | faction::bit(faction::ALIEN) | faction::bit(faction::ROBOT);
-        let Some((j, d2)) = self.nearest_mask(i, THREAT_MASK, u8::MAX) else {
+        let Some((j, d2)) = self.nearest_mask(i, Self::CULT_THREAT_MASK, u8::MAX) else {
             self.cult_replan(i);
             return;
         };
         let (dx, dy) = (self.a.x[j] - self.a.x[i], self.a.y[j] - self.a.y[i]);
         let r = self.p.bite_range * 1.1;
         if d2 <= r * r && self.a.cool[i] == 0 {
-            self.a.flags[j] |= flag::DEAD;
+            self.a.disguise[i] = 0;
+            self.a.exposure[i] = self.p.cult_exposure_ticks;
+            self.damage_agent(j, 1, full);
             self.a.cool[i] = 28;
-            if full {
-                let (tx, ty, tk) = (self.a.x[j], self.a.y[j], self.a.kind[j]);
-                self.live.remains(self.rng, tx, ty, 2.0, tk);
-            }
             self.a.facing[i] = facing_from(self.a.facing[i], dx, dy);
             return;
         }
         self.a.heading[i] = dy.atan2(dx);
         self.mv(i, self.p.cult_speed * 1.1, step, false, Some((dx, dy)));
         if self.a.ability[i] == 0 { self.cult_replan(i); }
+    }
+
+    // ------------------------------------------------------------ Army FSM (infantry + vehicle chassis)
+
+    #[inline]
+    fn nearest_outpost(&self, x: f32, y: f32) -> Option<(usize, f32)> {
+        self.live
+            .outposts
+            .iter()
+            .enumerate()
+            .map(|(idx, o)| (idx, (o.x - x).powi(2) + (o.y - y).powi(2)))
+            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+    }
+
+    #[inline]
+    fn is_vehicle(&self, i: usize) -> bool {
+        self.a.variant[i] == variant::ARMY_VEHICLE && self.a.chassis[i] != u16::MAX
+    }
+
+    /// Shared large-entity chassis movement: turn inertia, road bias, multi-cell footprint
+    /// collision, and ramming/crush against hostile agents (pushing civilians aside harmlessly).
+    fn mv_chassis(&mut self, i: usize, desired_h: f32, speed: f32, step: f32) {
+        let ci = self.a.chassis[i] as usize;
+        let Some(ch) = self.live.chassis.get(ci).copied() else { return; };
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        // Pick best heading among desired and ±0.45 with road bias.
+        let mut target_h = desired_h;
+        let mut best_score = f32::NEG_INFINITY;
+        for ang in [-0.45f32, 0.0, 0.45] {
+            let h = desired_h + ang;
+            let (px, py) = (x + h.cos() * 6.0, y + h.sin() * 6.0);
+            if !self.live.chassis_free(px, py, ch.half_extent) { continue; }
+            let li = self.live.local_tile(px, py);
+            let road_bonus = if matches!(self.live.tiles[li], tile::ROAD | tile::DASH_H | tile::DASH_V | tile::OUTPOST | tile::PARKING) {
+                1.0
+            } else {
+                0.0
+            };
+            let score = road_bonus - ang.abs() * 0.5;
+            if score > best_score {
+                best_score = score;
+                target_h = h;
+            }
+        }
+        // Apply turn inertia.
+        let mut diff = target_h - self.a.heading[i];
+        while diff > std::f32::consts::PI { diff -= std::f32::consts::TAU; }
+        while diff < -std::f32::consts::PI { diff += std::f32::consts::TAU; }
+        let max_turn = ch.turn_rate * step;
+        self.a.heading[i] += diff.clamp(-max_turn, max_turn);
+        let h = self.a.heading[i];
+        let (dx, dy) = (h.cos() * speed * step, h.sin() * speed * step);
+        let (nx, ny) = (x + dx, y + dy);
+        if self.live.chassis_free(nx, ny, ch.half_extent) {
+            self.a.x[i] = nx;
+            self.a.y[i] = ny;
+            self.a.flags[i] |= flag::MOVING;
+        } else if self.live.chassis_free(nx, y, ch.half_extent) {
+            self.a.x[i] = nx;
+            self.a.flags[i] |= flag::MOVING;
+        } else if self.live.chassis_free(x, ny, ch.half_extent) {
+            self.a.y[i] = ny;
+            self.a.flags[i] |= flag::MOVING;
+        } else {
+            self.a.heading[i] += 0.6;
+        }
+        self.a.facing[i] = facing_from(self.a.facing[i], h.cos(), h.sin());
+
+        // Ram/crush hostiles in front/under footprint; nudge civilians clear.
+        if ch.ram_cool == 0 {
+            let (vx, vy) = (self.a.x[i], self.a.y[i]);
+            let r = ch.half_extent + 2.0;
+            let r2 = r * r;
+            let hostile_mask = faction::hostile_mask(faction::ARMY);
+            let mut rammed = false;
+            let mut victims: [usize; 4] = [usize::MAX; 4];
+            let mut vc = 0usize;
+            self.live.grid.for_within(vx, vy, r, |j| {
+                let j = j as usize;
+                if j != i && j < self.a.len() && self.a.flags[j] & (flag::DEAD | flag::EXITED) == 0 {
+                    let d2 = (self.a.x[j] - vx).powi(2) + (self.a.y[j] - vy).powi(2);
+                    if d2 <= r2 {
+                        let f = faction::of_kind(self.a.kind[j]);
+                        if (hostile_mask & faction::bit(f)) != 0 && vc < 4 {
+                            // Respect disguise grace even for ramming checks.
+                            if self.can_acquire_target(i, j, d2) {
+                                victims[vc] = j;
+                                vc += 1;
+                            }
+                        }
+                    }
+                }
+                vc < 4
+            });
+            for &j in &victims[..vc] {
+                self.damage_agent(j, 3, true);
+                rammed = true;
+            }
+            if rammed {
+                if let Some(cm) = self.live.chassis.get_mut(ci) {
+                    cm.ram_cool = 12;
+                }
+            }
+        }
+    }
+
+    fn army_shoot(&mut self, w: u32, j: usize) {
+        let (i, _, full) = unpack(w);
+        if self.a.ammo[i] == 0 || self.a.cool[i] > 0 { return; }
+        let is_veh = self.is_vehicle(i);
+        self.a.ammo[i] -= 1;
+        self.a.cool[i] = if is_veh { 18 } else { 28 };
+        self.noise.push(Noise {
+            x: self.a.x[i],
+            y: self.a.y[i],
+            r: if is_veh { self.p.gun_noise * 1.25 } else { self.p.gun_noise },
+            kind: NoiseKind::Gunshot,
+        });
+        if full {
+            self.tracers.push(Tracer { x0: self.a.x[i], y0: self.a.y[i], x1: self.a.x[j], y1: self.a.y[j], t: 3 });
+        }
+        let hit_p = if is_veh { 0.65 } else { 0.45 };
+        if self.rng.f32() < hit_p {
+            let dmg = if is_veh { 3 } else { 1 };
+            if self.a.variant[j] == variant::BRUTE && self.a.kind[j] == ZOMBIE && self.a.ammo[j] > dmg as u8 {
+                self.a.ammo[j] -= dmg as u8;
+                self.a.hit[j] = 6;
+            } else {
+                self.damage_agent(j, dmg, full);
+            }
+        }
+        let (dx, dy) = (self.a.x[j] - self.a.x[i], self.a.y[j] - self.a.y[i]);
+        self.a.facing[i] = facing_from(self.a.facing[i], dx, dy);
+    }
+
+    fn army_needs_rtb(&self, i: usize) -> bool {
+        if self.live.outposts.is_empty() { return false; }
+        if self.a.ammo[i] == 0 { return true; }
+        if self.is_vehicle(i) {
+            if let Some(ch) = self.live.chassis.get(self.a.chassis[i] as usize) {
+                return ch.hp * 3 <= ch.max_hp;
+            }
+        }
+        false
+    }
+
+    fn m_patrol(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        if self.army_needs_rtb(i) {
+            self.a.behavior[i] = state::M_RTB;
+            return self.m_rtb(w);
+        }
+        if let Some((j, _)) = self.nearest_hostile(i) {
+            self.a.goal_x[i] = self.a.x[j];
+            self.a.goal_y[i] = self.a.y[j];
+            self.a.behavior[i] = state::M_ADVANCE;
+            return self.m_advance(w);
+        }
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        let mut h = self.a.heading[i] + (self.rng.f32() - 0.5) * 0.25;
+        if let Some((oidx, d2)) = self.nearest_outpost(x, y) {
+            if d2 > 140.0 * 140.0 {
+                let op = &self.live.outposts[oidx];
+                h = (op.y - y).atan2(op.x - x);
+            }
+        }
+        if self.is_vehicle(i) {
+            self.mv_chassis(i, h, self.p.vehicle_speed * 0.7, step);
+        } else {
+            self.a.heading[i] = h;
+            self.mv(i, self.p.army_speed * 0.85, step, false, None);
+        }
+    }
+
+    fn m_advance(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        if self.army_needs_rtb(i) {
+            self.a.behavior[i] = state::M_RTB;
+            return self.m_rtb(w);
+        }
+        let Some((j, d2)) = self.nearest_hostile(i) else {
+            self.a.behavior[i] = state::M_REGROUP;
+            self.a.state_t[i] = 45;
+            return;
+        };
+        let (dx, dy) = (self.a.x[j] - self.a.x[i], self.a.y[j] - self.a.y[i]);
+        let range = if self.is_vehicle(i) { self.p.vehicle_shoot_range } else { self.p.army_shoot_range };
+        if d2 <= range * range {
+            self.a.behavior[i] = state::M_SUPPRESS;
+            return self.m_suppress(w);
+        }
+        let h = dy.atan2(dx);
+        if self.is_vehicle(i) {
+            self.mv_chassis(i, h, self.p.vehicle_speed, step);
+        } else {
+            self.a.heading[i] = h;
+            self.mv(i, self.p.army_speed * 1.15, step, true, Some((dx, dy)));
+        }
+    }
+
+    fn m_suppress(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        if self.army_needs_rtb(i) {
+            self.a.behavior[i] = state::M_RTB;
+            return self.m_rtb(w);
+        }
+        let Some((j, d2)) = self.nearest_hostile(i) else {
+            self.a.behavior[i] = state::M_REGROUP;
+            self.a.state_t[i] = 45;
+            return;
+        };
+        let is_veh = self.is_vehicle(i);
+        let range = if is_veh { self.p.vehicle_shoot_range } else { self.p.army_shoot_range };
+        if d2 > (range * 1.25).powi(2) {
+            self.a.behavior[i] = state::M_ADVANCE;
+            return;
+        }
+        self.army_shoot(w, j);
+        // Vehicles with embarked infantry deploy them when suppressing.
+        if is_veh {
+            let ci = self.a.chassis[i] as usize;
+            if let Some(ch) = self.live.chassis.get_mut(ci) {
+                if ch.cargo > 0 && self.rng.below(120) == 0 {
+                    ch.cargo -= 1;
+                    let (dx, dy) = (self.a.x[i] - self.a.heading[i].cos() * 4.0, self.a.y[i] - self.a.heading[i].sin() * 4.0);
+                    self.deploys.push((dx, dy, self.a.home[i]));
+                }
+            }
+        }
+        let _ = step;
+    }
+
+    fn m_regroup(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        if self.army_needs_rtb(i) {
+            self.a.behavior[i] = state::M_RTB;
+            return self.m_rtb(w);
+        }
+        if self.nearest_hostile(i).is_some() {
+            self.a.behavior[i] = state::M_ADVANCE;
+            return self.m_advance(w);
+        }
+        if let Some((oidx, _)) = self.nearest_outpost(self.a.x[i], self.a.y[i]) {
+            let op = &self.live.outposts[oidx];
+            let h = (op.y - self.a.y[i]).atan2(op.x - self.a.x[i]);
+            if self.is_vehicle(i) {
+                self.mv_chassis(i, h, self.p.vehicle_speed * 0.65, step);
+            } else {
+                self.a.heading[i] = h;
+                self.mv(i, self.p.army_speed * 0.9, step, false, None);
+            }
+        }
+        if self.tick_timer(i, step) {
+            self.a.behavior[i] = state::M_PATROL;
+        }
+    }
+
+    fn m_rtb(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        let Some((oidx, d2)) = self.nearest_outpost(x, y) else {
+            self.a.behavior[i] = state::M_PATROL;
+            return;
+        };
+        if d2 <= 10.0 * 10.0 {
+            if self.is_vehicle(i) {
+                self.a.ammo[i] = self.p.vehicle_ammo;
+                if let Some(ch) = self.live.chassis.get_mut(self.a.chassis[i] as usize) {
+                    ch.hp = ch.max_hp;
+                    ch.cargo = ch.max_cargo;
+                }
+            } else {
+                self.a.ammo[i] = self.p.army_ammo;
+            }
+            self.a.behavior[i] = state::M_PATROL;
+            return;
+        }
+        let op = &self.live.outposts[oidx];
+        let h = (op.y - y).atan2(op.x - x);
+        if self.is_vehicle(i) {
+            self.mv_chassis(i, h, self.p.vehicle_speed * 0.85, step);
+        } else {
+            self.a.heading[i] = h;
+            self.mv(i, self.p.army_speed, step, false, None);
+        }
     }
 }
 
@@ -3604,6 +4399,11 @@ mod tests {
     fn lab() -> (Sim, f32, f32) {
         let mut sim = Sim::new(3);
         sim.agents.clear();
+        sim.live.outposts.clear();
+        sim.live.chassis.clear();
+        sim.live.hives.clear();
+        sim.live.factories.clear();
+        sim.live.shrines.clear();
         sim.lod_enabled = false;
         sim.set_view(None);
         sim.params.zombie_gate = false;
@@ -4187,6 +4987,139 @@ mod tests {
                 assert_eq!(n > 0, name == want, "{want} victim left blood {blood}, oil/scrap {metal}, acid {acid}");
             }
         }
+    }
+
+
+    #[test]
+    fn same_city_bases_spawn_separated_in_metro() {
+        let sim = Sim::new(1);
+        assert_eq!(sim.live.outposts.len(), 1, "Army outpost should seed in Metro");
+        assert_eq!(sim.live.hives.len(), 1, "Alien hive should seed in Metro");
+        assert_eq!(sim.live.factories.len(), 1, "Robot factory should seed in Metro");
+        assert_eq!(sim.live.shrines.len(), 1, "Cult shrine should seed in Metro");
+        assert!(sim.live.chassis.len() >= 2, "Army starter vehicles should have chassis");
+
+        let fc = sim.faction_counts();
+        assert!(fc[faction::ARMY as usize] >= 10);
+        assert!(fc[faction::CULT as usize] >= 10);
+        assert!(fc[faction::ALIEN as usize] >= 8);
+        assert!(fc[faction::ROBOT as usize] >= 8);
+
+        let bases = [
+            (sim.live.outposts[0].x, sim.live.outposts[0].y),
+            (sim.live.hives[0].x, sim.live.hives[0].y),
+            (sim.live.factories[0].x, sim.live.factories[0].y),
+            (sim.live.shrines[0].x, sim.live.shrines[0].y),
+        ];
+        for i in 0..bases.len() {
+            for j in (i + 1)..bases.len() {
+                let d2 = (bases[i].0 - bases[j].0).powi(2) + (bases[i].1 - bases[j].1).powi(2);
+                assert!(d2 >= 96.0 * 96.0, "bases {i} and {j} too close: d={}", d2.sqrt());
+            }
+        }
+    }
+
+    #[test]
+    fn army_fsm_infantry_and_vehicle_chassis() {
+        let (mut sim, x, y) = lab();
+        sim.live.outposts.push(Outpost {
+            tx: (x / TILE) as i32,
+            ty: (y / TILE) as i32,
+            x,
+            y,
+            vehicles: 0,
+        });
+        let n = sim.spawn_army(x, y, 0, 1);
+        assert_eq!(n, 1);
+        let veh = 0;
+        let ci = sim.agents.chassis[veh] as usize;
+        assert!(ci < sim.live.chassis.len());
+        assert_eq!(sim.agents.behavior[veh], state::M_PATROL);
+
+        // Place a zombie within vehicle shooting & sense range relative to the vehicle.
+        let (vx, vy) = (sim.agents.x[veh], sim.agents.y[veh]);
+        let (zx, zy) = if sim.live.free(vx + 6.0, vy) {
+            (vx + 6.0, vy)
+        } else {
+            (vx - 6.0, vy)
+        };
+        let z = sim.agents.push(zx, zy, ZOMBIE, 0, 0, 0.0, 1) as usize;
+        sim.agents.behavior[z] = state::Z_WANDER;
+        sim.step();
+        let veh = (0..sim.agents.len()).find(|&i| sim.agents.variant[i] == variant::ARMY_VEHICLE).expect("vehicle alive");
+        assert!(
+            matches!(sim.agents.behavior[veh], state::M_ADVANCE | state::M_SUPPRESS),
+            "vehicle should advance/suppress hostile zombie (got {})",
+            state::NAMES[sim.agents.behavior[veh] as usize]
+        );
+
+        // Drain ammo and move away from outpost to trigger RTB, then verify repair/resupply.
+        // Clear the zombie first: zombie melee now chips the chassis, so it would keep the
+        // vehicle from reaching full HP and this phase is about the repair itself.
+        for k in 0..sim.agents.len() {
+            if sim.agents.kind[k] == ZOMBIE { sim.agents.flags[k] |= flag::DEAD; }
+        }
+        sim.step();
+        sim.agents.x[veh] = x + 28.0;
+        sim.agents.y[veh] = y;
+        sim.agents.ammo[veh] = 0;
+        sim.live.chassis[ci].hp = 5;
+        sim.step();
+        let veh = (0..sim.agents.len()).find(|&i| sim.agents.variant[i] == variant::ARMY_VEHICLE).expect("vehicle alive");
+        assert_eq!(sim.agents.behavior[veh], state::M_RTB);
+        for _ in 0..160 { sim.step(); }
+        let veh = (0..sim.agents.len()).find(|&i| sim.agents.variant[i] == variant::ARMY_VEHICLE).expect("vehicle alive");
+        assert!(sim.agents.ammo[veh] > 0, "vehicle should resupply ammo at outpost");
+        assert_eq!(sim.live.chassis[ci].hp, sim.live.chassis[ci].max_hp, "vehicle should repair at outpost");
+    }
+
+    #[test]
+    fn cultist_disguise_blend_grace_and_crowd_shielding() {
+        let (mut sim, x, y) = lab();
+        let army = sim.agents.push(x, y, ARMY, flag::ARMED, 0, 0.0, 0) as usize;
+        sim.agents.ammo[army] = 16;
+        let cult = sim.agents.push(x + 8.0, y, CULTIST, 0, 0, 0.0, 1) as usize;
+        assert_eq!(sim.agents.disguise[cult], 1, "cultists start disguised as civilians");
+
+        // While disguised at range > detect_range, Army does not lock on.
+        for _ in 0..5 { sim.step(); }
+        assert_eq!(sim.agents.behavior[army], state::M_PATROL, "army must ignore disguised cultist at range");
+
+        // Crowd-shielding: expose cultist surrounded by 3 civilians at range > 5.
+        sim.agents.disguise[cult] = 0;
+        sim.agents.exposure[cult] = 60;
+        for k in 0..3 {
+            sim.agents.push(x + 8.5 + k as f32 * 0.5, y + 1.0, HUMAN, 0, 0, 0.0, 10 + k as u8);
+        }
+        sim.live.grid.rebuild(&sim.agents.x, &sim.agents.y);
+        for _ in 0..5 { sim.step(); }
+        assert_eq!(sim.agents.behavior[army], state::M_PATROL, "crowd shield should block ranged lock-on");
+
+        // Blend-in grace window blocks even close-range detection while active.
+        sim.agents.x[cult] = x + 2.5;
+        sim.agents.y[cult] = y;
+        sim.agents.disguise[cult] = 1 + 60;
+        sim.live.grid.rebuild(&sim.agents.x, &sim.agents.y);
+        sim.step();
+        assert_eq!(sim.agents.behavior[army], state::M_PATROL, "blend-in grace must block close lock-on");
+    }
+
+    #[test]
+    fn zombie_melee_dents_vehicle_armour_instead_of_one_shotting() {
+        let (mut sim, x, y) = lab();
+        sim.params.danger_weight = 0.0;
+        sim.live.outposts.push(Outpost { tx: (x / TILE) as i32, ty: (y / TILE) as i32, x, y, vehicles: 0 });
+        assert_eq!(sim.spawn_army(x, y, 0, 1), 1);
+        let ci = sim.agents.chassis[0] as usize;
+        let max = sim.live.chassis[ci].max_hp;
+        sim.agents.ammo[0] = 0; // can't shoot back
+        let z = sim.agents.push(x + 2.0, y, ZOMBIE, 0, 0, 0.0, 0) as usize;
+        sim.agents.behavior[z] = state::Z_CHASE;
+        for _ in 0..3 { sim.step(); }
+        let veh = (0..sim.agents.len()).find(|&i| sim.agents.variant[i] == variant::ARMY_VEHICLE && sim.agents.kind[i] == ARMY);
+        assert!(veh.is_some(), "one zombie swipe must not destroy an armoured vehicle");
+        let hp = sim.live.chassis[ci].hp;
+        assert!(hp < max && hp > 0, "the swipe should dent the chassis: {hp}/{max}");
     }
 
 }

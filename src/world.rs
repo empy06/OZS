@@ -40,6 +40,8 @@ pub mod tile {
     pub const FACTORY: u8 = 19;
     /// Cult Shrine (walkable).
     pub const SHRINE: u8 = 20;
+    /// Army Outpost / motor-pool pad (walkable).
+    pub const OUTPOST: u8 = 21;
 }
 
 /// Walkable for an agent *inside* a city (land and highways are outside every city rect).

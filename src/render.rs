@@ -6,14 +6,14 @@
 //!   cities shown as a dithered density of their district buckets.
 //! - Regional (zoom < 0.2): 4×4-tile cells, ordered-dither heatmap from the same slots.
 
-use crate::agents::{flag, state, variant, ALIEN, CULTIST, HUMAN, INFECTED, ROBOT, ZOMBIE};
+use crate::agents::{flag, state, variant, ALIEN, ARMY, CULTIST, HUMAN, INFECTED, ROBOT, ZOMBIE};
 use crate::font::{draw_text, fill_rect, text_width};
 use crate::macro_graph::MacroGraph;
 use crate::palette::{slot, PALETTES};
 use crate::rng::hash01;
 use crate::sim::{decal, NoiseKind, Sim, Weather, RIPPLE_TICKS, SLOW_EVERY};
 use crate::sprites::{
-    SpriteBank, KIND_ALIEN, KIND_BRUTE, KIND_CULTIST, KIND_HUMAN, KIND_ROBOT, KIND_SCREAMER, KIND_ZOMBIE,
+    SpriteBank, KIND_ALIEN, KIND_ARMY, KIND_BRUTE, KIND_CULTIST, KIND_HUMAN, KIND_ROBOT, KIND_SCREAMER, KIND_ZOMBIE,
 };
 use crate::world::{tile, World, TILE};
 
@@ -96,6 +96,7 @@ fn tile_slot(t: u8) -> u8 {
         tile::HIVE => slot::HIVE_TILE,
         tile::FACTORY => slot::FACTORY_TILE,
         tile::SHRINE => slot::SHRINE_TILE,
+        tile::OUTPOST => slot::OUTPOST_TILE,
         _ => slot::ASPHALT,
     }
 }
@@ -121,6 +122,9 @@ fn tile_pattern(t: u8, sx: i32, sy: i32, tx: i32, ty: i32) -> u8 {
         tile::FACTORY if sx == 0 || sy == 0 => slot::WALL,
         // Cult Shrine: ritual diamond with bright gold centerpiece.
         tile::SHRINE if (sx == 1 || sx == 2) && (sy == 1 || sy == 2) => slot::CULT_ACCENT,
+        // Army Outpost: motor-pool pad with corner stripes.
+        tile::OUTPOST if (sx == 0 && sy == 0) || (sx == 3 && sy == 3) => slot::ARMY_ACCENT,
+        tile::OUTPOST if sx == 0 || sy == 0 => slot::ARMY_VEH,
         _ => tile_slot(t),
     }
 }
@@ -130,7 +134,7 @@ fn rank(s: u8) -> u8 {
     match s {
         slot::HUMAN_BODY | slot::COP_BODY => 1,
         slot::BLOOD => 2,
-        slot::CULT_BODY | slot::ROBOT_BODY | slot::ALIEN_BODY => 3,
+        slot::CULT_BODY | slot::ROBOT_BODY | slot::ALIEN_BODY | slot::ARMY_BODY | slot::ARMY_VEH => 3,
         slot::ZOMBIE_BODY => 4,
         _ => 0,
     }
@@ -310,6 +314,37 @@ impl Renderer {
                         } else {
                             0
                         };
+                        let akind = a.kind[j];
+                        if akind == ARMY && a.variant[j] == variant::ARMY_VEHICLE {
+                            let ox = x.round() as i32 - lx0;
+                            let oy = y.round() as i32 - ly0;
+                            let (fx, fy) = match a.facing[j] & 3 {
+                                0 => (0, -1),
+                                1 => (1, 0),
+                                2 => (0, 1),
+                                _ => (-1, 0),
+                            };
+                            for sy in -3i32..=2 {
+                                let py = oy + sy;
+                                if py < 0 || py >= lh as i32 { continue; }
+                                for sx in -3i32..=2 {
+                                    let px = ox + sx;
+                                    if px < 0 || px >= lw as i32 { continue; }
+                                    let border = sy == -3 || sy == 2 || sx == -3 || sx == 2;
+                                    let s = if sx == fx * 2 && sy == fy * 2 {
+                                        slot::FLARE
+                                    } else if sx >= -1 && sx <= 0 && sy >= -1 && sy <= 0 {
+                                        slot::ARMY_ACCENT
+                                    } else if border {
+                                        slot::WALL
+                                    } else {
+                                        slot::ARMY_VEH
+                                    };
+                                    self.low[py as usize * lw + px as usize] = s;
+                                }
+                            }
+                            continue;
+                        }
                         let kind = match akind {
                             ZOMBIE => match a.variant[j] {
                                 variant::SCREAMER => KIND_SCREAMER,
@@ -319,6 +354,7 @@ impl Renderer {
                             CULTIST => KIND_CULTIST,
                             ALIEN => KIND_ALIEN,
                             ROBOT => KIND_ROBOT,
+                            ARMY => KIND_ARMY,
                             _ => KIND_HUMAN,
                         };
                         let grid = set.get(kind, frame, a.facing[j] as usize & 3);
@@ -327,6 +363,7 @@ impl Renderer {
                             CULTIST => [0, slot::CULT_BODY, slot::CULT_ACCENT, slot::CULT_BODY],
                             ALIEN => [0, slot::ALIEN_BODY, slot::ALIEN_BODY, slot::ALIEN_CLAW],
                             ROBOT => [0, slot::ROBOT_BODY, slot::ROBOT_BODY, slot::ROBOT_EYE],
+                            ARMY => [0, slot::ARMY_BODY, slot::ARMY_ACCENT, slot::ARMY_BODY],
                             _ => {
                                 let body = if f & flag::ARMED != 0 { slot::COP_BODY } else { slot::HUMAN_BODY };
                                 [0, body, slot::HUMAN_HEAD, body]
@@ -340,6 +377,7 @@ impl Renderer {
                         }
                         if matches!(b, state::H_GRABBED | state::H_CAPTURED) && tick & 4 != 0 { map[1] = slot::BLOOD; map[3] = slot::BLOOD; }
                         if b == state::C_CONVERT && tick & 2 != 0 { map[2] = slot::FLASH; }
+                        if b == state::C_SCATTER && tick & 2 != 0 { map[1] = slot::CIVIC; }
                         if matches!(b, state::A_CARRY | state::A_DELIVER) && tick & 4 != 0 { map[3] = slot::FLASH; }
                         if b == state::R_HARVEST && tick & 2 != 0 { map[3] = slot::FLARE; }
                         if b == state::Z_SCREAM && tick & 4 != 0 { map[3] = slot::FLASH; }
@@ -445,6 +483,8 @@ impl Renderer {
                 CULTIST => slot::CULT_BODY,
                 ALIEN => slot::ALIEN_BODY,
                 ROBOT => slot::ROBOT_BODY,
+                ARMY if a.variant[j] == variant::ARMY_VEHICLE => slot::ARMY_VEH,
+                ARMY => slot::ARMY_BODY,
                 _ => slot::ZOMBIE_BODY,
             };
             let p = &mut self.low[ly as usize * lw + lx as usize];
@@ -640,7 +680,7 @@ pub fn hud_lines(sim: &Sim, cam: &Camera, fps: f32, speed: f32, paused: bool, pa
         extras.push_str(&format!("  {} DROPS", sim.supply_drops.len()));
     }
     let fc = sim.faction_counts();
-    let (cult_n, alien_n, robot_n) = (fc[2], fc[3], fc[4]);
+    let (cult_n, alien_n, robot_n, army_n) = (fc[2], fc[3], fc[4], fc[5]);
     let mut lines = vec![
         format!("WORLD {:.0} OK  {:.0} BITTEN  {:.0} ZOMBIES  {} IN TRANSIT", h, i, z, th + ti + tz),
         format!("{} LIVE: {} AGENTS  {} UPDATED THIS TICK", sim.world.cities[sim.live.city].name, sim.agents.len(), t.processed),
@@ -649,10 +689,10 @@ pub fn hud_lines(sim: &Sim, cam: &Camera, fps: f32, speed: f32, paused: bool, pa
             speed, if paused { " PAUSED" } else { "" }, fps, extras),
         format!("FSM: {}", states.join("  ")),
     ];
-    if cult_n + alien_n + robot_n + sim.live.shrines.len() + sim.live.hives.len() + sim.live.factories.len() > 0 {
+    if cult_n + alien_n + robot_n + army_n + sim.live.shrines.len() + sim.live.hives.len() + sim.live.factories.len() + sim.live.outposts.len() > 0 {
         lines.push(format!(
-            "FACTIONS: CULT {cult_n} (SHRINES {})  ALIEN {alien_n} (HIVES {})  ROBOT {robot_n} (FACTORIES {})",
-            sim.live.shrines.len(), sim.live.hives.len(), sim.live.factories.len()
+            "FACTIONS: ARMY {army_n} (OP {})  CULT {cult_n} (SH {})  ALIEN {alien_n} (HV {})  ROBOT {robot_n} (FA {})",
+            sim.live.outposts.len(), sim.live.shrines.len(), sim.live.hives.len(), sim.live.factories.len()
         ));
     }
     lines
