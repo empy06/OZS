@@ -80,6 +80,8 @@ pub mod variant {
     pub const SCREAMER: u8 = 1;
     /// Slow, takes three hits, smashes barricades and fortified doors.
     pub const BRUTE: u8 = 2;
+    /// Fast flanker/chaser variant with higher top speed and faster animation cycle.
+    pub const SPRINTER: u8 = 3;
 }
 
 #[derive(Default)]
@@ -166,6 +168,18 @@ impl Agents {
         let mut h = [0; state::COUNT];
         for &b in &self.behavior { h[b as usize] += 1; }
         h
+    }
+
+    /// Live zombies per variant: `[normal, screamer, brute, sprinter]`.
+    pub fn variant_counts(&self) -> [usize; 4] {
+        let mut c = [0usize; 4];
+        for i in 0..self.len() {
+            if self.kind[i] == ZOMBIE && self.flags[i] & (flag::DEAD | flag::EXITED) == 0 {
+                let v = (self.variant[i] as usize).min(3);
+                c[v] += 1;
+            }
+        }
+        c
     }
 
     /// Remove every agent flagged DEAD or EXITED. Calls `on_exit(gate, kind)` for leavers.

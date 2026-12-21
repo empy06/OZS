@@ -150,6 +150,24 @@ pub struct Params {
     pub crush: bool,
     /// Regional (dirty-chunk) rebuilds for the hunt and threat fields; off = always full.
     pub regional_fields: bool,
+    /// Share of new zombies that are Sprinters (fast chasers).
+    pub sprinter_frac: f32,
+    pub sprinter_speed_mult: f32,
+    /// Dynamic weather cycling settings.
+    pub weather_enabled: bool,
+    pub weather_min_ticks: u64,
+    pub weather_span_ticks: u64,
+    pub rain_noise_mult: f32,
+    pub rain_speed_mult: f32,
+    pub fog_sense_mult: f32,
+    /// Supply drops (0 interval = manual only) and sandbox god-tool parameters.
+    pub supply_drop_interval: u64,
+    pub supply_charges: u8,
+    pub supply_ttl: u16,
+    pub supply_radius: f32,
+    pub supply_noise: f32,
+    pub airstrike_radius: f32,
+    pub airstrike_noise: f32,
 }
 
 impl Default for Params {
@@ -210,6 +228,21 @@ impl Default for Params {
             dense_override: 24,
             crush: true,
             regional_fields: true,
+            sprinter_frac: 0.05,
+            sprinter_speed_mult: 1.35,
+            weather_enabled: true,
+            weather_min_ticks: 2700,
+            weather_span_ticks: 2700,
+            rain_noise_mult: 0.65,
+            rain_speed_mult: 0.92,
+            fog_sense_mult: 0.65,
+            supply_drop_interval: 0,
+            supply_charges: 12,
+            supply_ttl: 3600,
+            supply_radius: 18.0,
+            supply_noise: 120.0,
+            airstrike_radius: 28.0,
+            airstrike_noise: 220.0,
         }
     }
 }
@@ -569,6 +602,27 @@ pub struct Marker { pub x: f32, pub y: f32, pub t: u16 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NoiseKind { Gunshot, Scream, Cry, Bash }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Weather { Clear, Rain, Fog }
+
+impl Weather {
+    pub fn name(self) -> &'static str {
+        match self { Weather::Clear => "CLEAR", Weather::Rain => "RAIN", Weather::Fog => "FOG" }
+    }
+    pub fn next(self) -> Weather {
+        match self { Weather::Clear => Weather::Rain, Weather::Rain => Weather::Fog, Weather::Fog => Weather::Clear }
+    }
+}
+
+/// An air-dropped supply crate that arms and resupplies nearby humans.
+#[derive(Clone, Copy, Debug)]
+pub struct SupplyDrop {
+    pub x: f32,
+    pub y: f32,
+    pub charges: u8,
+    pub ttl: u16,
+}
+
 /// A sound event. Queued during a tick and heard at the start of the next one, so state
 /// changes it causes are bucketed by the dispatch pass like any other transition.
 #[derive(Clone, Copy, Debug)]
@@ -620,6 +674,13 @@ pub struct Sim {
     sep_cy: Vec<f32>,
     pub events: Vec<Event>,
     pub timing: Timing,
+    /// Current dynamic weather, ticks remaining before next transition, and manual lock.
+    pub weather: Weather,
+    pub weather_timer: u64,
+    pub weather_locked: bool,
+    /// Active air-dropped supply crates and total pickups so far.
+    pub supply_drops: Vec<SupplyDrop>,
+    pub supply_pickups: u64,
     /// When false every district runs at full rate (for comparison benchmarks).
     pub lod_enabled: bool,
     pub alpha: f32,
@@ -679,6 +740,11 @@ impl Sim {
             sep_cy: Vec::with_capacity(POOL),
             events: Vec::new(),
             timing: Timing::default(),
+            weather: Weather::Clear,
+            weather_timer: Params::default().weather_min_ticks,
+            weather_locked: false,
+            supply_drops: Vec::new(),
+            supply_pickups: 0,
             lod_enabled: true,
             alpha: 0.0,
             acc: 0.0,
@@ -703,6 +769,46 @@ impl Sim {
         let mins = ((self.tick % d) as f64 / d as f64 * 1440.0 + 480.0) as u64 % 1440;
         let day = (self.tick + d / 3) / d + 1;
         format!("DAY {} {:02}:{:02}", day, mins / 60, mins % 60)
+    }
+
+    /// Set weather directly. When `lock` is true, automatic weather cycling pauses.
+    pub fn set_weather(&mut self, w: Weather, lock: bool) {
+        self.weather = w;
+        self.weather_locked = lock;
+        self.weather_timer = self.params.weather_min_ticks
+            + if self.params.weather_span_ticks > 0 {
+                self.rng.below(self.params.weather_span_ticks.min(u32::MAX as u64) as u32) as u64
+            } else {
+                0
+            };
+        self.log(format!("WEATHER: {}{}", w.name(), if lock { " (LOCKED)" } else { "" }));
+    }
+
+    /// Cycle weather `CLEAR -> RAIN -> FOG -> CLEAR` and return the new weather.
+    pub fn cycle_weather(&mut self) -> Weather {
+        let next = self.weather.next();
+        self.set_weather(next, self.weather_locked);
+        next
+    }
+
+    /// Combined noise-reach multiplier from day/night and weather.
+    #[inline]
+    pub fn noise_mult(&self) -> f32 {
+        let night = 1.0 + self.params.night_noise_boost * self.night();
+        let weather = if self.weather == Weather::Rain { self.params.rain_noise_mult } else { 1.0 };
+        night * weather
+    }
+
+    /// Combined sight/sense multiplier from weather.
+    #[inline]
+    pub fn sense_mult(&self) -> f32 {
+        if self.weather == Weather::Fog { self.params.fog_sense_mult } else { 1.0 }
+    }
+
+    /// Combined outdoor movement speed multiplier from weather.
+    #[inline]
+    pub fn outdoor_speed_mult(&self) -> f32 {
+        if self.weather == Weather::Rain { self.params.rain_speed_mult } else { 1.0 }
     }
 
     /// Put `n` armed guards on checkpoint `k` of the live city.
@@ -750,6 +856,7 @@ impl Sim {
                         let v = pick_variant(self.rng.f32(), &self.params);
                         self.agents.variant[k] = v;
                         if v == variant::BRUTE { self.agents.ammo[k] = self.params.brute_hp; }
+                        if v == variant::SPRINTER { self.agents.flags[k] |= flag::FAST; }
                     }
                 }
                 break;
@@ -768,6 +875,7 @@ impl Sim {
         self.live = Live::new(&self.world, ci);
         self.tracers.clear();
         self.flares.clear();
+        self.supply_drops.clear();
         let dn = self.live.dn;
         for d in 0..dn * dn {
             let (x0, y0) = ((d % dn) as i32 * DISTRICT, (d / dn) as i32 * DISTRICT);
@@ -882,6 +990,113 @@ impl Sim {
         }
     }
 
+    /// Find the nearest walkable world-unit position near `(x, y)` inside the live city.
+    fn nearest_walkable(&self, x: f32, y: f32) -> Option<(f32, f32)> {
+        if !self.world.cities[self.live.city].contains_unit(x, y) { return None; }
+        let (tx0, ty0) = ((x * 0.25).floor() as i32, (y * 0.25).floor() as i32);
+        for r in 0..=8i32 {
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    if dx.abs() != r && dy.abs() != r { continue; }
+                    if let Some(li) = self.live.local_index(tx0 + dx, ty0 + dy) {
+                        if self.live.walk[li] != 0 {
+                            return Some((((tx0 + dx) as f32 + 0.5) * TILE, ((ty0 + dy) as f32 + 0.5) * TILE));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Drop a supply crate near `(x, y)` that arms and resupplies nearby humans.
+    /// Emits loud landing noise that draws zombies toward it.
+    pub fn drop_supply(&mut self, x: f32, y: f32) -> bool {
+        let Some((sx, sy)) = self.nearest_walkable(x, y) else { return false };
+        self.supply_drops.push(SupplyDrop {
+            x: sx,
+            y: sy,
+            charges: self.params.supply_charges,
+            ttl: self.params.supply_ttl,
+        });
+        if self.supply_drops.len() > 16 { self.supply_drops.remove(0); }
+        self.pending_noise.push(Noise { x: sx, y: sy, r: self.params.supply_noise, kind: NoiseKind::Bash });
+        self.markers.push(Marker { x: sx, y: sy, t: 120 });
+        self.log(format!("SUPPLY DROP LANDED ({} CHARGES)", self.params.supply_charges));
+        true
+    }
+
+    /// Spawn `count` zombies near `(x, y)` on walkable tiles inside the live city.
+    pub fn spawn_outbreak(&mut self, x: f32, y: f32, count: usize) -> usize {
+        if !self.world.cities[self.live.city].contains_unit(x, y) || count == 0 { return 0; }
+        let mut spawned = 0;
+        for _ in 0..count {
+            if self.agents.len() >= POOL { break; }
+            for _try in 0..16 {
+                let ox = (self.rng.f32() - 0.5) * 16.0;
+                let oy = (self.rng.f32() - 0.5) * 16.0;
+                if let Some((zx, zy)) = self.nearest_walkable(x + ox, y + oy) {
+                    let h = self.rng.angle();
+                    let ph = self.rng.below(256) as u8;
+                    let k = self.agents.push(zx, zy, ZOMBIE, 0, 0, h, ph) as usize;
+                    let v = pick_variant(self.rng.f32(), &self.params);
+                    self.agents.variant[k] = v;
+                    if v == variant::BRUTE { self.agents.ammo[k] = self.params.brute_hp; }
+                    if v == variant::SPRINTER { self.agents.flags[k] |= flag::FAST; }
+                    spawned += 1;
+                    break;
+                }
+            }
+        }
+        if spawned > 0 {
+            self.markers.push(Marker { x, y, t: 90 });
+            self.log(format!("OUTBREAK SPAWNED ({spawned} ZOMBIES)"));
+        }
+        spawned
+    }
+
+    /// Call an airstrike on `(x, y)`: kills live agents in `airstrike_radius`, damages
+    /// nearby barricades/fortified doors, adds blood/scorch decals, and emits loud noise.
+    pub fn airstrike(&mut self, x: f32, y: f32) -> usize {
+        if !self.world.cities[self.live.city].contains_unit(x, y) { return 0; }
+        let r = self.params.airstrike_radius;
+        let r2 = r * r;
+        let mut casualties = 0usize;
+        for i in 0..self.agents.len() {
+            if self.agents.flags[i] & (flag::DEAD | flag::EXITED) != 0 { continue; }
+            let dx = self.agents.x[i] - x;
+            let dy = self.agents.y[i] - y;
+            if dx * dx + dy * dy <= r2 {
+                self.agents.flags[i] |= flag::DEAD;
+                casualties += 1;
+            }
+        }
+        // Damage fortified doors / barricades within the blast radius.
+        let tr = (r / TILE).ceil() as i32;
+        let (tx0, ty0) = ((x * 0.25).floor() as i32, (y * 0.25).floor() as i32);
+        for dy in -tr..=tr {
+            for dx in -tr..=tr {
+                if let Some(li) = self.live.local_index(tx0 + dx, ty0 + dy) {
+                    let t = self.live.tiles[li];
+                    if matches!(t, tile::FORT | tile::BARRICADE) {
+                        let cx = ((tx0 + dx) as f32 + 0.5) * TILE;
+                        let cy = ((ty0 + dy) as f32 + 0.5) * TILE;
+                        if (cx - x).powi(2) + (cy - y).powi(2) <= r2 {
+                            let under = self.live.damage.remove(&(li as u32)).map(|e| e.1)
+                                .unwrap_or(if t == tile::FORT { tile::FLOOR } else { tile::ROAD });
+                            self.live.set_tile(li, under);
+                        }
+                    }
+                }
+            }
+        }
+        self.live.splat(&mut self.rng, x, y, r * 0.6);
+        self.pending_noise.push(Noise { x, y, r: self.params.airstrike_noise, kind: NoiseKind::Gunshot });
+        self.markers.push(Marker { x, y, t: 120 });
+        self.log(format!("AIRSTRIKE HIT ({casualties} CASUALTIES)"));
+        casualties
+    }
+
     // ---------------------------------------------------------------- timestep
 
     /// Fixed-timestep accumulator. Returns ticks run; `alpha` is left for interpolation.
@@ -944,10 +1159,65 @@ impl Sim {
         for f in &mut self.flares { f.t = f.t.saturating_sub(1); }
         self.flares.retain(|f| f.t > 0);
 
+        self.update_weather();
+        self.update_supply_drops();
+
         let t = Instant::now();
         if self.tick % SLOW_EVERY == 0 { self.slow_step(); }
         self.timing.slow = ms(t);
         self.timing.total = ms(t_all);
+    }
+
+    fn update_weather(&mut self) {
+        if !self.params.weather_enabled || self.weather_locked { return; }
+        if self.weather_timer > 0 {
+            self.weather_timer -= 1;
+            return;
+        }
+        let next = self.weather.next();
+        self.set_weather(next, false);
+    }
+
+    fn update_supply_drops(&mut self) {
+        if self.params.supply_drop_interval > 0 && self.tick > 0 && self.tick % self.params.supply_drop_interval == 0 {
+            let c = &self.world.cities[self.live.city];
+            let margin = 12i32;
+            let span = (c.s - margin * 2).max(1) as u32;
+            let x = (c.x + margin + self.rng.below(span) as i32) as f32 * TILE;
+            let y = (c.y + margin + self.rng.below(span) as i32) as f32 * TILE;
+            self.drop_supply(x, y);
+        }
+        if self.supply_drops.is_empty() { return; }
+        let r = self.params.supply_radius;
+        let r2 = r * r;
+        let mut drops = std::mem::take(&mut self.supply_drops);
+        for d in drops.iter_mut() {
+            d.ttl = d.ttl.saturating_sub(1);
+            if d.ttl == 0 || d.charges == 0 { continue; }
+            let mut pickups = 0u64;
+            let a = &mut self.agents;
+            self.live.grid.for_within(d.x, d.y, r, |j| {
+                if d.charges == 0 { return false; }
+                let j = j as usize;
+                if j >= a.len() || a.kind[j] != HUMAN || a.flags[j] & (flag::DEAD | flag::EXITED) != 0 {
+                    return true;
+                }
+                let dx = a.x[j] - d.x;
+                let dy = a.y[j] - d.y;
+                if dx * dx + dy * dy > r2 { return true; }
+                let needs = a.flags[j] & flag::ARMED == 0 || a.ammo[j] < 16;
+                if needs {
+                    a.flags[j] |= flag::ARMED;
+                    a.ammo[j] = 20;
+                    d.charges -= 1;
+                    pickups += 1;
+                }
+                d.charges > 0
+            });
+            self.supply_pickups += pickups;
+        }
+        drops.retain(|d| d.ttl > 0 && d.charges > 0);
+        self.supply_drops = drops;
     }
 
     /// Flow fields. Hunt (every 16 ticks) and threat (every 8) compare per-chunk source
@@ -1047,6 +1317,7 @@ impl Sim {
                     a.behavior[i] = state::Z_WANDER;
                     a.variant[i] = pick_variant(rng.f32(), params);
                     if a.variant[i] == variant::BRUTE { a.ammo[i] = params.brute_hp; }
+                    if a.variant[i] == variant::SPRINTER { a.flags[i] |= flag::FAST; }
                     a.leader[i] = NO_AGENT;
                     continue;
                 }
@@ -1056,8 +1327,9 @@ impl Sim {
         }
 
         let night = self.night();
+        let weather = self.weather;
         let Sim { agents, live, rng, params, tracers, flares, lists, pending_noise, pending_events, .. } = self;
-        let mut c = Ctx { a: agents, live, rng, p: params, tracers, flares: &flares[..], noise: pending_noise, events: pending_events, tick, night };
+        let mut c = Ctx { a: agents, live, rng, p: params, tracers, flares: &flares[..], noise: pending_noise, events: pending_events, tick, night, weather };
         let mut processed = 0;
         for (s, list) in lists.iter().enumerate() {
             processed += list.len();
@@ -1101,7 +1373,7 @@ impl Sim {
     fn hear_noises(&mut self) {
         if self.pending_noise.is_empty() { return; }
         let mut noises = std::mem::take(&mut self.pending_noise);
-        let reach = 1.0 + self.params.night_noise_boost * self.night();
+        let reach = self.noise_mult();
         let Sim { agents: a, live, rng, params: p, ripples, noise_count, .. } = self;
         for n in noises.iter_mut() {
             n.r *= reach;
@@ -1419,6 +1691,7 @@ struct Ctx<'a> {
     tick: u64,
     /// 0 day … 1 night.
     night: f32,
+    weather: Weather,
 }
 
 /// Walking pace in a grid cell holding `n` agents (see COMFORT / CRUSH).
@@ -1428,7 +1701,15 @@ pub fn crush_factor(n: usize) -> f32 {
 }
 
 fn pick_variant(r: f32, p: &Params) -> u8 {
-    if r < p.screamer_frac { variant::SCREAMER } else if r < p.screamer_frac + p.brute_frac { variant::BRUTE } else { variant::NORMAL }
+    if r < p.screamer_frac {
+        variant::SCREAMER
+    } else if r < p.screamer_frac + p.brute_frac {
+        variant::BRUTE
+    } else if r < p.screamer_frac + p.brute_frac + p.sprinter_frac {
+        variant::SPRINTER
+    } else {
+        variant::NORMAL
+    }
 }
 
 impl Ctx<'_> {
@@ -1451,10 +1732,11 @@ impl Ctx<'_> {
     fn nearest(&self, i: usize, want: u8) -> Option<(usize, f32)> {
         let a = &*self.a;
         let (x, y) = (a.x[i], a.y[i]);
+        let sense = if self.weather == Weather::Fog { SENSE * self.p.fog_sense_mult } else { SENSE };
         let mut best = usize::MAX;
-        let mut bd = SENSE * SENSE;
+        let mut bd = sense * sense;
         let mut seen = 0;
-        self.live.grid.for_within(x, y, SENSE, |j| {
+        self.live.grid.for_within(x, y, sense, |j| {
             let j = j as usize;
             seen += 1;
             if a.kind[j] == want && a.flags[j] & (flag::DEAD | flag::EXITED) == 0 {
@@ -1476,9 +1758,23 @@ impl Ctx<'_> {
     fn mv(&mut self, i: usize, speed: f32, step: f32, fast: bool, look: Option<(f32, f32)>) -> u8 {
         if speed > 0.0 && self.a.kind[i] != ZOMBIE && self.p.danger_weight > 0.0 { self.steer_around_danger(i); }
         let a = &mut *self.a;
-        let brute = a.kind[i] == ZOMBIE && a.variant[i] == variant::BRUTE;
-        let speed = if brute { speed * 0.8 } else { speed };
-        let speed = if a.kind[i] == ZOMBIE { speed * (1.0 + self.p.night_zombie_boost * self.night) } else { speed };
+        let is_zombie = a.kind[i] == ZOMBIE;
+        let brute = is_zombie && a.variant[i] == variant::BRUTE;
+        let sprinter = is_zombie && a.variant[i] == variant::SPRINTER;
+        let speed = if brute {
+            speed * 0.8
+        } else if sprinter {
+            speed * self.p.sprinter_speed_mult
+        } else {
+            speed
+        };
+        let speed = if is_zombie { speed * (1.0 + self.p.night_zombie_boost * self.night) } else { speed };
+        let speed = if self.weather == Weather::Rain && !self.live.indoor(self.live.local_tile(a.x[i], a.y[i])) {
+            speed * self.p.rain_speed_mult
+        } else {
+            speed
+        };
+        let fast = fast || sprinter;
         let mut blocked = 0;
         if speed > 0.0 {
             let (dx, dy) = (a.heading[i].cos() * speed * step, a.heading[i].sin() * speed * step);
@@ -2722,5 +3018,104 @@ mod tests {
         for _ in 0..90 { a.step(); b.step(); }
         assert_eq!(a.agents.len(), b.agents.len());
         assert_eq!(a.agents.x, b.agents.x);
+    }
+
+    #[test]
+    fn weather_transitions_lock_and_multipliers() {
+        let (mut sim, _, _) = lab();
+        assert_eq!(sim.weather, Weather::Clear);
+        assert_eq!(sim.noise_mult(), 1.0);
+        assert_eq!(sim.sense_mult(), 1.0);
+
+        sim.set_weather(Weather::Rain, false);
+        assert_eq!(sim.weather, Weather::Rain);
+        assert!(sim.noise_mult() < 1.0, "rain dampens noise");
+        assert!(sim.outdoor_speed_mult() < 1.0, "rain slightly slows outdoor movement");
+
+        sim.set_weather(Weather::Fog, true);
+        assert!(sim.sense_mult() < 1.0, "fog reduces sight range");
+        sim.weather_timer = 0;
+        sim.step();
+        assert_eq!(sim.weather, Weather::Fog, "locked weather must not auto-cycle");
+
+        sim.weather_locked = false;
+        sim.weather_timer = 0;
+        sim.step();
+        assert_eq!(sim.weather, Weather::Clear, "unlocked weather cycles FOG -> CLEAR");
+    }
+
+    #[test]
+    fn sprinter_variant_moves_faster_than_normal() {
+        let p = Params::default();
+        assert_eq!(
+            pick_variant(p.screamer_frac + p.brute_frac + 0.001, &p),
+            variant::SPRINTER
+        );
+        let (mut sim, x, y) = lab();
+        sim.params.danger_weight = 0.0;
+        sim.params.crush = false;
+        sim.set_weather(Weather::Clear, true);
+        let n_idx = sim.agents.push(x, y, ZOMBIE, 0, 0, 0.0, 0) as usize;
+        let s_idx = sim.agents.push(x, y + 8.0, ZOMBIE, flag::FAST, 0, 0.0, 0) as usize;
+        sim.agents.variant[n_idx] = variant::NORMAL;
+        sim.agents.variant[s_idx] = variant::SPRINTER;
+        sim.agents.behavior[n_idx] = state::Z_HUNT;
+        sim.agents.behavior[s_idx] = state::Z_HUNT;
+        let target = sim.agents.push(x + 80.0, y + 4.0, HUMAN, 0, 0, 0.0, 0) as usize;
+        sim.agents.behavior[target] = state::H_IDLE;
+        sim.agents.state_t[target] = 255;
+        let n_start = sim.agents.x[n_idx];
+        let s_start = sim.agents.x[s_idx];
+        for _ in 0..10 {
+            sim.agents.heading[n_idx] = 0.0;
+            sim.agents.heading[s_idx] = 0.0;
+            sim.agents.behavior[n_idx] = state::Z_INVESTIGATE;
+            sim.agents.behavior[s_idx] = state::Z_INVESTIGATE;
+            sim.agents.state_t[n_idx] = 100;
+            sim.agents.state_t[s_idx] = 100;
+            sim.agents.goal_x[n_idx] = x + 120.0;
+            sim.agents.goal_y[n_idx] = y;
+            sim.agents.goal_x[s_idx] = x + 120.0;
+            sim.agents.goal_y[s_idx] = y + 8.0;
+            sim.step();
+        }
+        let n_dist = sim.agents.x[n_idx] - n_start;
+        let s_dist = sim.agents.x[s_idx] - s_start;
+        assert!(s_dist > n_dist * 1.15, "sprinter ({s_dist:.2}) should outrun normal ({n_dist:.2})");
+    }
+
+    #[test]
+    fn supply_drop_arms_humans_and_expires() {
+        let (mut sim, x, y) = lab();
+        let h = sim.agents.push(x, y, HUMAN, 0, 0, 0.0, 0) as usize;
+        sim.params.supply_charges = 3;
+        sim.params.supply_ttl = 5;
+        assert!(sim.drop_supply(x, y));
+        assert_eq!(sim.supply_drops.len(), 1);
+        assert!(!sim.pending_noise.is_empty(), "supply drop emits landing noise");
+        sim.step();
+        assert_ne!(sim.agents.flags[h] & flag::ARMED, 0, "human should be armed by supply drop");
+        assert_eq!(sim.agents.ammo[h], 20);
+        assert_eq!(sim.supply_pickups, 1);
+        assert_eq!(sim.supply_drops[0].charges, 2);
+        for _ in 0..6 { sim.step(); }
+        assert!(sim.supply_drops.is_empty(), "expired supply drop should be removed");
+    }
+
+    #[test]
+    fn spawn_outbreak_and_airstrike_work() {
+        let (mut sim, x, y) = lab();
+        let spawned = sim.spawn_outbreak(x, y, 5);
+        assert_eq!(spawned, 5);
+        assert_eq!(sim.agents.len(), 5);
+        for i in 0..sim.agents.len() {
+            assert_eq!(sim.agents.kind[i], ZOMBIE);
+            assert!(sim.live.walk[sim.live.local_tile(sim.agents.x[i], sim.agents.y[i])] != 0);
+        }
+        let killed = sim.airstrike(x, y);
+        assert_eq!(killed, 5, "airstrike should kill all nearby spawned zombies");
+        assert!(!sim.pending_noise.is_empty(), "airstrike emits noise");
+        sim.step();
+        assert_eq!(sim.agents.len(), 0, "killed agents are compacted out");
     }
 }

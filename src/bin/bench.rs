@@ -6,8 +6,9 @@
 //!   cargo run --release --bin bench -- --shots out/
 //!   cargo run --release --bin bench -- --video ozs.mp4
 
+use ozs::agents::{flag, HUMAN, INFECTED, ZOMBIE};
 use ozs::render::{draw_hud, hud_lines, Camera, Mode, Renderer, TILE_ZOOM};
-use ozs::sim::Sim;
+use ozs::sim::{Sim, Weather};
 use ozs::sprites::SpriteBank;
 use std::io::Write;
 use std::time::Instant;
@@ -46,6 +47,26 @@ fn main() {
     if args.iter().any(|a| a == "--no-danger") { sim.params.danger_weight = 0.0; }
     if args.iter().any(|a| a == "--no-crush") { sim.params.crush = false; }
     if args.iter().any(|a| a == "--no-regions") { sim.params.regional_fields = false; }
+    if args.iter().any(|a| a == "--no-sprinters") { sim.params.sprinter_frac = 0.0; }
+    if let Some(secs) = arg(&args, "--supply-every").and_then(|s| s.parse::<u64>().ok()) {
+        sim.params.supply_drop_interval = secs * 30;
+    }
+    let weather_mode = arg(&args, "--weather").unwrap_or_else(|| "auto".into());
+    match weather_mode.to_ascii_lowercase().as_str() {
+        "auto" => {}
+        "clear" => sim.set_weather(Weather::Clear, true),
+        "rain" => sim.set_weather(Weather::Rain, true),
+        "fog" => sim.set_weather(Weather::Fog, true),
+        other => panic!("unknown --weather value '{other}' (expected clear|rain|fog|auto)"),
+    }
+    let mut csv_file = arg(&args, "--csv").map(|p| {
+        let mut f = std::io::BufWriter::new(std::fs::File::create(&p).expect("create csv"));
+        writeln!(f, "tick,sim_sec,weather,live,humans,infected,zombies,armed,screamers,brutes,sprinters,supply_drops,supply_pickups,in_transit,tick_ms").unwrap();
+        f
+    });
+    let json_path = arg(&args, "--json");
+    let danger_overlay = args.iter().any(|a| a == "--danger-overlay");
+
     let (cx, cy) = sim.world.cities[0].center_units();
     let cam = Camera { cx, cy, zoom: 3.0 };
     sim.set_view(Some(cam.view_rect(FW, FH)));
@@ -54,6 +75,7 @@ fn main() {
     let mut sums = [0.0f64; 6];
     let mut processed = 0usize;
     let mut window = 0.0f64;
+    let mut peak_zombies = 0usize;
     let wall = Instant::now();
     for k in 0..ticks {
         sim.step();
@@ -67,6 +89,44 @@ fn main() {
         sums[5] += tm.danger;
         processed += tm.processed;
         window += tm.total;
+        if (k + 1) % 30 == 0 {
+            let (mut h_cnt, mut i_cnt, mut z_cnt, mut armed_cnt) = (0usize, 0usize, 0usize, 0usize);
+            for idx in 0..sim.agents.len() {
+                match sim.agents.kind[idx] {
+                    HUMAN => {
+                        h_cnt += 1;
+                        if sim.agents.flags[idx] & flag::ARMED != 0 { armed_cnt += 1; }
+                    }
+                    INFECTED => i_cnt += 1,
+                    ZOMBIE => z_cnt += 1,
+                    _ => {}
+                }
+            }
+            if z_cnt > peak_zombies { peak_zombies = z_cnt; }
+            if let Some(f) = csv_file.as_mut() {
+                let vc = sim.agents.variant_counts();
+                let (th, ti, tz) = sim.graph.in_transit();
+                writeln!(
+                    f,
+                    "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.3}",
+                    sim.tick,
+                    sim.tick / 30,
+                    sim.weather.name(),
+                    sim.agents.len(),
+                    h_cnt,
+                    i_cnt,
+                    z_cnt,
+                    armed_cnt,
+                    vc[1],
+                    vc[2],
+                    vc[3],
+                    sim.supply_drops.len(),
+                    sim.supply_pickups,
+                    th + ti + tz,
+                    tm.total,
+                ).unwrap();
+            }
+        }
         if (k + 1) % 1800 == 0 {
             println!("window t+{:>3}s..{:>3}s  mean tick {:.3} ms  zombies live {}", (k + 1 - 1800) / 30, (k + 1) / 30, window / 1800.0,
                 sim.agents.kind.iter().filter(|&&k| k == 2).count());
@@ -83,13 +143,34 @@ fn main() {
             }
         }
     }
+    if let Some(mut f) = csv_file { f.flush().unwrap(); }
     let secs = wall.elapsed().as_secs_f64();
     totals.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let n = ticks as f64;
     let pct = |p: f64| totals[((totals.len() as f64 - 1.0) * p) as usize];
+    let mean_ms = totals.iter().sum::<f64>() / n;
     println!("\nLOD {}  ·  {} ticks in {:.2} s  ({:.0} ticks/s, {:.1}x real time at 30 Hz)", if sim.lod_enabled { "on" } else { "off" }, ticks, secs, n / secs, n / secs / 30.0);
-    println!("tick ms: mean {:.3}  p50 {:.3}  p99 {:.3}  max {:.3}", totals.iter().sum::<f64>() / n, pct(0.5), pct(0.99), pct(1.0));
+    println!("tick ms: mean {:.3}  p50 {:.3}  p99 {:.3}  max {:.3}", mean_ms, pct(0.5), pct(0.99), pct(1.0));
     println!("per system (mean ms): grid {:.3}  fields {:.3}  danger {:.3}  agents {:.3}  separation {:.3}  slow {:.3}", sums[0] / n, sums[1] / n, sums[5] / n, sums[2] / n, sums[3] / n, sums[4] / n);
+    let vc = sim.agents.variant_counts();
+    println!("weather: {}  ·  variants (normal/screamer/brute/sprinter): {}/{}/{}/{}  ·  supply pickups: {}", sim.weather.name(), vc[0], vc[1], vc[2], vc[3], sim.supply_pickups);
+    if let Some(p) = json_path {
+        let cities = sim.city_totals();
+        let cities_json: Vec<String> = sim.world.cities.iter().zip(&cities).map(|(ct, t)| {
+            format!("{{\"name\":\"{}\",\"humans\":{:.0},\"infected\":{:.0},\"zombies\":{:.0}}}", ct.name, t.0, t.1, t.2)
+        }).collect();
+        let json = format!(
+            "{{\n  \"seed\": {seed},\n  \"ticks\": {ticks},\n  \"weather\": \"{}\",\n  \"timing_ms\": {{\"mean\": {mean_ms:.3}, \"p50\": {:.3}, \"p99\": {:.3}, \"max\": {:.3}}},\n  \"peak_zombies\": {peak_zombies},\n  \"supply_pickups\": {},\n  \"variant_counts\": {{\"normal\": {}, \"screamer\": {}, \"brute\": {}, \"sprinter\": {}}},\n  \"cities\": [{}]\n}}\n",
+            sim.weather.name(),
+            pct(0.5),
+            pct(0.99),
+            pct(1.0),
+            sim.supply_pickups,
+            vc[0], vc[1], vc[2], vc[3],
+            cities_json.join(", ")
+        );
+        std::fs::write(&p, json).expect("write json");
+    }
     if args.iter().any(|a| a == "--crowd") {
         let g = &sim.live.grid;
         let (mut tot, mut n) = (0usize, 0usize);
@@ -112,6 +193,7 @@ fn main() {
     if let Some(dir) = arg(&args, "--shots") {
         std::fs::create_dir_all(&dir).unwrap();
         let mut r = Renderer::new(&sim.world, SpriteBank::default_bank());
+        r.show_danger = danger_overlay;
         let mut fb = vec![0u32; FW * FH];
         let (wx, wy) = sim.world.units();
         r.show_agents = false;

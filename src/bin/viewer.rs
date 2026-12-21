@@ -82,6 +82,20 @@ fn main() {
         if win.is_key_pressed(Key::P, KeyRepeat::No) { r.palette ^= 1; }
         if win.is_key_pressed(Key::G, KeyRepeat::No) { r.sprite_n = if r.sprite_n == 4 { 3 } else { 4 }; }
         if win.is_key_pressed(Key::L, KeyRepeat::No) { sim.lod_enabled = !sim.lod_enabled; }
+        if win.is_key_pressed(Key::C, KeyRepeat::No) {
+            let (wx, wy) = cam.to_world(mx, my, fw, fh);
+            sim.drop_supply(wx, wy);
+        }
+        if win.is_key_pressed(Key::Z, KeyRepeat::No) {
+            let (wx, wy) = cam.to_world(mx, my, fw, fh);
+            sim.spawn_outbreak(wx, wy, 5);
+        }
+        if win.is_key_pressed(Key::X, KeyRepeat::No) {
+            let (wx, wy) = cam.to_world(mx, my, fw, fh);
+            sim.airstrike(wx, wy);
+        }
+        if win.is_key_pressed(Key::R, KeyRepeat::No) { sim.cycle_weather(); }
+        if win.is_key_pressed(Key::H, KeyRepeat::No) { r.show_danger = !r.show_danger; }
 
         // --- LOD focus: hydrate the city under the camera once we're at city scale.
         if cam.zoom >= TILE_ZOOM {
@@ -94,6 +108,7 @@ fn main() {
         let ev: Vec<String> = sim.events.iter().rev().take(4).rev().map(|e| e.text.clone()).collect();
         let mut lines = hud_lines(&sim, &cam, fps, SPEEDS[speed_i] as f32, paused, r.palette, r.sprite_n);
         if !sim.lod_enabled { lines.push("LOD OFF: EVERY DISTRICT AT FULL RATE".into()); }
+        if r.show_danger { lines.push("DANGER OVERLAY ON (H TO TOGGLE)".into()); }
         draw_hud(&mut fb, fw, fh, &lines, &ev);
         win.update_with_buffer(&fb, fw, fh).expect("present");
     }
