@@ -16,7 +16,7 @@
 
 use crate::buildings::{Door, Kind};
 use crate::rng::Rng;
-use crate::world::{tile, World, BLOCK};
+use crate::world::{tile, tile_flag, World, BLOCK};
 use std::collections::VecDeque;
 use std::f32::consts::TAU;
 
@@ -292,6 +292,19 @@ impl World {
                 for t in 0..18.min(s) {
                     mark_prot(&mut protected, line, t, 6);
                     mark_prot(&mut protected, line, s - 1 - t, 6);
+                }
+            }
+        }
+
+        // Persist protection flags onto World so gate throats cannot be harvested away.
+        // Do not lock regular in-city ROAD tiles as PROTECTED so dynamically placed barricades/forts
+        // on arterials remain destructible and harvestable during gameplay.
+        for ly in 0..s {
+            for lx in 0..s {
+                if protected[(ly as usize) * su + lx as usize]
+                    && matches!(self.tile(ox + lx, oy + ly), tile::GATE | tile::HIGHWAY_H | tile::HIGHWAY_V)
+                {
+                    self.set_flag(ox + lx, oy + ly, tile_flag::PROTECTED);
                 }
             }
         }

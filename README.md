@@ -38,6 +38,13 @@ cargo test --release
 | V | spawn 5 aliens at the cursor |
 | B | spawn 5 robots at the cursor |
 | M | spawn an Army squad (4 infantry, 1 vehicle) at the cursor |
+| T / O / N | spawn a tentacle / a blob / a mycelium patch at the cursor |
+| F | start a fire at the cursor |
+| Y / U / I / J | spawn Hazmat (4) / Scavengers (5) / Riot Police (5) / wildlife (6) at the cursor |
+| 6 / 7 / 8 / 9 | spawn rogue traffic (2) / pigeons (10) / a tourist bus / mimes (4) at the cursor |
+| 0 | spawn every enabled faction at its base |
+| 5 | cycle faction presets (outbreak → 5-way → chaos) and restart |
+| Tab | all-vs-all chaos hostility on / off |
 
 If a `sprites.txt` exists in the working directory, the viewer loads it in place of the built-in table (`assets/sprites.txt`). Invalid tables are reported line by line, and the viewer falls back to the defaults.
 
@@ -238,9 +245,11 @@ These came from a fork (PlayG); merged in with no change to tick cost (5.4–5.8
 
 ## Factions and organic cities
 
-Six factions share one hostility table (`agents::faction`): civilians, zombies, cults, aliens, robots and the Army. By default every faction is hostile to every other one. Survivors flee from and shoot at any hostile, not only zombies. Zombies kill non-human hostiles outright instead of infecting them, except armoured vehicles, whose chassis takes the damage.
+Seventeen factions share one hostility table (`agents::faction`): civilians, zombies, cults, aliens, robots, the Army, Tentacles, the Blob, Hazmat teams, Scavengers, Riot Police, wildlife, rogue traffic, pigeons, a tourist bus, mimes and mycelium. Civilians, the Army, Riot Police, Hazmat, pigeons and the tourist bus are on one side; every other pair is hostile. Tab in the viewer (or `--chaos`) switches to all-vs-all. Survivors flee from and shoot at any hostile. Zombies damage non-human hostiles through `damage_agent` instead of infecting them, so vehicles (chassis HP) and the factions with HP survive several hits.
 
-- **Cults** (hybrid bounded GOAP + FSM): patrol, approach and convert humans, gather into congregations that raise Shrines, and retreat or fight when outnumbered. Cultists blend into crowds while disguised, and chanting breaks the disguise. The congregation is capped at `cult_base_cap + cult_cap_per_shrine × shrines` (50 + 40 each, up to 8 shrines). Uncapped, the starter cult converted about 55k of Metro's 62k people in 3 minutes and wiped out the outbreak. With the cap it peaks around 370 and then fades as the zombies take over.
+`FactionConfig` turns factions on and off and sets spawn weights and population caps. Presets: `outbreak` (civilians and zombies only), `5way`, and `chaos` (all 17). The viewer takes `--preset`, `--enable`, `--disable`, `--weight FACTION=W` and `--cap FACTION=N`; key 5 cycles the presets. The default is the 5-way war plus Tentacles, the Blob and mycelium.
+
+- **Cults** (hybrid bounded GOAP + FSM): patrol, approach and convert humans, gather into congregations that raise Shrines, and retreat or fight when outnumbered. Cultists blend into crowds while disguised, and chanting breaks the disguise. The congregation is capped at `cult_base_cap + cult_cap_per_shrine × shrines` (50 + 40 each, up to 8 shrines). Uncapped, the starter cult converted about 55k of Metro's 62k people in 3 minutes and wiped out the outbreak. With the cap it peaks around 370 and then fades as the zombies take over. The cap is the lower of this and the cult's faction population budget. Conversions bypass spawn budgets, so the budget alone doesn't stop the snowball: without the shrine cap the cult reached 17–23k.
 - **Aliens:** lurk and ambush, capture humans and carry them to Hives, which incubate the hosts into new Aliens.
 - **Robots:** scout, harvest scenery for materials, return them to Factories that build more Robots, and shoot hostiles in range.
 - **Army:** infantry and armoured vehicles. Vehicles have chassis HP (`Live::chassis`) and return to their Outpost to repair and resupply.
@@ -249,7 +258,7 @@ Six factions share one hostility table (`agents::faction`): civilians, zombies, 
 
 Cities are now organic rather than a grid: an irregular outline with a ring road, radial avenues meeting at a central plaza, and side streets in between. `SprawlConfig::footprint` (default 1.55) sets how far each city sprawls across its square. At 1.0 only 38% of a square was walkable (the grid used 84%), so the same populations were packed 2.2× tighter and a tick cost 8.0 ms. At 1.55 cities are 66% walkable with countryside corners, and a tick is back to 4.7–4.9 ms (grid: 4.6–4.8). At 4× speed every view runs at 58–63 fps.
 
-These came from the PlayG fork (TICKET-1628).
+These came from the PlayG fork (TICKET-1628). Robots, rogue traffic and other vehicles leave oil and scrap rather than blood, and aliens and the Blob bleed acid green.
 
 ## Licence
 

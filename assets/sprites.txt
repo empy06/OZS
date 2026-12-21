@@ -271,3 +271,378 @@ H H H
 . o .
 H H H
 H . .
+
+# Reusable armored vehicle / heavy chassis sprite (facing North).
+# c = headlights/muzzle, o = turret/cab, H = hull.
+[4x4 vehicle.idle]
+c H H c
+H o o H
+H o o H
+H H H H
+
+[4x4 vehicle.stepA]
+c H H c
+H o o H
+H o o H
+. H H .
+
+[4x4 vehicle.stepB]
+. H H .
+c H H c
+H o o H
+H H H H
+
+[3x3 vehicle.idle]
+c H c
+H o H
+H H H
+
+[3x3 vehicle.stepA]
+c H c
+H o H
+. H .
+
+[3x3 vehicle.stepB]
+. H .
+c o c
+H H H
+
+# Blob Monster: pulsing gelatinous mass with glowing core (c).
+[4x4 blob.idle]
+. z z .
+z c c z
+z c c z
+. z z .
+
+[4x4 blob.reachA]
+z z . .
+z c z z
+z z c z
+. z z .
+
+[4x4 blob.reachB]
+. . z z
+z z c z
+z c z z
+. z z .
+
+[3x3 blob.idle]
+. z .
+z c z
+. z .
+
+[3x3 blob.reachA]
+z z .
+z c z
+. z .
+
+[3x3 blob.reachB]
+. z z
+z c z
+z . .
+
+# Mycelium Spore-Walker: fungal cap (c) over hunched shambling husk (z).
+[4x4 spore.idle]
+. c c .
+c c c c
+. z z .
+. z z .
+
+[4x4 spore.reachA]
+c c . .
+c c c .
+. z z .
+z . z .
+
+[4x4 spore.reachB]
+. . c c
+. c c c
+. z z .
+. z . z
+
+[3x3 spore.idle]
+c c c
+. z .
+z . z
+
+[3x3 spore.reachA]
+c c .
+. z .
+z z .
+
+[3x3 spore.reachB]
+. c c
+. z .
+. z z
+
+# Hazmat / Fire Crew: bright sealed suit (H) with cyan visor (o).
+[4x4 hazmat.idle]
+. o o .
+H H H H
+. H H .
+H . . H
+
+[4x4 hazmat.stepA]
+. o o .
+H H H .
+. H H H
+. H . .
+
+[4x4 hazmat.stepB]
+. o o .
+. H H H
+H H H .
+. . H .
+
+[3x3 hazmat.idle]
+. o .
+H H H
+H . H
+
+[3x3 hazmat.stepA]
+. o .
+H H .
+. H .
+
+[3x3 hazmat.stepB]
+. o .
+. H H
+. H .
+
+# Scavenger: hooded figure (o) carrying pack/crouching low (H).
+[4x4 scavenger.idle]
+. o . .
+. H H .
+H H H .
+. H . H
+
+[4x4 scavenger.stepA]
+. o . .
+H H H .
+. H . .
+H . H .
+
+[4x4 scavenger.stepB]
+. . o .
+. H H H
+. . H .
+. H . H
+
+[3x3 scavenger.idle]
+. o .
+H H .
+. H H
+
+[3x3 scavenger.stepA]
+. o .
+H H .
+H . .
+
+[3x3 scavenger.stepB]
+. o .
+. H H
+. . H
+
+# Riot Police: helmet (o), armored torso (H), forward shield bar (c).
+[4x4 riot.idle]
+c c c c
+. o o .
+H H H H
+. H H .
+
+[4x4 riot.stepA]
+c c c .
+. o o .
+H H H .
+. H . H
+
+[4x4 riot.stepB]
+. c c c
+. o o .
+. H H H
+H . H .
+
+[3x3 riot.idle]
+c c c
+. o .
+H H H
+
+[3x3 riot.stepA]
+c c .
+. o .
+H . H
+
+[3x3 riot.stepB]
+. c c
+. o .
+H . H
+
+# Wild Dog / Rat: low quadruped pack-flanker (z) with snout/eyes (c).
+[4x4 wildlife.idle]
+. c . .
+z z z .
+. z z z
+z . . z
+
+[4x4 wildlife.reachA]
+. c c .
+. z z .
+z z z .
+. z . z
+
+[4x4 wildlife.reachB]
+. . c .
+. z z z
+z z z .
+z . z .
+
+[3x3 wildlife.idle]
+. c .
+z z z
+z . z
+
+[3x3 wildlife.reachA]
+c . .
+z z z
+. z .
+
+[3x3 wildlife.reachB]
+. c .
+z z z
+z . .
+
+# Rogue Car: compact sleek vehicle chassis (H), headlights/trim (o), bumper/exhaust (c).
+[4x4 rogue_car.idle]
+o . . o
+H H H H
+H H H H
+c H H c
+
+[4x4 rogue_car.stepA]
+o . . o
+H H H H
+H c c H
+c H H c
+
+[4x4 rogue_car.stepB]
+o . . o
+H c c H
+H H H H
+c H H c
+
+[3x3 rogue_car.idle]
+o . o
+H H H
+c H c
+
+[3x3 rogue_car.stepA]
+o . o
+H c H
+c H c
+
+[3x3 rogue_car.stepB]
+o c o
+H H H
+c H c
+
+# Pigeon: small sky swarm bird (z) with flapping wingtips (c).
+[4x4 pigeon.idle]
+. . . .
+. c z .
+. z z c
+. . . .
+
+[4x4 pigeon.reachA]
+c . . c
+. z z .
+. z z .
+. . . .
+
+[4x4 pigeon.reachB]
+. . . .
+. z z .
+c . . c
+. z . .
+
+[3x3 pigeon.idle]
+. . .
+c z c
+. z .
+
+[3x3 pigeon.reachA]
+c . c
+. z .
+. z .
+
+[3x3 pigeon.reachB]
+. z .
+c . c
+. . .
+
+# Time-Loop Tourist Bus: wide boxy bus (H), upper sightseeing windows (o), headlights/taillights (c).
+[4x4 bus.idle]
+c o o c
+H o o H
+H o o H
+H H H H
+
+[4x4 bus.stepA]
+c o o c
+H o o H
+H H H H
+H c c H
+
+[4x4 bus.stepB]
+c o o c
+H H H H
+H o o H
+H c c H
+
+[3x3 bus.idle]
+c o c
+H o H
+H H H
+
+[3x3 bus.stepA]
+c o c
+H H H
+H c H
+
+[3x3 bus.stepB]
+c H c
+H o H
+H c H
+
+# Mime: black-and-white stealth trickster (H body, o white head/mask, c white gloves).
+[4x4 mime.idle]
+. o o .
+c H H c
+. H H .
+. H H .
+
+[4x4 mime.stepA]
+. o o .
+. H H c
+c H . .
+H . . H
+
+[4x4 mime.stepB]
+. o o .
+c H H .
+. . H c
+H . . H
+
+[3x3 mime.idle]
+. o .
+c H c
+. H .
+
+[3x3 mime.stepA]
+. o .
+H H c
+H . H
+
+[3x3 mime.stepB]
+. o .
+c H H
+H . H
