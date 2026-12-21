@@ -35,7 +35,12 @@ pub struct SprawlConfig {
     pub cul_de_sac_prob: f32,
     /// Probability a candidate suburban lot gets filled with a building (leaves open yards).
     pub suburb_fill_prob: f32,
+    /// Scales every density-centre radius and the ring boulevards: how far the city
+    /// sprawls across its square. Larger = more walkable space = thinner crowds.
+    pub footprint: f32,
 }
+
+const FOOTPRINT: f32 = 1.55;
 
 impl Default for SprawlConfig {
     fn default() -> Self {
@@ -46,6 +51,7 @@ impl Default for SprawlConfig {
             arterial_count: 8,
             cul_de_sac_prob: 0.55,
             suburb_fill_prob: 0.62,
+            footprint: FOOTPRINT,
         }
     }
 }
@@ -88,18 +94,18 @@ struct DensityField {
 }
 
 impl DensityField {
-    fn new(s: i32, rng: &mut Rng) -> Self {
+    fn new(s: i32, footprint: f32, rng: &mut Rng) -> Self {
         let sf = s as f32;
         let cx = sf * (0.5 + (rng.f32() - 0.5) * 0.12);
         let cy = sf * (0.5 + (rng.f32() - 0.5) * 0.12);
-        let mut centers = vec![Center { x: cx, y: cy, radius: sf * 0.43, weight: 1.0 }];
+        let mut centers = vec![Center { x: cx, y: cy, radius: sf * 0.43 * footprint, weight: 1.0 }];
         let sub_count = if s >= 448 { 2 } else if s >= 320 { 1 } else { 0 };
         for k in 0..sub_count {
             let angle = rng.f32() * TAU + k as f32 * 2.4;
             let dist = sf * (0.20 + rng.f32() * 0.11);
             let sx = (cx + angle.cos() * dist).clamp(sf * 0.22, sf * 0.78);
             let sy = (cy + angle.sin() * dist).clamp(sf * 0.22, sf * 0.78);
-            centers.push(Center { x: sx, y: sy, radius: sf * (0.22 + rng.f32() * 0.06), weight: 0.62 });
+            centers.push(Center { x: sx, y: sy, radius: sf * (0.22 + rng.f32() * 0.06) * footprint, weight: 0.62 });
         }
         let lobes = [
             (2.0, 0.10 + rng.f32() * 0.08, rng.f32() * TAU),
@@ -179,7 +185,7 @@ impl World {
     ) {
         let (ox, oy, s) = { let c = &self.cities[ci]; (c.x, c.y, c.s) };
         let su = s as usize;
-        let field = DensityField::new(s, rng);
+        let field = DensityField::new(s, cfg.footprint, rng);
 
         // Precompute density on a 2x2-tile coarse grid for fast lookups during generation.
         let gw = (su + 1) / 2;
@@ -333,7 +339,7 @@ impl World {
         // 2c. Organic lobed ring / collector boulevards connecting the radials into loops.
         let c0 = &field.centers[0];
         for &(frac, wide) in &[(0.20f32, true), (0.37f32, false)] {
-            let base_r = s as f32 * frac;
+            let base_r = s as f32 * (frac * cfg.footprint).min(frac.max(0.44));
             let segs = 40usize;
             let mut prev = (0.0f32, 0.0f32);
             for i in 0..=segs {
@@ -1202,7 +1208,8 @@ mod tests {
         }
         assert!(corner_land >= 3, "expected organic rural corners, got {corner_land}/4 LAND");
 
-        // Core must have substantially higher building coverage than the outer ring.
+        // The built-up middle must be far denser than the fringe: the city tapers off before
+        // its square's edge. (The very centre is a mostly open plaza, so it isn't compared.)
         let mut core_bld = 0usize;
         let mut core_tot = 0usize;
         let mut out_bld = 0usize;
@@ -1213,10 +1220,10 @@ mod tests {
                 let ty = c.y + ly;
                 let dist = ((tx as f32 - cx).powi(2) + (ty as f32 - cy).powi(2)).sqrt() / (c.s as f32 * 0.5);
                 let has_bld = w.bld[(ty * w.w + tx) as usize] != 0;
-                if dist < 0.35 {
+                if dist > 0.25 && dist < 0.75 {
                     core_tot += 1;
                     if has_bld { core_bld += 1; }
-                } else if dist > 0.72 && dist < 1.0 {
+                } else if dist > 0.9 {
                     out_tot += 1;
                     if has_bld { out_bld += 1; }
                 }
@@ -1226,7 +1233,7 @@ mod tests {
         let out_ratio = out_bld as f32 / out_tot.max(1) as f32;
         assert!(
             core_ratio > out_ratio * 2.0,
-            "expected core building density ({core_ratio:.2}) > 2x outer ring ({out_ratio:.2})"
+            "expected mid-city building density ({core_ratio:.2}) > 2x the fringe ({out_ratio:.2})"
         );
     }
 }
