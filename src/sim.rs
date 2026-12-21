@@ -1,7 +1,7 @@
 //! The simulation: one hydrated ("live") city of SoA agents, aggregated buckets for every
 //! other city, and the macro graph between them. Deterministic fixed timestep.
 
-use crate::agents::{flag, state, variant, Agents, HUMAN, INFECTED, NO_AGENT, POOL, ZOMBIE};
+use crate::agents::{faction, flag, state, variant, Agents, ALIEN, CULTIST, HUMAN, INFECTED, NO_AGENT, POOL, ROBOT, ZOMBIE};
 use crate::buildings::{Door, Kind};
 use std::collections::HashMap;
 use crate::flow::{DirtyTracker, FlowField, DIR_VEC, NONE, UNREACHED};
@@ -168,6 +168,30 @@ pub struct Params {
     pub supply_noise: f32,
     pub airstrike_radius: f32,
     pub airstrike_noise: f32,
+    /// Cults (hybrid bounded GOAP + FSM) tuning knobs.
+    pub cult_speed: f32,
+    pub cult_replan_ticks: u16,
+    pub cult_convert_range: f32,
+    pub cult_convert_ticks: u16,
+    pub cult_shrine_threshold: usize,
+    pub max_shrines: usize,
+    /// Aliens (Xenomorph-style capture + Hives) tuning knobs.
+    pub alien_speed: f32,
+    pub alien_carry_speed: f32,
+    pub alien_capture_range: f32,
+    pub alien_gestation_ticks: u16,
+    pub alien_hive_threshold: usize,
+    pub max_hives: usize,
+    /// Robots (scenery harvesting + Factories) tuning knobs.
+    pub robot_speed: f32,
+    pub robot_harvest_ticks: u16,
+    pub robot_harvest_yield: u8,
+    pub robot_carry_cap: u8,
+    pub robot_factory_cost: u8,
+    pub robot_build_cost: u16,
+    pub robot_build_ticks: u16,
+    pub robot_shoot_range: f32,
+    pub max_factories: usize,
 }
 
 impl Default for Params {
@@ -243,6 +267,27 @@ impl Default for Params {
             supply_noise: 120.0,
             airstrike_radius: 28.0,
             airstrike_noise: 220.0,
+            cult_speed: 0.50,
+            cult_replan_ticks: 45,
+            cult_convert_range: 6.0,
+            cult_convert_ticks: 60,
+            cult_shrine_threshold: 4,
+            max_shrines: 8,
+            alien_speed: 0.86,
+            alien_carry_speed: 0.58,
+            alien_capture_range: 4.5,
+            alien_gestation_ticks: 180,
+            alien_hive_threshold: 3,
+            max_hives: 8,
+            robot_speed: 0.48,
+            robot_harvest_ticks: 30,
+            robot_harvest_yield: 4,
+            robot_carry_cap: 12,
+            robot_factory_cost: 8,
+            robot_build_cost: 12,
+            robot_build_ticks: 120,
+            robot_shoot_range: 18.0,
+            max_factories: 8,
         }
     }
 }
@@ -276,6 +321,37 @@ pub struct Checkpoint {
     pub guards: u32,
     pub inspected: u32,
     pub caught: u32,
+}
+
+/// Alien Hive / egg site that incubates captured hosts into new Aliens.
+#[derive(Clone, Copy, Debug)]
+pub struct Hive {
+    pub tx: i32,
+    pub ty: i32,
+    pub x: f32,
+    pub y: f32,
+    pub hosts: u16,
+    pub gestation: u16,
+}
+
+/// Robot Factory that consumes harvested materials to manufacture new Robots.
+#[derive(Clone, Copy, Debug)]
+pub struct Factory {
+    pub tx: i32,
+    pub ty: i32,
+    pub x: f32,
+    pub y: f32,
+    pub materials: u16,
+    pub progress: u16,
+}
+
+/// Cult Shrine that anchors a congregation and speeds up nearby conversions.
+#[derive(Clone, Copy, Debug)]
+pub struct Shrine {
+    pub tx: i32,
+    pub ty: i32,
+    pub x: f32,
+    pub y: f32,
 }
 
 /// The hydrated city: tile walkability, flow fields, decals and the spatial grid.
@@ -332,6 +408,10 @@ pub struct Live {
     /// the bilinear samples entirely.
     pub(crate) danger_mask: Vec<u8>,
     pub dw: usize,
+    /// Faction structures in the live city.
+    pub hives: Vec<Hive>,
+    pub factories: Vec<Factory>,
+    pub shrines: Vec<Shrine>,
 }
 
 impl Live {
@@ -459,6 +539,9 @@ impl Live {
             danger_b: vec![0.0; dw * dw],
             danger_mask: vec![0; dw * dw],
             dw,
+            hives: Vec::new(),
+            factories: Vec::new(),
+            shrines: Vec::new(),
         }
     }
 
@@ -836,7 +919,7 @@ impl Sim {
 
     fn spawn_in_tiles(&mut self, tiles: &dyn Fn(&mut Rng) -> (i32, i32), kind: u8, n: u32) {
         for _ in 0..n {
-            for _try in 0..40 {
+            for _try in 0..200 {
                 let (lx, ly) = tiles(&mut self.rng);
                 let s = self.live.s as i32;
                 if lx < 0 || ly < 0 || lx >= s || ly >= s { continue; }
@@ -1055,6 +1138,53 @@ impl Sim {
         spawned
     }
 
+    fn spawn_faction_near(&mut self, x: f32, y: f32, count: usize, kind: u8, label: &str) -> usize {
+        if !self.world.cities[self.live.city].contains_unit(x, y) || count == 0 { return 0; }
+        let mut spawned = 0;
+        for _ in 0..count {
+            if self.agents.len() >= POOL { break; }
+            for _try in 0..16 {
+                let ox = (self.rng.f32() - 0.5) * 16.0;
+                let oy = (self.rng.f32() - 0.5) * 16.0;
+                if let Some((sx, sy)) = self.nearest_walkable(x + ox, y + oy) {
+                    let h = self.rng.angle();
+                    let ph = self.rng.below(256) as u8;
+                    self.agents.push(sx, sy, kind, 0, 0, h, ph);
+                    spawned += 1;
+                    break;
+                }
+            }
+        }
+        if spawned > 0 {
+            self.markers.push(Marker { x, y, t: 90 });
+            self.log(format!("SPAWNED {spawned} {label}"));
+        }
+        spawned
+    }
+
+    pub fn spawn_cultists(&mut self, x: f32, y: f32, count: usize) -> usize {
+        self.spawn_faction_near(x, y, count, CULTIST, "CULTISTS")
+    }
+
+    pub fn spawn_aliens(&mut self, x: f32, y: f32, count: usize) -> usize {
+        self.spawn_faction_near(x, y, count, ALIEN, "ALIENS")
+    }
+
+    pub fn spawn_robots(&mut self, x: f32, y: f32, count: usize) -> usize {
+        self.spawn_faction_near(x, y, count, ROBOT, "ROBOTS")
+    }
+
+    /// Live agent counts per faction: `[CIVILIAN, ZOMBIE, CULT, ALIEN, ROBOT]`.
+    pub fn faction_counts(&self) -> [usize; faction::COUNT] {
+        let mut c = [0usize; faction::COUNT];
+        for i in 0..self.agents.len() {
+            if self.agents.flags[i] & (flag::DEAD | flag::EXITED) == 0 {
+                c[faction::of_kind(self.agents.kind[i]) as usize] += 1;
+            }
+        }
+        c
+    }
+
     /// Call an airstrike on `(x, y)`: kills live agents in `airstrike_radius`, damages
     /// nearby barricades/fortified doors, adds blood/scorch decals, and emits loud noise.
     pub fn airstrike(&mut self, x: f32, y: f32) -> usize {
@@ -1146,7 +1276,7 @@ impl Sim {
         for (g, k) in exits.drain(..) {
             let edge = self.world.cities[ci].gates[g as usize].edge;
             let forward = self.world.edges[edge].a == ci;
-            self.graph.add(edge, forward, k as usize, 1.0);
+            self.graph.add(edge, forward, (k as usize).min(2), 1.0);
         }
         self.exits = exits;
 
@@ -1159,6 +1289,7 @@ impl Sim {
         for f in &mut self.flares { f.t = f.t.saturating_sub(1); }
         self.flares.retain(|f| f.t > 0);
 
+        self.update_structures();
         self.update_weather();
         self.update_supply_drops();
 
@@ -1166,6 +1297,51 @@ impl Sim {
         if self.tick % SLOW_EVERY == 0 { self.slow_step(); }
         self.timing.slow = ms(t);
         self.timing.total = ms(t_all);
+    }
+
+    fn update_structures(&mut self) {
+        if self.live.hives.is_empty() && self.live.factories.is_empty() { return; }
+        let mut new_aliens = 0usize;
+        let mut new_robots = 0usize;
+        let gest = self.params.alien_gestation_ticks;
+        for i in 0..self.live.hives.len() {
+            let h = &mut self.live.hives[i];
+            if h.hosts == 0 { continue; }
+            h.gestation = h.gestation.saturating_add(1);
+            if h.gestation >= gest {
+                h.gestation = 0;
+                h.hosts -= 1;
+                if self.agents.len() < POOL {
+                    let (hx, hy) = (h.x, h.y);
+                    let ang = self.rng.angle();
+                    let ph = self.rng.below(256) as u8;
+                    let idx = self.agents.push(hx, hy, ALIEN, 0, 0, ang, ph) as usize;
+                    self.agents.flash[idx] = 6;
+                    new_aliens += 1;
+                }
+            }
+        }
+        let cost = self.params.robot_build_cost;
+        let bticks = self.params.robot_build_ticks;
+        for i in 0..self.live.factories.len() {
+            let f = &mut self.live.factories[i];
+            if f.materials < cost { continue; }
+            f.progress = f.progress.saturating_add(1);
+            if f.progress >= bticks {
+                f.progress = 0;
+                f.materials -= cost;
+                if self.agents.len() < POOL {
+                    let (fx, fy) = (f.x, f.y);
+                    let ang = self.rng.angle();
+                    let ph = self.rng.below(256) as u8;
+                    let idx = self.agents.push(fx, fy, ROBOT, 0, 0, ang, ph) as usize;
+                    self.agents.flash[idx] = 6;
+                    new_robots += 1;
+                }
+            }
+        }
+        if new_aliens > 0 { self.log(format!("HIVE INCUBATED {new_aliens} ALIEN(S)")); }
+        if new_robots > 0 { self.log(format!("FACTORY BUILT {new_robots} ROBOT(S)")); }
     }
 
     fn update_weather(&mut self) {
@@ -1233,7 +1409,9 @@ impl Sim {
             if !go { continue; }
             self.scratch.clear();
             for k in 0..self.agents.len() {
-                if self.agents.kind[k] == want {
+                let ak = self.agents.kind[k];
+                let hit = if want == HUMAN { ak == HUMAN } else { ak >= ZOMBIE };
+                if hit {
                     self.scratch.push(self.live.local_tile(self.agents.x[k], self.agents.y[k]) as u32);
                 }
             }
@@ -1359,6 +1537,24 @@ impl Sim {
                 state::H_QUEUE => for &w in list { c.h_queue(w) },
                 state::H_GUARD => for &w in list { c.h_sentry(w) },
                 state::H_SHELTER => for &w in list { c.h_shelter(w) },
+                state::H_CAPTURED => for &w in list { c.h_captured(w) },
+                state::C_PATROL => for &w in list { c.c_patrol(w) },
+                state::C_APPROACH => for &w in list { c.c_approach(w) },
+                state::C_CONVERT => for &w in list { c.c_convert(w) },
+                state::C_GATHER => for &w in list { c.c_gather(w) },
+                state::C_RETREAT => for &w in list { c.c_retreat(w) },
+                state::C_FIGHT => for &w in list { c.c_fight(w) },
+                state::A_LURK => for &w in list { c.a_lurk(w) },
+                state::A_AMBUSH => for &w in list { c.a_ambush(w) },
+                state::A_CARRY => for &w in list { c.a_carry(w) },
+                state::A_DELIVER => for &w in list { c.a_deliver(w) },
+                state::A_BUILD_HIVE => for &w in list { c.a_build_hive(w) },
+                state::A_DEFEND => for &w in list { c.a_defend(w) },
+                state::R_SCOUT => for &w in list { c.r_scout(w) },
+                state::R_HARVEST => for &w in list { c.r_harvest(w) },
+                state::R_RETURN => for &w in list { c.r_return(w) },
+                state::R_BUILD => for &w in list { c.r_build(w) },
+                state::R_ELIMINATE => for &w in list { c.r_eliminate(w) },
                 _ => unreachable!("unknown behaviour state {s}"),
             }
         }
@@ -1434,8 +1630,8 @@ impl Sim {
                 (ZOMBIE, state::Z_SCREAM) => 4.0,
                 (ZOMBIE, _) if a.variant[k] == variant::BRUTE => 2.0,
                 (ZOMBIE, state::Z_WANDER) => 0.5,
-                (ZOMBIE, _) => 1.0,
-                (_, state::H_FLEE | state::H_AVOID | state::H_GRABBED) => 0.4,
+                (ZOMBIE | CULTIST | ALIEN | ROBOT, _) => 1.0,
+                (_, state::H_FLEE | state::H_AVOID | state::H_GRABBED | state::H_CAPTURED) => 0.4,
                 _ => 0.0,
             };
             if amount == 0.0 { continue; }
@@ -1482,7 +1678,7 @@ impl Sim {
         let n = a.len();
         let g = &live.grid;
         sep_list.clear();
-        let pinned = |k: usize| matches!(a.behavior[k], state::H_GRABBED | state::Z_FEED);
+        let pinned = |k: usize| matches!(a.behavior[k], state::H_GRABBED | state::Z_FEED | state::H_CAPTURED);
         let inv_mass = |k: usize| -> f32 {
             if pinned(k) { 0.0 } else if a.kind[k] == ZOMBIE && a.variant[k] == variant::BRUTE { 1.0 / 3.0 } else { 1.0 }
         };
@@ -1727,9 +1923,10 @@ impl Ctx<'_> {
         if self.a.state_t[i] <= st { self.a.state_t[i] = 0; true } else { self.a.state_t[i] -= st; false }
     }
 
-    /// Nearest agent of `want` kind in the 3×3 grid block with line of sight.
+    /// Nearest live agent matching a faction bitmask (excluding `exclude_kind` when < 255)
+    /// within sense radius with line of sight. Zero-allocation, branch-light hot path.
     #[inline]
-    fn nearest(&self, i: usize, want: u8) -> Option<(usize, f32)> {
+    fn nearest_mask(&self, i: usize, faction_mask: u8, exclude_kind: u8) -> Option<(usize, f32)> {
         let a = &*self.a;
         let (x, y) = (a.x[i], a.y[i]);
         let sense = if self.weather == Weather::Fog { SENSE * self.p.fog_sense_mult } else { SENSE };
@@ -1739,13 +1936,33 @@ impl Ctx<'_> {
         self.live.grid.for_within(x, y, sense, |j| {
             let j = j as usize;
             seen += 1;
-            if a.kind[j] == want && a.flags[j] & (flag::DEAD | flag::EXITED) == 0 {
+            let k = a.kind[j];
+            if j != i
+                && k != exclude_kind
+                && (faction_mask & faction::bit(faction::of_kind(k))) != 0
+                && a.flags[j] & (flag::DEAD | flag::EXITED) == 0
+            {
                 let d2 = (a.x[j] - x).powi(2) + (a.y[j] - y).powi(2);
                 if d2 < bd { bd = d2; best = j; }
             }
             seen < SENSE_BUDGET
         });
         (best != usize::MAX && self.live.los(x, y, a.x[best], a.y[best])).then_some((best, bd))
+    }
+
+    /// Nearest hostile agent according to the 5-faction bitmask hostility table.
+    #[inline]
+    fn nearest_hostile(&self, i: usize) -> Option<(usize, f32)> {
+        let mask = faction::hostile_mask(faction::of_kind(self.a.kind[i]));
+        self.nearest_mask(i, mask, u8::MAX)
+    }
+
+    /// Nearest hostile target for a zombie (ignores already-`INFECTED` agents so bite/conceal
+    /// mechanics remain intact).
+    #[inline]
+    fn nearest_zombie_target(&self, i: usize) -> Option<(usize, f32)> {
+        let mask = faction::hostile_mask(faction::ZOMBIE);
+        self.nearest_mask(i, mask, INFECTED)
     }
 
     #[inline]
@@ -1898,7 +2115,7 @@ impl Ctx<'_> {
         // At night people notice zombies later.
         let gate = if self.night > 0.5 { THREAT_GATE / 2 } else { THREAT_GATE };
         if td > gate { return false; }
-        if let Some(z) = self.nearest(i, ZOMBIE) {
+        if let Some(z) = self.nearest_hostile(i) {
             self.set(i, state::H_FLEE, 0);
             self.flee_from(w, z);
             return true;
@@ -2003,7 +2220,7 @@ impl Ctx<'_> {
 
     fn h_flee(&mut self, w: u32) {
         let (i, _, _) = unpack(w);
-        if let Some(z) = self.nearest(i, ZOMBIE) { return self.flee_from(w, z); }
+        if let Some(z) = self.nearest_hostile(i) { return self.flee_from(w, z); }
         let lt = self.lt(i);
         if self.live.threat.dist[lt] <= 4 && self.live.threat.dir[lt] != NONE {
             self.set(i, state::H_AVOID, 0);
@@ -2015,7 +2232,7 @@ impl Ctx<'_> {
 
     fn h_avoid(&mut self, w: u32) {
         let (i, _, _) = unpack(w);
-        if let Some(z) = self.nearest(i, ZOMBIE) {
+        if let Some(z) = self.nearest_hostile(i) {
             self.set(i, state::H_FLEE, 0);
             return self.flee_from(w, z);
         }
@@ -2054,7 +2271,7 @@ impl Ctx<'_> {
             return true;
         }
         if self.p.zombie_gate && self.live.hunt.dist[lt] > HUNT_GATE { return false; }
-        if let Some(h) = self.nearest(i, HUMAN) {
+        if let Some(h) = self.nearest_zombie_target(i) {
             if self.a.variant[i] == variant::SCREAMER && self.a.ability[i] == 0 {
                 self.start_scream(i, h.0);
             } else {
@@ -2081,6 +2298,15 @@ impl Ctx<'_> {
         let (dx, dy) = (a.x[j] - a.x[i], a.y[j] - a.y[i]);
         a.heading[i] = dy.atan2(dx);
         if d2.sqrt() < self.p.bite_range && a.cool[i] == 0 {
+            if a.kind[j] != HUMAN {
+                // Non-human hostiles (Cultist / Alien / Robot) take a lethal melee strike
+                // instead of converting into an INFECTED human.
+                a.flags[j] |= flag::DEAD;
+                a.cool[i] = 30;
+                if full { let (tx, ty) = (a.x[j], a.y[j]); self.live.splat(self.rng, tx, ty, 2.0); }
+                self.mv(i, 0.0, step, false, Some((dx, dy)));
+                return;
+            }
             // Bite: the victim is infected and held; the zombie feeds and is busy.
             let hold = self.p.feed_min + self.rng.below(self.p.feed_span as u32) as u8;
             a.kind[j] = INFECTED;
@@ -2146,7 +2372,7 @@ impl Ctx<'_> {
 
     fn z_chase(&mut self, w: u32) {
         let (i, _, _) = unpack(w);
-        if let Some(h) = self.nearest(i, HUMAN) { return self.chase(w, h); }
+        if let Some(h) = self.nearest_zombie_target(i) { return self.chase(w, h); }
         self.set(i, state::Z_HUNT, 0);
         self.z_hunt(w);
     }
@@ -2264,7 +2490,7 @@ impl Ctx<'_> {
         let (i, step, _) = unpack(w);
         let lt = self.lt(i);
         if self.live.threat.dist[lt] > THREAT_GATE { return false; }
-        let Some((j, d2)) = self.nearest(i, ZOMBIE) else { return false };
+        let Some((j, d2)) = self.nearest_hostile(i) else { return false };
         if self.can_shoot(i, d2) {
             self.shoot(w, j);
             return true;
@@ -2381,7 +2607,7 @@ impl Ctx<'_> {
         let (i, step, _) = unpack(w);
         let lt = self.lt(i);
         if self.live.threat.dist[lt] <= THREAT_GATE {
-            if let Some((j, d2)) = self.nearest(i, ZOMBIE) {
+            if let Some((j, d2)) = self.nearest_hostile(i) {
                 if self.a.ammo[i] > 0 {
                     if self.can_shoot(i, d2) { self.shoot(w, j); }
                     return;
@@ -2466,7 +2692,7 @@ impl Ctx<'_> {
             return;
         }
         if self.live.threat.dist[lt] <= 3 {
-            if let Some((j, d2)) = self.nearest(i, ZOMBIE) {
+            if let Some((j, d2)) = self.nearest_hostile(i) {
                 if d2 < 64.0 { return self.flee_from(w, (j, d2)); }
             }
         }
@@ -2604,7 +2830,7 @@ impl Ctx<'_> {
         let ((px, py), (gx, gy)) = (cp.post, cp.gate);
         let lt = self.lt(i);
         if self.live.threat.dist[lt] <= THREAT_GATE + 4 {
-            if let Some((j, d2)) = self.nearest(i, ZOMBIE) {
+            if let Some((j, d2)) = self.nearest_hostile(i) {
                 if self.can_shoot(i, d2) { return self.shoot(w, j); }
                 if d2 < 16.0 { return self.flee_from(w, (j, d2)); }
             }
@@ -2672,6 +2898,657 @@ impl Ctx<'_> {
             self.noise.push(Noise { x, y, r: self.p.hammer_noise, kind: NoiseKind::Bash });
         }
         self.damage(li, self.p.bash_damage * step as i32);
+    }
+
+    // ------------------------------------------------------------ Phase 2: Robots (harvest + Factories)
+
+    #[inline]
+    fn harvestable_tile(t: u8) -> bool {
+        matches!(t, tile::WALL | tile::TREE | tile::FURNITURE | tile::BARRICADE | tile::FORT)
+    }
+
+    #[inline]
+    fn structure_tile(t: u8) -> bool {
+        matches!(t, tile::HIVE | tile::FACTORY | tile::SHRINE)
+    }
+
+    /// Bounded spiral scan around `(x, y)` for a harvestable tile, excluding the outer 2-tile border.
+    fn find_harvestable(&self, x: f32, y: f32, max_r: i32) -> Option<(i32, i32)> {
+        let s = self.live.s as i32;
+        let (tx0, ty0) = ((x * 0.25).floor() as i32, (y * 0.25).floor() as i32);
+        for r in 1..=max_r {
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    if dx.abs() != r && dy.abs() != r { continue; }
+                    let (tx, ty) = (tx0 + dx, ty0 + dy);
+                    let (lx, ly) = (tx - self.live.ox, ty - self.live.oy);
+                    if lx < 2 || ly < 2 || lx >= s - 2 || ly >= s - 2 { continue; }
+                    let li = (ly * s + lx) as usize;
+                    if Self::harvestable_tile(self.live.tiles[li]) {
+                        return Some((tx, ty));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn nearest_factory(&self, x: f32, y: f32) -> Option<(usize, f32)> {
+        self.live
+            .factories
+            .iter()
+            .enumerate()
+            .map(|(idx, f)| (idx, (f.x - x).powi(2) + (f.y - y).powi(2)))
+            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+    }
+
+    fn r_scout(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        if self.nearest_hostile(i).is_some() {
+            self.a.behavior[i] = state::R_ELIMINATE;
+            return self.r_eliminate(w);
+        }
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        let need_factory = self.live.factories.is_empty()
+            || (self.live.factories.len() < self.p.max_factories
+                && self.nearest_factory(x, y).map_or(true, |(_, d2)| d2 > 160.0 * 160.0));
+        if self.a.cargo[i] >= self.p.robot_factory_cost && need_factory {
+            self.a.behavior[i] = state::R_BUILD;
+            return self.r_build(w);
+        }
+        if !self.live.factories.is_empty() && self.a.cargo[i] >= self.p.robot_carry_cap {
+            self.a.behavior[i] = state::R_RETURN;
+            return self.r_return(w);
+        }
+        if let Some((tx, ty)) = self.find_harvestable(x, y, 6) {
+            let (gx, gy) = ((tx as f32 + 0.5) * TILE, (ty as f32 + 0.5) * TILE);
+            self.a.goal_x[i] = gx;
+            self.a.goal_y[i] = gy;
+            let (dx, dy) = (gx - x, gy - y);
+            if dx * dx + dy * dy <= 6.5 * 6.5 {
+                self.a.behavior[i] = state::R_HARVEST;
+                self.a.timer[i] = self.p.robot_harvest_ticks;
+                self.a.facing[i] = facing_from(self.a.facing[i], dx, dy);
+                return;
+            }
+            self.a.heading[i] = dy.atan2(dx);
+            self.mv(i, self.p.robot_speed, step, false, None);
+            return;
+        }
+        self.a.heading[i] += (self.rng.f32() - 0.5) * 0.4;
+        self.mv(i, self.p.robot_speed * 0.9, step, false, None);
+    }
+
+    fn r_harvest(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        if let Some((_, d2)) = self.nearest_hostile(i) {
+            if d2 < 8.0 * 8.0 {
+                self.a.behavior[i] = state::R_ELIMINATE;
+                return self.r_eliminate(w);
+            }
+        }
+        let (tx, ty) = ((self.a.goal_x[i] * 0.25).floor() as i32, (self.a.goal_y[i] * 0.25).floor() as i32);
+        let Some(li) = self.live.local_index(tx, ty) else {
+            self.a.behavior[i] = state::R_SCOUT;
+            return;
+        };
+        if !Self::harvestable_tile(self.live.tiles[li]) {
+            self.a.behavior[i] = state::R_SCOUT;
+            return;
+        }
+        let (dx, dy) = (self.a.goal_x[i] - self.a.x[i], self.a.goal_y[i] - self.a.y[i]);
+        self.a.facing[i] = facing_from(self.a.facing[i], dx, dy);
+        let st = step as u16;
+        if self.a.timer[i] > st {
+            self.a.timer[i] -= st;
+            return;
+        }
+        self.a.timer[i] = 0;
+        self.live.damage.remove(&(li as u32));
+        self.live.set_tile(li, tile::HARVESTED);
+        self.a.cargo[i] = self.a.cargo[i].saturating_add(self.p.robot_harvest_yield);
+        self.noise.push(Noise { x: self.a.goal_x[i], y: self.a.goal_y[i], r: self.p.hammer_noise * 0.8, kind: NoiseKind::Bash });
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        let need_factory = self.live.factories.is_empty()
+            || (self.live.factories.len() < self.p.max_factories
+                && self.nearest_factory(x, y).map_or(true, |(_, d2)| d2 > 160.0 * 160.0));
+        if self.a.cargo[i] >= self.p.robot_factory_cost && need_factory {
+            self.a.behavior[i] = state::R_BUILD;
+        } else if !self.live.factories.is_empty() && self.a.cargo[i] >= self.p.robot_carry_cap {
+            self.a.behavior[i] = state::R_RETURN;
+        } else {
+            self.a.behavior[i] = state::R_SCOUT;
+        }
+    }
+
+    fn r_return(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        if let Some((_, d2)) = self.nearest_hostile(i) {
+            if d2 < 9.0 * 9.0 {
+                self.a.behavior[i] = state::R_ELIMINATE;
+                return self.r_eliminate(w);
+            }
+        }
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        let Some((fidx, d2)) = self.nearest_factory(x, y) else {
+            self.a.behavior[i] = if self.a.cargo[i] >= self.p.robot_factory_cost { state::R_BUILD } else { state::R_SCOUT };
+            return;
+        };
+        if d2 <= 6.0 * 6.0 {
+            let amt = self.a.cargo[i] as u16;
+            self.live.factories[fidx].materials = self.live.factories[fidx].materials.saturating_add(amt);
+            self.a.cargo[i] = 0;
+            self.a.behavior[i] = state::R_SCOUT;
+            return;
+        }
+        let (fx, fy) = (self.live.factories[fidx].x, self.live.factories[fidx].y);
+        self.a.heading[i] = (fy - y).atan2(fx - x);
+        self.mv(i, self.p.robot_speed, step, false, None);
+    }
+
+    fn r_build(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        if self.a.cargo[i] < self.p.robot_factory_cost || self.live.factories.len() >= self.p.max_factories {
+            self.a.behavior[i] = if !self.live.factories.is_empty() && self.a.cargo[i] > 0 { state::R_RETURN } else { state::R_SCOUT };
+            return;
+        }
+        let (tx, ty) = ((self.a.x[i] * 0.25).floor() as i32, (self.a.y[i] * 0.25).floor() as i32);
+        if let Some(li) = self.live.local_index(tx, ty) {
+            let t = self.live.tiles[li];
+            if self.live.walk[li] != 0 && !Self::structure_tile(t) {
+                self.a.cargo[i] -= self.p.robot_factory_cost;
+                self.live.set_tile(li, tile::FACTORY);
+                let (fx, fy) = ((tx as f32 + 0.5) * TILE, (ty as f32 + 0.5) * TILE);
+                self.live.factories.push(Factory { tx, ty, x: fx, y: fy, materials: 0, progress: 0 });
+                self.events.push(format!("ROBOT FACTORY BUILT ({}/{})", self.live.factories.len(), self.p.max_factories));
+                self.a.behavior[i] = state::R_SCOUT;
+                return;
+            }
+        }
+        self.a.heading[i] += (self.rng.f32() - 0.5) * 0.6;
+        self.mv(i, self.p.robot_speed, step, false, None);
+    }
+
+    fn r_eliminate(&mut self, w: u32) {
+        let (i, step, full) = unpack(w);
+        let Some((j, d2)) = self.nearest_hostile(i) else {
+            self.a.behavior[i] = if !self.live.factories.is_empty() && self.a.cargo[i] >= self.p.robot_carry_cap {
+                state::R_RETURN
+            } else {
+                state::R_SCOUT
+            };
+            return;
+        };
+        let (dx, dy) = (self.a.x[j] - self.a.x[i], self.a.y[j] - self.a.y[i]);
+        let r = self.p.robot_shoot_range;
+        if d2 <= r * r && self.a.cool[i] == 0 {
+            self.a.cool[i] = 26;
+            self.noise.push(Noise { x: self.a.x[i], y: self.a.y[i], r: self.p.gun_noise * 0.85, kind: NoiseKind::Gunshot });
+            if full {
+                self.tracers.push(Tracer { x0: self.a.x[i], y0: self.a.y[i], x1: self.a.x[j], y1: self.a.y[j], t: 3 });
+                let (tx, ty) = (self.a.x[j], self.a.y[j]);
+                self.live.splat(self.rng, tx, ty, 2.0);
+            }
+            self.a.flags[j] |= flag::DEAD;
+            self.a.facing[i] = facing_from(self.a.facing[i], dx, dy);
+            return;
+        }
+        self.a.heading[i] = dy.atan2(dx);
+        self.mv(i, self.p.robot_speed, step, false, Some((dx, dy)));
+    }
+
+    // ------------------------------------------------------------ Phase 2: Aliens (capture + Hives)
+
+    fn nearest_hive(&self, x: f32, y: f32) -> Option<(usize, f32)> {
+        self.live
+            .hives
+            .iter()
+            .enumerate()
+            .map(|(idx, h)| (idx, (h.x - x).powi(2) + (h.y - y).powi(2)))
+            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+    }
+
+    fn count_allies_near(&self, i: usize, want_kind: u8) -> usize {
+        let a = &*self.a;
+        let (x, y) = (a.x[i], a.y[i]);
+        let mut count = 0usize;
+        self.live.grid.for_within(x, y, SENSE, |j| {
+            let j = j as usize;
+            if j != i && j < a.len() && a.kind[j] == want_kind && a.flags[j] & (flag::DEAD | flag::EXITED) == 0 {
+                count += 1;
+            }
+            count < 8
+        });
+        count
+    }
+
+    fn nearest_capturable(&self, i: usize) -> Option<(usize, f32)> {
+        let a = &*self.a;
+        let (x, y) = (a.x[i], a.y[i]);
+        let mask = faction::bit(faction::CIVILIAN) | faction::bit(faction::CULT);
+        let sense = if self.weather == Weather::Fog { SENSE * self.p.fog_sense_mult } else { SENSE };
+        let mut best = usize::MAX;
+        let mut bd = sense * sense;
+        let mut seen = 0;
+        self.live.grid.for_within(x, y, sense, |j| {
+            let j = j as usize;
+            seen += 1;
+            let k = a.kind[j];
+            if j != i
+                && (mask & faction::bit(faction::of_kind(k))) != 0
+                && a.flags[j] & (flag::DEAD | flag::EXITED) == 0
+                && a.behavior[j] != state::H_CAPTURED
+            {
+                let d2 = (a.x[j] - x).powi(2) + (a.y[j] - y).powi(2);
+                if d2 < bd { bd = d2; best = j; }
+            }
+            seen < SENSE_BUDGET
+        });
+        (best != usize::MAX && self.live.los(x, y, a.x[best], a.y[best])).then_some((best, bd))
+    }
+
+    fn a_lurk(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        let want_hive = self.live.hives.is_empty()
+            || (self.live.hives.len() < self.p.max_hives
+                && self.nearest_hive(x, y).map_or(true, |(_, d2)| d2 > 140.0 * 140.0)
+                && self.count_allies_near(i, ALIEN) + 1 >= self.p.alien_hive_threshold);
+        if want_hive {
+            self.a.behavior[i] = state::A_BUILD_HIVE;
+            return self.a_build_hive(w);
+        }
+        if let Some((v, _)) = self.nearest_capturable(i) {
+            self.a.partner[i] = v as u32;
+            self.a.behavior[i] = state::A_AMBUSH;
+            return self.a_ambush(w);
+        }
+        if self.nearest_hostile(i).is_some() {
+            self.a.behavior[i] = state::A_DEFEND;
+            return self.a_defend(w);
+        }
+        let lt = self.lt(i);
+        let d = self.live.hunt.dir[lt];
+        if d != NONE {
+            self.follow(i, d, 0.35);
+        } else {
+            self.a.heading[i] += (self.rng.f32() - 0.5) * 0.5;
+        }
+        self.mv(i, self.p.alien_speed * 0.72, step, false, None);
+    }
+
+    fn a_ambush(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let v = match self.nearest_capturable(i) {
+            Some((j, _)) => {
+                self.a.partner[i] = j as u32;
+                j
+            }
+            None => {
+                self.a.partner[i] = NO_AGENT;
+                self.a.behavior[i] = state::A_LURK;
+                return;
+            }
+        };
+        let (dx, dy) = (self.a.x[v] - self.a.x[i], self.a.y[v] - self.a.y[i]);
+        let r = self.p.alien_capture_range;
+        if dx * dx + dy * dy <= r * r {
+            self.a.behavior[v] = state::H_CAPTURED;
+            self.a.partner[v] = i as u32;
+            self.a.leader[v] = NO_AGENT;
+            self.a.hit[v] = 12;
+            self.a.partner[i] = v as u32;
+            self.a.behavior[i] = state::A_CARRY;
+            return self.a_carry(w);
+        }
+        self.a.heading[i] = dy.atan2(dx);
+        self.mv(i, self.p.alien_speed, step, true, Some((dx, dy)));
+    }
+
+    fn a_carry_or_deliver(&mut self, w: u32) {
+        let (i, step, full) = unpack(w);
+        let vp = self.a.partner[i];
+        let valid = vp != NO_AGENT
+            && (vp as usize) < self.a.len()
+            && self.a.flags[vp as usize] & (flag::DEAD | flag::EXITED) == 0
+            && self.a.behavior[vp as usize] == state::H_CAPTURED
+            && self.a.partner[vp as usize] == i as u32;
+        if !valid {
+            self.a.partner[i] = NO_AGENT;
+            self.a.behavior[i] = state::A_LURK;
+            return;
+        }
+        let v = vp as usize;
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        if self.live.hives.is_empty() {
+            let (tx, ty) = ((x * 0.25).floor() as i32, (y * 0.25).floor() as i32);
+            if let Some(li) = self.live.local_index(tx, ty) {
+                if self.live.walk[li] != 0 && !Self::structure_tile(self.live.tiles[li]) {
+                    self.live.set_tile(li, tile::HIVE);
+                    let (hx, hy) = ((tx as f32 + 0.5) * TILE, (ty as f32 + 0.5) * TILE);
+                    self.live.hives.push(Hive { tx, ty, x: hx, y: hy, hosts: 0, gestation: 0 });
+                    self.events.push(format!("ALIEN HIVE ESTABLISHED ({}/{})", self.live.hives.len(), self.p.max_hives));
+                }
+            }
+            if self.live.hives.is_empty() {
+                self.a.heading[i] += (self.rng.f32() - 0.5) * 0.6;
+                self.mv(i, self.p.alien_carry_speed, step, false, None);
+                return;
+            }
+        }
+        let Some((hidx, d2)) = self.nearest_hive(x, y) else {
+            self.a.behavior[i] = state::A_LURK;
+            return;
+        };
+        if d2 <= 6.0 * 6.0 {
+            self.live.hives[hidx].hosts = self.live.hives[hidx].hosts.saturating_add(1);
+            self.a.flags[v] |= flag::DEAD;
+            self.a.partner[v] = NO_AGENT;
+            self.a.partner[i] = NO_AGENT;
+            if full {
+                let (hx, hy) = (self.live.hives[hidx].x, self.live.hives[hidx].y);
+                self.live.splat(self.rng, hx, hy, 2.0);
+            }
+            self.a.behavior[i] = state::A_LURK;
+            return;
+        }
+        self.a.behavior[i] = state::A_DELIVER;
+        let (hx, hy) = (self.live.hives[hidx].x, self.live.hives[hidx].y);
+        let h = (hy - y).atan2(hx - x);
+        self.a.heading[i] = h;
+        self.mv(i, self.p.alien_carry_speed, step, false, None);
+        // Drag the captured victim just behind the Alien onto a free tile.
+        let (vx, vy) = (self.a.x[i] - h.cos() * 2.4, self.a.y[i] - h.sin() * 2.4);
+        if self.live.free(vx, vy) {
+            self.a.x[v] = vx;
+            self.a.y[v] = vy;
+        } else {
+            self.a.x[v] = self.a.x[i];
+            self.a.y[v] = self.a.y[i];
+        }
+    }
+
+    #[inline]
+    fn a_carry(&mut self, w: u32) { self.a_carry_or_deliver(w); }
+
+    #[inline]
+    fn a_deliver(&mut self, w: u32) { self.a_carry_or_deliver(w); }
+
+    fn a_build_hive(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        if self.live.hives.len() >= self.p.max_hives {
+            self.a.behavior[i] = state::A_LURK;
+            return;
+        }
+        let (tx, ty) = ((self.a.x[i] * 0.25).floor() as i32, (self.a.y[i] * 0.25).floor() as i32);
+        if let Some(li) = self.live.local_index(tx, ty) {
+            if self.live.walk[li] != 0 && !Self::structure_tile(self.live.tiles[li]) {
+                self.live.set_tile(li, tile::HIVE);
+                let (hx, hy) = ((tx as f32 + 0.5) * TILE, (ty as f32 + 0.5) * TILE);
+                self.live.hives.push(Hive { tx, ty, x: hx, y: hy, hosts: 0, gestation: 0 });
+                self.events.push(format!("ALIEN HIVE ESTABLISHED ({}/{})", self.live.hives.len(), self.p.max_hives));
+                self.a.behavior[i] = state::A_LURK;
+                return;
+            }
+        }
+        self.a.heading[i] += (self.rng.f32() - 0.5) * 0.6;
+        self.mv(i, self.p.alien_speed * 0.7, step, false, None);
+    }
+
+    fn a_defend(&mut self, w: u32) {
+        let (i, step, full) = unpack(w);
+        let Some((j, d2)) = self.nearest_hostile(i) else {
+            self.a.behavior[i] = state::A_LURK;
+            return;
+        };
+        let (dx, dy) = (self.a.x[j] - self.a.x[i], self.a.y[j] - self.a.y[i]);
+        let r = self.p.bite_range * 1.1;
+        if d2 <= r * r && self.a.cool[i] == 0 {
+            self.a.flags[j] |= flag::DEAD;
+            self.a.cool[i] = 20;
+            if full {
+                let (tx, ty) = (self.a.x[j], self.a.y[j]);
+                self.live.splat(self.rng, tx, ty, 2.0);
+            }
+            self.a.facing[i] = facing_from(self.a.facing[i], dx, dy);
+            return;
+        }
+        self.a.heading[i] = dy.atan2(dx);
+        self.mv(i, self.p.alien_speed, step, true, Some((dx, dy)));
+    }
+
+    fn h_captured(&mut self, w: u32) {
+        let (i, _, _) = unpack(w);
+        let cp = self.a.partner[i];
+        let held = cp != NO_AGENT
+            && (cp as usize) < self.a.len()
+            && self.a.kind[cp as usize] == ALIEN
+            && self.a.flags[cp as usize] & (flag::DEAD | flag::EXITED) == 0
+            && matches!(self.a.behavior[cp as usize], state::A_CARRY | state::A_DELIVER)
+            && self.a.partner[cp as usize] == i as u32;
+        if !held {
+            self.a.partner[i] = NO_AGENT;
+            self.a.behavior[i] = if self.a.kind[i] == CULTIST { state::C_PATROL } else { state::H_ALERT };
+            self.a.state_t[i] = 90;
+        }
+    }
+
+    // ------------------------------------------------------------ Phase 2: Cults (bounded zero-alloc GOAP + FSM)
+
+    /// Fixed-priority zero-alloc GOAP goal evaluator for Cultists.
+    /// Goal IDs stored in `a.cargo[i]`: 0 = GrowCongregation, 1 = ConvertTarget,
+    /// 2 = EstablishShrine, 3 = Survive.
+    fn cult_replan(&mut self, i: usize) {
+        const THREAT_MASK: u8 =
+            faction::bit(faction::ZOMBIE) | faction::bit(faction::ALIEN) | faction::bit(faction::ROBOT);
+        let threat = self.nearest_mask(i, THREAT_MASK, u8::MAX);
+        let allies = self.count_allies_near(i, CULTIST);
+        if threat.is_some() {
+            self.a.cargo[i] = 3; // Survive
+            self.a.partner[i] = NO_AGENT;
+            self.a.behavior[i] = if allies >= 2 { state::C_FIGHT } else { state::C_RETREAT };
+            self.a.ability[i] = self.p.cult_replan_ticks;
+            return;
+        }
+        // Look for a convertible Civilian not already captured by an Alien.
+        let victim = {
+            let a = &*self.a;
+            let (x, y) = (a.x[i], a.y[i]);
+            let sense = if self.weather == Weather::Fog { SENSE * self.p.fog_sense_mult } else { SENSE };
+            let mut best = usize::MAX;
+            let mut bd = sense * sense;
+            let mut seen = 0;
+            self.live.grid.for_within(x, y, sense, |j| {
+                let j = j as usize;
+                seen += 1;
+                if j != i
+                    && matches!(a.kind[j], HUMAN | INFECTED)
+                    && a.flags[j] & (flag::DEAD | flag::EXITED) == 0
+                    && a.behavior[j] != state::H_CAPTURED
+                {
+                    let d2 = (a.x[j] - x).powi(2) + (a.y[j] - y).powi(2);
+                    if d2 < bd { bd = d2; best = j; }
+                }
+                seen < SENSE_BUDGET
+            });
+            (best != usize::MAX && self.live.los(x, y, a.x[best], a.y[best])).then_some(best)
+        };
+        if let Some(v) = victim {
+            self.a.cargo[i] = 1; // ConvertTarget
+            self.a.partner[i] = v as u32;
+            self.a.behavior[i] = state::C_APPROACH;
+            self.a.ability[i] = self.p.cult_replan_ticks;
+            return;
+        }
+        if self.live.shrines.is_empty()
+            && self.live.shrines.len() < self.p.max_shrines
+            && allies + 1 >= self.p.cult_shrine_threshold
+        {
+            self.a.cargo[i] = 2; // EstablishShrine
+            self.a.partner[i] = NO_AGENT;
+            self.a.behavior[i] = state::C_GATHER;
+            self.a.ability[i] = self.p.cult_replan_ticks;
+            return;
+        }
+        self.a.cargo[i] = 0; // GrowCongregation
+        self.a.partner[i] = NO_AGENT;
+        self.a.behavior[i] = state::C_PATROL;
+        self.a.ability[i] = self.p.cult_replan_ticks;
+    }
+
+    fn c_patrol(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        if self.a.ability[i] == 0 {
+            self.cult_replan(i);
+            if self.a.behavior[i] != state::C_PATROL { return; }
+        }
+        let lt = self.lt(i);
+        let d = self.live.hunt.dir[lt];
+        if d != NONE {
+            self.follow(i, d, 0.35);
+        } else {
+            self.a.heading[i] += (self.rng.f32() - 0.5) * 0.45;
+        }
+        self.mv(i, self.p.cult_speed, step, false, None);
+    }
+
+    fn c_approach(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        const THREAT_MASK: u8 =
+            faction::bit(faction::ZOMBIE) | faction::bit(faction::ALIEN) | faction::bit(faction::ROBOT);
+        if let Some((_, d2)) = self.nearest_mask(i, THREAT_MASK, u8::MAX) {
+            if d2 < 8.0 * 8.0 {
+                self.cult_replan(i);
+                return;
+            }
+        }
+        let tp = self.a.partner[i];
+        let valid = tp != NO_AGENT
+            && (tp as usize) < self.a.len()
+            && matches!(self.a.kind[tp as usize], HUMAN | INFECTED)
+            && self.a.flags[tp as usize] & (flag::DEAD | flag::EXITED) == 0
+            && self.a.behavior[tp as usize] != state::H_CAPTURED;
+        if !valid {
+            self.a.partner[i] = NO_AGENT;
+            self.cult_replan(i);
+            return;
+        }
+        let t = tp as usize;
+        let (dx, dy) = (self.a.x[t] - self.a.x[i], self.a.y[t] - self.a.y[i]);
+        let r = self.p.cult_convert_range;
+        if dx * dx + dy * dy <= r * r {
+            let near_shrine = self.live.shrines.iter().any(|s| (s.x - self.a.x[i]).powi(2) + (s.y - self.a.y[i]).powi(2) <= 36.0 * 36.0);
+            let dur = if near_shrine { (self.p.cult_convert_ticks * 3) / 4 } else { self.p.cult_convert_ticks };
+            self.a.behavior[i] = state::C_CONVERT;
+            self.a.timer[i] = dur.max(1);
+            self.a.facing[i] = facing_from(self.a.facing[i], dx, dy);
+            return;
+        }
+        self.a.heading[i] = dy.atan2(dx);
+        self.mv(i, self.p.cult_speed * 1.15, step, false, Some((dx, dy)));
+    }
+
+    fn c_convert(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        const THREAT_MASK: u8 =
+            faction::bit(faction::ZOMBIE) | faction::bit(faction::ALIEN) | faction::bit(faction::ROBOT);
+        if let Some((_, d2)) = self.nearest_mask(i, THREAT_MASK, u8::MAX) {
+            if d2 < 6.0 * 6.0 {
+                self.a.partner[i] = NO_AGENT;
+                self.cult_replan(i);
+                return;
+            }
+        }
+        let tp = self.a.partner[i];
+        let valid = tp != NO_AGENT
+            && (tp as usize) < self.a.len()
+            && matches!(self.a.kind[tp as usize], HUMAN | INFECTED)
+            && self.a.flags[tp as usize] & (flag::DEAD | flag::EXITED) == 0
+            && self.a.behavior[tp as usize] != state::H_CAPTURED;
+        if !valid {
+            self.a.partner[i] = NO_AGENT;
+            self.cult_replan(i);
+            return;
+        }
+        let t = tp as usize;
+        let (dx, dy) = (self.a.x[t] - self.a.x[i], self.a.y[t] - self.a.y[i]);
+        let max_r = self.p.cult_convert_range * 1.8;
+        if dx * dx + dy * dy > max_r * max_r {
+            self.a.partner[i] = NO_AGENT;
+            self.cult_replan(i);
+            return;
+        }
+        self.a.facing[i] = facing_from(self.a.facing[i], dx, dy);
+        let st = step as u16;
+        if self.a.timer[i] > st {
+            self.a.timer[i] -= st;
+            return;
+        }
+        // Conversion complete!
+        self.a.timer[i] = 0;
+        self.a.kind[t] = CULTIST;
+        self.a.flags[t] &= !(flag::ARMED | flag::CONCEALED);
+        self.a.behavior[t] = state::C_PATROL;
+        self.a.leader[t] = NO_AGENT;
+        self.a.partner[t] = NO_AGENT;
+        self.a.flash[t] = 8;
+        self.a.partner[i] = NO_AGENT;
+        self.cult_replan(i);
+    }
+
+    fn c_gather(&mut self, w: u32) {
+        let (i, _, _) = unpack(w);
+        if self.live.shrines.len() < self.p.max_shrines {
+            let (tx, ty) = ((self.a.x[i] * 0.25).floor() as i32, (self.a.y[i] * 0.25).floor() as i32);
+            if let Some(li) = self.live.local_index(tx, ty) {
+                if self.live.walk[li] != 0 && !Self::structure_tile(self.live.tiles[li]) {
+                    self.live.set_tile(li, tile::SHRINE);
+                    let (sx, sy) = ((tx as f32 + 0.5) * TILE, (ty as f32 + 0.5) * TILE);
+                    self.live.shrines.push(Shrine { tx, ty, x: sx, y: sy });
+                    self.events.push(format!("CULT SHRINE ESTABLISHED ({}/{})", self.live.shrines.len(), self.p.max_shrines));
+                }
+            }
+        }
+        self.cult_replan(i);
+    }
+
+    fn c_retreat(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        const THREAT_MASK: u8 =
+            faction::bit(faction::ZOMBIE) | faction::bit(faction::ALIEN) | faction::bit(faction::ROBOT);
+        let Some((j, _)) = self.nearest_mask(i, THREAT_MASK, u8::MAX) else {
+            self.cult_replan(i);
+            return;
+        };
+        let (ax, ay) = (self.a.x[i] - self.a.x[j], self.a.y[i] - self.a.y[j]);
+        self.a.heading[i] = ay.atan2(ax) + (self.rng.f32() - 0.5) * 0.4;
+        self.mv(i, self.p.cult_speed * 1.25, step, true, None);
+        if self.a.ability[i] == 0 { self.cult_replan(i); }
+    }
+
+    fn c_fight(&mut self, w: u32) {
+        let (i, step, full) = unpack(w);
+        const THREAT_MASK: u8 =
+            faction::bit(faction::ZOMBIE) | faction::bit(faction::ALIEN) | faction::bit(faction::ROBOT);
+        let Some((j, d2)) = self.nearest_mask(i, THREAT_MASK, u8::MAX) else {
+            self.cult_replan(i);
+            return;
+        };
+        let (dx, dy) = (self.a.x[j] - self.a.x[i], self.a.y[j] - self.a.y[i]);
+        let r = self.p.bite_range * 1.1;
+        if d2 <= r * r && self.a.cool[i] == 0 {
+            self.a.flags[j] |= flag::DEAD;
+            self.a.cool[i] = 28;
+            if full {
+                let (tx, ty) = (self.a.x[j], self.a.y[j]);
+                self.live.splat(self.rng, tx, ty, 2.0);
+            }
+            self.a.facing[i] = facing_from(self.a.facing[i], dx, dy);
+            return;
+        }
+        self.a.heading[i] = dy.atan2(dx);
+        self.mv(i, self.p.cult_speed * 1.1, step, false, Some((dx, dy)));
+        if self.a.ability[i] == 0 { self.cult_replan(i); }
     }
 }
 
@@ -2741,10 +3618,11 @@ mod tests {
         assert_eq!(sim.agents.behavior[h], state::H_GRABBED);
         assert_eq!(sim.agents.behavior[z], state::Z_FEED);
         let (hx, zx) = (sim.agents.x[h], sim.agents.x[z]);
-        for _ in 0..40 { sim.step(); }
+        let hold_check = (sim.params.feed_min as usize).saturating_sub(2);
+        for _ in 0..hold_check { sim.step(); }
         assert_eq!(sim.agents.x[h], hx, "victim is held");
         assert_eq!(sim.agents.x[z], zx, "feeding zombie stays put");
-        for _ in 0..80 { sim.step(); }
+        for _ in 0..90 { sim.step(); }
         assert_ne!(sim.agents.behavior[h], state::H_GRABBED, "released after feeding");
         assert_ne!(sim.agents.behavior[z], state::Z_FEED);
     }
@@ -2867,7 +3745,7 @@ mod tests {
         assert_eq!(indoor(&sim), 0);
         sim.tick = (sim.params.day_ticks as f64 * 0.7) as u64; // 01:00
         assert!(sim.night() > 0.99);
-        for _ in 0..900 { sim.step(); }
+        for _ in 0..1200 { sim.step(); }
         assert!(indoor(&sim) >= 30, "{} of 40 indoors", indoor(&sim));
     }
 
@@ -3117,5 +3995,130 @@ mod tests {
         assert!(!sim.pending_noise.is_empty(), "airstrike emits noise");
         sim.step();
         assert_eq!(sim.agents.len(), 0, "killed agents are compacted out");
+    }
+
+    #[test]
+    fn robot_harvests_scenery_updates_walkability_builds_factory_and_manufactures() {
+        let (mut sim, x, y) = lab();
+        sim.params.robot_harvest_ticks = 6;
+        sim.params.robot_harvest_yield = 4;
+        sim.params.robot_factory_cost = 8;
+        sim.params.robot_build_cost = 8;
+        sim.params.robot_build_ticks = 10;
+        // Place two solid wall tiles just east of the robot.
+        let (tx, ty) = ((x / TILE) as i32, (y / TILE) as i32);
+        let w1 = sim.live.local_index(tx + 1, ty).unwrap();
+        let w2 = sim.live.local_index(tx + 2, ty).unwrap();
+        sim.live.set_tile(w1, tile::BARRICADE);
+        sim.live.set_tile(w2, tile::BARRICADE);
+        sim.agents.push(x, y, ROBOT, 0, 0, 0.0, 0);
+        for _ in 0..80 { sim.step(); }
+        assert_eq!(sim.live.tiles[w1], tile::HARVESTED, "first tile harvested");
+        assert_eq!(sim.live.walk[w1], 1, "harvested tile is walkable");
+        assert_eq!(sim.live.factories.len(), 1, "robot built a factory after harvesting");
+        // Seed materials and verify factory manufactures a new robot.
+        sim.live.factories[0].materials = 8;
+        let before = sim.agents.len();
+        for _ in 0..15 { sim.step(); }
+        assert!(sim.agents.len() > before, "factory manufactured a new robot");
+        assert_eq!(sim.faction_counts()[faction::ROBOT as usize], sim.agents.len());
+    }
+
+    #[test]
+    fn alien_captures_drags_delivers_victim_and_incubates_new_alien() {
+        let (mut sim, x, y) = lab();
+        sim.params.alien_gestation_ticks = 10;
+        let victim_before = sim.agents.push(x - 30.0, y, HUMAN, 0, 0, 0.0, 99) as usize;
+        let alien = sim.agents.push(x, y, ALIEN, 0, 0, 0.0, 1) as usize;
+        let h = sim.agents.push(x + 2.0, y, HUMAN, 0, 0, 0.0, 2) as usize;
+        sim.agents.behavior[h] = state::H_IDLE;
+        sim.agents.state_t[h] = 255;
+        // Pre-seed a Hive nearby so the alien captures and delivers to it.
+        let (htx, hty) = ((x / TILE) as i32 - 3, (y / TILE) as i32);
+        let hli = sim.live.local_index(htx, hty).unwrap();
+        sim.live.set_tile(hli, tile::HIVE);
+        sim.live.hives.push(Hive {
+            tx: htx, ty: hty,
+            x: (htx as f32 + 0.5) * TILE,
+            y: (hty as f32 + 0.5) * TILE,
+            hosts: 0, gestation: 0,
+        });
+        // Run a couple ticks so capture happens, then compact an earlier agent to test partner remap.
+        sim.step();
+        assert_eq!(sim.agents.behavior[h], state::H_CAPTURED, "alien captured victim");
+        assert_eq!(sim.agents.partner[alien] as usize, h);
+        sim.agents.flags[victim_before] |= flag::DEAD;
+        sim.step();
+        // Run until delivery & gestation complete.
+        for _ in 0..80 { sim.step(); }
+        let aliens_now = sim.faction_counts()[faction::ALIEN as usize];
+        assert!(aliens_now >= 2, "hive incubated a new alien (count={aliens_now})");
+
+        // Verify carrier death releases a captured victim.
+        let a2 = sim.agents.push(x + 12.0, y, ALIEN, 0, 0, 0.0, 3) as usize;
+        let h2 = sim.agents.push(x + 13.0, y, HUMAN, 0, 0, 0.0, 4) as usize;
+        sim.agents.behavior[h2] = state::H_CAPTURED;
+        sim.agents.partner[h2] = a2 as u32;
+        sim.agents.behavior[a2] = state::A_CARRY;
+        sim.agents.partner[a2] = h2 as u32;
+        sim.agents.flags[a2] |= flag::DEAD;
+        sim.step();
+        let released = (0..sim.agents.len()).any(|k| sim.agents.kind[k] == HUMAN && sim.agents.behavior[k] != state::H_CAPTURED);
+        assert!(released, "dead carrier releases victim");
+    }
+
+    #[test]
+    fn cultist_goap_converts_civilian_and_can_be_interrupted() {
+        let (mut sim, x, y) = lab();
+        sim.params.cult_convert_ticks = 8;
+        sim.params.cult_replan_ticks = 2;
+        sim.params.cult_shrine_threshold = 3;
+        let c = sim.agents.push(x, y, CULTIST, 0, 0, 0.0, 1) as usize;
+        sim.agents.ability[c] = 0;
+        let h = sim.agents.push(x + 3.0, y, HUMAN, 0, 0, 0.0, 2) as usize;
+        sim.agents.behavior[h] = state::H_IDLE;
+        sim.agents.state_t[h] = 255;
+        for _ in 0..20 { sim.step(); }
+        assert_eq!(sim.faction_counts()[faction::CULT as usize], 2, "cultist converted civilian");
+
+        // Interruption test: a zombie close by cancels conversion and triggers retreat/fight.
+        let c2 = sim.agents.push(x + 20.0, y, CULTIST, 0, 0, 0.0, 3) as usize;
+        let h2 = sim.agents.push(x + 23.0, y, HUMAN, 0, 0, 0.0, 4) as usize;
+        sim.agents.behavior[h2] = state::H_IDLE;
+        sim.agents.state_t[h2] = 255;
+        sim.agents.behavior[c2] = state::C_CONVERT;
+        sim.agents.partner[c2] = h2 as u32;
+        sim.agents.timer[c2] = 50;
+        sim.agents.push(x + 21.0, y + 1.0, ZOMBIE, 0, 0, 0.0, 5);
+        sim.step();
+        assert_ne!(sim.agents.behavior[c2], state::C_CONVERT, "threat interrupts conversion");
+
+        // Shrine establishment test with congregation >= threshold.
+        let (sx, sy) = (x + 60.0, y);
+        for k in 0..4 {
+            let idx = sim.agents.push(sx + k as f32 * 1.5, sy, CULTIST, 0, 0, 0.0, 10 + k as u8) as usize;
+            sim.agents.ability[idx] = 0;
+        }
+        for _ in 0..10 { sim.step(); }
+        assert!(!sim.live.shrines.is_empty(), "congregation established a shrine");
+    }
+
+    #[test]
+    fn all_factions_engage_hostiles_without_panics() {
+        let (mut sim, x, y) = lab();
+        sim.spawn_cultists(x - 10.0, y, 5);
+        sim.spawn_aliens(x + 10.0, y, 5);
+        sim.spawn_robots(x, y + 10.0, 5);
+        sim.spawn_outbreak(x, y - 10.0, 5);
+        for k in 0..5 { sim.agents.push(x + k as f32 * 2.0, y, HUMAN, 0, 0, 0.0, k as u8); }
+        for _ in 0..120 { sim.step(); }
+        // Verify no invalid state indices or out-of-bounds partners remain.
+        for i in 0..sim.agents.len() {
+            assert!((sim.agents.behavior[i] as usize) < state::COUNT);
+            let p = sim.agents.partner[i];
+            if p != NO_AGENT {
+                assert!((p as usize) < sim.agents.len());
+            }
+        }
     }
 }

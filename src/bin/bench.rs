@@ -68,6 +68,12 @@ fn main() {
     let danger_overlay = args.iter().any(|a| a == "--danger-overlay");
 
     let (cx, cy) = sim.world.cities[0].center_units();
+    if args.iter().any(|a| a == "--factions") {
+        let sc = sim.spawn_cultists(cx - 24.0, cy - 16.0, 30);
+        let sa = sim.spawn_aliens(cx + 24.0, cy - 16.0, 20);
+        let sr = sim.spawn_robots(cx, cy + 24.0, 20);
+        println!("spawned factions: {sc} cultists, {sa} aliens, {sr} robots");
+    }
     let cam = Camera { cx, cy, zoom: 3.0 };
     sim.set_view(Some(cam.view_rect(FW, FH)));
 
@@ -154,6 +160,13 @@ fn main() {
     println!("per system (mean ms): grid {:.3}  fields {:.3}  danger {:.3}  agents {:.3}  separation {:.3}  slow {:.3}", sums[0] / n, sums[1] / n, sums[5] / n, sums[2] / n, sums[3] / n, sums[4] / n);
     let vc = sim.agents.variant_counts();
     println!("weather: {}  ·  variants (normal/screamer/brute/sprinter): {}/{}/{}/{}  ·  supply pickups: {}", sim.weather.name(), vc[0], vc[1], vc[2], vc[3], sim.supply_pickups);
+    let fc = sim.faction_counts();
+    if fc[2] + fc[3] + fc[4] + sim.live.shrines.len() + sim.live.hives.len() + sim.live.factories.len() > 0 {
+        println!(
+            "factions: civ {}  zombie {}  cult {} (shrines {})  alien {} (hives {})  robot {} (factories {})",
+            fc[0], fc[1], fc[2], sim.live.shrines.len(), fc[3], sim.live.hives.len(), fc[4], sim.live.factories.len()
+        );
+    }
     if let Some(p) = json_path {
         let cities = sim.city_totals();
         let cities_json: Vec<String> = sim.world.cities.iter().zip(&cities).map(|(ct, t)| {
