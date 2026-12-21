@@ -29,6 +29,11 @@ cargo test --release
 | P | 4-bit / 2-bit palette |
 | G | 4×4 / 3×3 sprites |
 | L | LOD on / off |
+| C | drop a supply crate at the cursor |
+| Z | spawn an outbreak (5 zombies) at the cursor |
+| X | airstrike at the cursor |
+| R | cycle weather (clear → rain → fog) |
+| H | danger heatmap on / off |
 
 If a `sprites.txt` exists in the working directory, the viewer loads it in place of the built-in table (`assets/sprites.txt`). Invalid tables are reported line by line, and the viewer falls back to the defaults.
 
@@ -216,6 +221,16 @@ Measured on a 2-core 2.1 GHz Xeon container, single-threaded, with 62k agents in
 ## Windows build
 
 Every push builds `OpenZombieSandbox.exe` on GitHub Actions (`.github/workflows/build.yml`) and runs the tests on Windows. The zip is under **Artifacts** on the run's page. The exe isn't code-signed, so SmartScreen will ask for confirmation.
+
+## Weather, Sprinters and god tools
+
+- **Dynamic weather (`CLEAR` / `RAIN` / `FOG`)** cycles on its own every 90–180 s, or locks from the API or bench CLI. Rain dampens noise (`0.65×`) and slightly slows outdoor movement (`0.92×`); fog cuts sight range (`0.65×`). Both draw subtle visual cues in the sprite and tile views.
+- **Sprinter zombies** (`variant::SPRINTER`, 5% of new zombies) move at `1.35×` speed with a faster walk cycle and a flashing accent pixel.
+- **Supply drops and god tools:** `Sim::drop_supply(x, y)` drops a crate that arms and resupplies nearby humans, and its landing noise attracts zombies. `Sim::spawn_outbreak(x, y, count)` spawns a zombie cluster on walkable tiles. `Sim::airstrike(x, y)` kills everything in its blast radius and blows open barricades and fortified doors.
+- **Danger heatmap:** a Bayer-dithered overlay of the live danger grid (H in the viewer).
+- **Bench telemetry:** `--weather <clear|rain|fog|auto>`, `--supply-every <secs>`, `--no-sprinters`, `--danger-overlay`, `--csv <path>` and `--json <path>`.
+
+These came from a fork (PlayG); merged in with no change to tick cost (5.4–5.8 ms mean over 3 min, same as before) or frame rate.
 
 ## Licence
 

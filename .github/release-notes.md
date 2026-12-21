@@ -20,13 +20,20 @@ A console window opens next to the game; it shows any error messages.
 | [ and ] | Slower / faster (up to 16×) |
 | P | Switch between the 16-colour and 4-colour palettes |
 | G | Switch between 4×4 and 3×3 sprites |
+| C | Drop a supply crate at the mouse (arms nearby survivors) |
+| Z | Spawn 5 zombies at the mouse |
+| X | Airstrike at the mouse |
+| R | Change the weather (clear, rain, fog) |
+| H | Show where the danger is (heatmap) |
 | Esc | Quit |
 
 ## What's in it
 
 - **Cities** with police HQs, hospitals, malls, schools, churches, fire stations, shops, houses and parks, all with real interiors.
 - **Survivors** who flee, form squads behind armed leaders, rally to holdouts, barricade the doors, and queue at gate checkpoints where guards check for hidden bites.
-- **Zombies** that hunt by sound: Screamers summon hordes, Brutes smash barricades, and feeding zombies pin their victims.
+- **Zombies** that hunt by sound: Screamers summon hordes, Brutes smash barricades, Sprinters run you down, and feeding zombies pin their victims.
+- **Weather:** rain muffles sound and slows people outdoors; fog shortens how far everyone can see.
+- **God tools:** drop supply crates, start new outbreaks, or call in airstrikes.
 - **Day and night:** zombies are faster after dark and people shelter indoors.
 - **Crowds** that jostle, slow down in a crush, and steer away from danger.
 
