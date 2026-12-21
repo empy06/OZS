@@ -1,5 +1,5 @@
 # Legend: . empty   o head   H human body   z zombie body   c claw
-# Kinds: human, zombie, screamer (a zombie variant; same symbols as zombie).
+# Kinds: human, zombie, and the zombie variants screamer and brute (same symbols as zombie).
 # Author facing north. E / S / W are baked by rotation at startup.
 
 [4x4 human.idle]
@@ -101,3 +101,37 @@ c z .
 . . c
 c z .
 . z c
+
+# Brute: a solid 4-wide block of body, claws at the corners.
+[4x4 brute.idle]
+c . . c
+z z z z
+z z z z
+. z z .
+
+[4x4 brute.reachA]
+c . . .
+z z z c
+z z z z
+. z z .
+
+[4x4 brute.reachB]
+. . . c
+c z z z
+z z z z
+. z z .
+
+[3x3 brute.idle]
+c . c
+z z z
+z z z
+
+[3x3 brute.reachA]
+c . .
+z z c
+z z z
+
+[3x3 brute.reachB]
+. . c
+c z z
+z z z

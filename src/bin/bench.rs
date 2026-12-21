@@ -30,8 +30,13 @@ fn main() {
         video(&mut sim, &path);
         return;
     }
+    if args.iter().any(|a| a == "--fps") {
+        fps(&mut sim, &args);
+        return;
+    }
     if let Some(path) = arg(&args, "--clip") {
-        clip(&mut sim, &path);
+        let siege = args.iter().any(|a| a == "--siege");
+        clip(&mut sim, &path, siege);
         return;
     }
 
@@ -100,6 +105,24 @@ fn main() {
         let mut r = Renderer::new(&sim.world, SpriteBank::default_bank());
         let mut fb = vec![0u32; FW * FH];
         let (wx, wy) = sim.world.units();
+        r.show_agents = false;
+        let at = |k: ozs::buildings::Kind| {
+            let b = sim.world.buildings.iter().find(|b| b.city == 0 && b.kind == k).unwrap();
+            let (x, y) = b.center_tile();
+            (x * 4.0, y * 4.0)
+        };
+        let (px, py) = at(ozs::buildings::Kind::Police);
+        let (hx, hy) = at(ozs::buildings::Kind::Hospital);
+        for (name, cam) in [
+            ("0-plan-metro.png", Camera { cx, cy, zoom: 0.33 }),
+            ("0-plan-close.png", Camera { cx: cx - 700.0, cy: cy + 500.0, zoom: 1.2 }),
+            ("0-police.png", Camera { cx: px, cy: py, zoom: 3.0 }),
+            ("0-hospital.png", Camera { cx: hx, cy: hy, zoom: 3.0 }),
+        ] {
+            r.render(&sim, &cam, &mut fb, FW, FH);
+            write_png(&format!("{dir}/{name}"), &fb);
+        }
+        r.show_agents = true;
         let shots = [
             ("1-sprites.png", Camera { cx, cy, zoom: 4.0 }, 0, 4),
             ("2-sprites-2bit.png", Camera { cx, cy, zoom: 4.0 }, 1, 4),
@@ -203,17 +226,22 @@ fn video(sim: &mut Sim, path: &str) {
 
 /// Street-level clip of the outbreak front: pre-roll, then follow the busiest spot
 /// (most zombies chasing, feeding or screaming nearby) at 1x for 20 s.
-fn clip(sim: &mut Sim, path: &str) {
+fn clip(sim: &mut Sim, path: &str, siege: bool) {
     use ozs::agents::state;
     let (mx, my) = sim.world.cities[0].center_units();
     sim.set_view(Some(Camera { cx: mx, cy: my, zoom: 4.0 }.view_rect(FW, FH)));
-    for _ in 0..3300 { sim.step(); }
+    let (preroll, seeds, busy): (usize, &[u8], &[u8]) = if siege {
+        (3900, &[state::Z_SIEGE, state::Z_BASH], &[state::Z_SIEGE, state::Z_BASH, state::H_HOLD, state::H_FORTIFY])
+    } else {
+        (3300, &[state::Z_SCREAM, state::Z_FEED, state::Z_CHASE], &[state::Z_SCREAM, state::Z_FEED, state::Z_CHASE, state::H_GRABBED, state::H_FLEE])
+    };
+    for _ in 0..preroll { sim.step(); }
     let a = &sim.agents;
     let mut best = (0usize, mx, my);
-    for i in (0..a.len()).step_by(7) {
-        if !matches!(a.behavior[i], state::Z_SCREAM | state::Z_FEED | state::Z_CHASE) { continue; }
+    for i in (0..a.len()).step_by(3) {
+        if !seeds.contains(&a.behavior[i]) { continue; }
         let n = (0..a.len()).filter(|&j| (a.x[j] - a.x[i]).abs() < 110.0 && (a.y[j] - a.y[i]).abs() < 60.0
-            && matches!(a.behavior[j], state::Z_SCREAM | state::Z_FEED | state::Z_CHASE | state::H_GRABBED | state::H_FLEE)).count();
+            && busy.contains(&a.behavior[j])).count();
         if n > best.0 { best = (n, a.x[i], a.y[i]); }
     }
     let cam = Camera { cx: best.1, cy: best.2, zoom: 5.0 };
@@ -236,4 +264,43 @@ fn clip(sim: &mut Sim, path: &str) {
     drop(stdin);
     ff.wait().unwrap();
     println!("clip: 600 frames around ({:.0}, {:.0}), {} busy agents nearby, screams so far {}", cam.cx, cam.cy, best.0, sim.noise_count[1]);
+}
+
+/// Frame-time benchmark: what the viewer does each 60 Hz frame (simulation steps that fall
+/// due + a full render + HUD), mid-outbreak, per zoom mode and speed. Excludes presenting
+/// the window. `--res 1920x1080` to change resolution.
+fn fps(sim: &mut Sim, args: &[String]) {
+    let (fw, fh) = arg(args, "--res")
+        .and_then(|r| r.split_once('x').map(|(a, b)| (a.parse().unwrap_or(FW), b.parse().unwrap_or(FH))))
+        .unwrap_or((FW, FH));
+    let (mx, my) = sim.world.cities[0].center_units();
+    sim.set_view(Some(Camera { cx: mx, cy: my, zoom: 3.0 }.view_rect(fw, fh)));
+    for _ in 0..4500 { sim.step(); } // 150 s in: the outbreak front is in the middle of Metro
+    let mut r = Renderer::new(&sim.world, SpriteBank::default_bank());
+    let mut fb = vec![0u32; fw * fh];
+    let (wx, wy) = sim.world.units();
+    println!("frame times at {fw}x{fh}, mid-outbreak ({} live agents), 600 frames each:", sim.agents.len());
+    println!("{:<28} {:>8} {:>8} {:>8} {:>10}", "view / speed", "p50 ms", "p99 ms", "max ms", "fps @p99");
+    let cams = [
+        ("street (sprites)", Camera { cx: mx, cy: my, zoom: 3.0 }),
+        ("city (tiles)", Camera { cx: mx, cy: my, zoom: 0.4 }),
+        ("regional", Camera { cx: wx * 0.5, cy: wy * 0.5, zoom: 0.15 }),
+    ];
+    for (name, cam) in cams {
+        for speed in [1.0f64, 2.0, 4.0] {
+            let mut t = Vec::with_capacity(600);
+            for _ in 0..600 {
+                let t0 = Instant::now();
+                sim.set_view(if cam.mode() == Mode::Sprites { Some(cam.view_rect(fw, fh)) } else { None });
+                sim.advance(1.0 / 60.0, speed);
+                r.render(sim, &cam, &mut fb, fw, fh);
+                let ev: Vec<String> = sim.events.iter().rev().take(4).rev().map(|e| e.text.clone()).collect();
+                draw_hud(&mut fb, fw, fh, &hud_lines(sim, &cam, 60.0, speed as f32, false, 0, 4), &ev);
+                t.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            t.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let p = |q: f64| t[((t.len() - 1) as f64 * q) as usize];
+            println!("{:<28} {:>8.2} {:>8.2} {:>8.2} {:>10.0}", format!("{name} {speed}x"), p(0.5), p(0.99), p(1.0), (1000.0 / p(0.99)).min(999.0));
+        }
+    }
 }

@@ -11,6 +11,8 @@
 //! slots to colours once, so 4-bit and 2-bit palettes swap without touching sprite data.
 
 pub mod agents;
+pub mod buildings;
+mod citygen;
 pub mod flow;
 pub mod font;
 pub mod grid;

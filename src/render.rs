@@ -12,7 +12,7 @@ use crate::macro_graph::MacroGraph;
 use crate::palette::{slot, PALETTES};
 use crate::rng::hash01;
 use crate::sim::{NoiseKind, Sim, RIPPLE_TICKS, SLOW_EVERY};
-use crate::sprites::{SpriteBank, KIND_HUMAN, KIND_SCREAMER, KIND_ZOMBIE};
+use crate::sprites::{SpriteBank, KIND_BRUTE, KIND_HUMAN, KIND_SCREAMER, KIND_ZOMBIE};
 use crate::world::{tile, World, TILE};
 
 pub const SPRITE_ZOOM: f32 = 1.5;
@@ -61,6 +61,10 @@ impl Camera {
 
 pub struct Renderer {
     pub palette: usize,
+    /// Draw agents (off = bare city plan).
+    pub show_agents: bool,
+    /// Label landmark buildings.
+    pub labels: bool,
     pub sprite_n: usize,
     pub sprites: SpriteBank,
     low: Vec<u8>,
@@ -80,9 +84,27 @@ fn tile_slot(t: u8) -> u8 {
         tile::LAND => slot::LAND,
         tile::SIDEWALK => slot::SIDEWALK,
         tile::FLOOR => slot::FLOOR,
-        tile::WALL => slot::WALL,
-        tile::BARRICADE => slot::BARRICADE,
+        tile::FLOOR_CIVIC => slot::CIVIC,
+        tile::PARK => slot::PARK,
+        tile::WALL | tile::TREE => slot::WALL,
+        tile::BARRICADE | tile::FURNITURE | tile::FORT => slot::BARRICADE,
         _ => slot::ASPHALT,
+    }
+}
+
+/// Unit-resolution pattern inside a tile for sprite mode. (sx, sy) is the unit within the tile.
+#[inline]
+fn tile_pattern(t: u8, sx: i32, sy: i32, tx: i32, ty: i32) -> u8 {
+    match t {
+        // Round canopy: corners show grass.
+        tile::TREE if (sx == 0 || sx == 3) && (sy == 0 || sy == 3) => slot::PARK,
+        // Furniture is inset so rows of shelves read as separate pieces.
+        tile::FURNITURE if sx == 3 || sy == 3 => slot::FLOOR,
+        // Parking stall lines.
+        tile::PARKING if sx == 0 && tx & 1 == 0 && sy < 3 => slot::SIDEWALK,
+        // Barricaded door: hazard stripes.
+        tile::FORT if (sx + sy + tx + ty) & 2 == 0 => slot::WALL,
+        _ => tile_slot(t),
     }
 }
 
@@ -104,7 +126,7 @@ impl Renderer {
                 region[(cy * rw + cx) as usize] = if n[slot::WALL as usize] >= 6 { slot::WALL } else { best };
             }
         }
-        Renderer { palette: 0, sprite_n: 4, sprites, low: Vec::new(), colmap: Vec::new(), region, rw, rh, counts: Vec::new() }
+        Renderer { palette: 0, show_agents: true, labels: true, sprite_n: 4, sprites, low: Vec::new(), colmap: Vec::new(), region, rw, rh, counts: Vec::new() }
     }
 
     pub fn render(&mut self, sim: &Sim, cam: &Camera, fb: &mut [u32], fw: usize, fh: usize) {
@@ -137,7 +159,29 @@ impl Renderer {
                 *d = pal[src[c as usize] as usize];
             }
         }
+        if self.labels && cam.zoom >= 0.3 { self.building_labels(sim, cam, fb, fw, fh); }
         if cam.mode() != Mode::Sprites { self.city_labels(sim, cam, fb, fw, fh); }
+    }
+
+    /// Names of landmark buildings in view, centred on the building.
+    fn building_labels(&self, sim: &Sim, cam: &Camera, fb: &mut [u32], fw: usize, fh: usize) {
+        let scale = if cam.zoom >= 1.0 { 2 } else { 1 };
+        let (x0, y0, x1, y1) = cam.view_rect(fw, fh);
+        for b in &sim.world.buildings {
+            if !b.kind.landmark() { continue; }
+            // Zoomed out, only holdouts and superblock landmarks; small lots only up close.
+            if cam.zoom < 1.0 && !b.kind.holdout() && b.w < 20 && b.h < 20 { continue; }
+            let (bx, by) = ((b.x as f32) * TILE, (b.y as f32) * TILE);
+            if bx > x1 || by > y1 || bx + b.w as f32 * TILE < x0 || by + b.h as f32 * TILE < y0 { continue; }
+            if (b.w as f32 * TILE * cam.zoom) < 40.0 { continue; }
+            let (cx, cy) = b.center_tile();
+            let (sx, sy) = cam.to_screen(cx * TILE, cy * TILE, fw, fh);
+            let name = b.kind.name();
+            let tw = text_width(name, scale) as i32;
+            let (x, y) = (sx as i32 - tw / 2, sy as i32 - 3 * scale as i32);
+            fill_rect(fb, fw, fh, x - 2 * scale as i32, y - 2 * scale as i32, tw + 3 * scale as i32, 9 * scale as i32, 0x1c1b19);
+            draw_text(fb, fw, fh, x, y, name, scale, if b.kind.holdout() { 0xfacc15 } else { 0xf2efe6 });
+        }
     }
 
     // ------------------------------------------------------------ sprites
@@ -154,13 +198,13 @@ impl Renderer {
             for (lx, px) in row.iter_mut().enumerate() {
                 let ux = lx0 + lx as i32;
                 let (tx, sx) = (ux.div_euclid(4), ux.rem_euclid(4));
-                let t = w.tile(tx, ty);
+                let t = sim.tile_at(tx, ty);
                 let mut s = match t {
                     tile::DASH_H if sy == 2 && sx < 3 && tx & 1 == 0 => slot::SIDEWALK,
                     tile::DASH_V if sx == 2 && sy < 3 && ty & 1 == 0 => slot::SIDEWALK,
                     tile::HIGHWAY_H if sy == 2 && sx < 3 && tx & 1 == 0 && w.tile(tx, ty - 1) == tile::HIGHWAY_H && w.tile(tx, ty + 1) == tile::HIGHWAY_H => slot::SIDEWALK,
                     tile::HIGHWAY_V if sx == 2 && sy < 3 && ty & 1 == 0 && w.tile(tx - 1, ty) == tile::HIGHWAY_V && w.tile(tx + 1, ty) == tile::HIGHWAY_V => slot::SIDEWALK,
-                    _ => tile_slot(t),
+                    _ => tile_pattern(t, sx, sy, tx, ty),
                 };
                 let (dx, dy) = (ux - lux, uy - luy);
                 if dx >= 0 && dy >= 0 && dx < lsz && dy < lsz {
@@ -179,6 +223,7 @@ impl Renderer {
         }
         // Agents via the spatial grid: only cells overlapping the view.
         let g = &live.grid;
+        let passes = if self.show_agents { 0..2 } else { 0..0 };
         let (x0, y0) = (lx0 as f32 - 4.0, ly0 as f32 - 4.0);
         let (x1, y1) = (lx0 as f32 + lw as f32 + 4.0, ly0 as f32 + lh as f32 + 4.0);
         let (cx0, cy0) = g.cell_xy(x0, y0);
@@ -187,7 +232,7 @@ impl Renderer {
         let set = self.sprites.set(self.sprite_n);
         let n = set.n as i32;
         let tick = sim.tick as u32;
-        for pass in 0..2 {
+        for pass in passes {
             for gy in cy0..=cy1 {
                 for gx in cx0..=cx1 {
                     for &j in g.cell(gx, gy) {
@@ -205,8 +250,8 @@ impl Renderer {
                         let ph = a.phase[j] as u32;
                         let cycle = [0usize, 1, 0, 2];
                         let b = a.behavior[j];
-                        let frame = if b == state::Z_FEED {
-                            1 + (((tick / 3) + ph) as usize & 1) // gnawing
+                        let frame = if matches!(b, state::Z_FEED | state::Z_BASH | state::Z_SIEGE) {
+                            1 + (((tick / 3) + ph) as usize & 1) // gnawing / pounding
                         } else if b == state::Z_SCREAM {
                             0
                         } else if zombie {
@@ -216,7 +261,11 @@ impl Renderer {
                         } else {
                             0
                         };
-                        let kind = if !zombie { KIND_HUMAN } else if a.variant[j] == variant::SCREAMER { KIND_SCREAMER } else { KIND_ZOMBIE };
+                        let kind = if !zombie {
+                            KIND_HUMAN
+                        } else {
+                            match a.variant[j] { variant::SCREAMER => KIND_SCREAMER, variant::BRUTE => KIND_BRUTE, _ => KIND_ZOMBIE }
+                        };
                         let grid = set.get(kind, frame, a.facing[j] as usize & 3);
                         let mut map = if zombie {
                             [0, slot::ZOMBIE_BODY, slot::ZOMBIE_BODY, slot::ZOMBIE_CLAW]
@@ -227,6 +276,7 @@ impl Renderer {
                         if a.kind[j] != ZOMBIE && a.hit[j] > 0 && tick & 2 != 0 { map[1] = slot::BLOOD; map[3] = slot::BLOOD; }
                         if b == state::H_GRABBED && tick & 4 != 0 { map[1] = slot::BLOOD; map[3] = slot::BLOOD; }
                         if b == state::Z_SCREAM && tick & 4 != 0 { map[3] = slot::FLASH; }
+                        if zombie && a.hit[j] > 0 && tick & 2 != 0 { map[1] = slot::FLASH; } // brute soaking a hit
                         if a.flash[j] > 0 { map = [0, slot::FLASH, slot::FLASH, slot::FLASH]; }
                         let ox = (x - n as f32 * 0.5).round() as i32 - lx0;
                         let oy = (y - n as f32 * 0.5).round() as i32 - ly0;
@@ -263,7 +313,7 @@ impl Renderer {
     }
 
     /// Expanding amber rings: a double ring out to the full radius for screams, a small
-    /// single ring for gunshots.
+    /// ring for bashing and hammering.
     #[allow(clippy::too_many_arguments)]
     fn ripples(&mut self, sim: &Sim, lx0: f32, ly0: f32, unit: f32, lw: usize, lh: usize) {
         for r in &sim.ripples {
@@ -275,7 +325,9 @@ impl Renderer {
                     self.ring(x, y, rad, lw, lh, slot::FLARE);
                     if rad > 4.0 / unit { self.ring(x, y, rad - 3.0 / unit, lw, lh, slot::FLARE); }
                 }
-                _ => self.ring(x, y, (r.r * 0.25 * k / unit).max(1.0), lw, lh, slot::FLARE),
+                // Gunshots already draw tracers; only bashing gets a small ring.
+                NoiseKind::Bash => self.ring(x, y, (r.r * 0.15 * k / unit).max(1.0), lw, lh, slot::FLARE),
+                _ => {}
             }
         }
     }
@@ -290,9 +342,9 @@ impl Renderer {
             let ty = ly0 + ly as i32;
             for lx in 0..lw {
                 let tx = lx0 + lx as i32;
-                let t = w.tile(tx, ty);
+                let t = sim.tile_at(tx, ty);
                 let mut s = tile_slot(t);
-                if crate::world::walkable(t) {
+                if self.show_agents && crate::world::walkable(t) {
                     if let Some(ci) = w.cities.iter().position(|c| c.contains_tile(tx, ty)) {
                         if ci != live_c {
                             let d = w.cities[ci].district_of_tile(tx, ty);
@@ -304,7 +356,8 @@ impl Renderer {
             }
         }
         let a = &sim.agents;
-        for j in 0..a.len() {
+        let n = if self.show_agents { a.len() } else { 0 };
+        for j in 0..n {
             let lx = (a.x[j] * 0.25) as i32 - lx0;
             let ly = (a.y[j] * 0.25) as i32 - ly0;
             if lx < 0 || ly < 0 || lx >= lw as i32 || ly >= lh as i32 { continue; }
