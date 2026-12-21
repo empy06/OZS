@@ -25,14 +25,18 @@ A console window opens next to the game; it shows any error messages.
 | X | Airstrike at the mouse |
 | R | Change the weather (clear, rain, fog) |
 | H | Show where the danger is (heatmap) |
+| K | Spawn 5 cultists at the mouse |
+| V | Spawn 5 aliens at the mouse |
+| B | Spawn 5 robots at the mouse |
 | Esc | Quit |
 
 ## What's in it
 
-- **Cities** with police HQs, hospitals, malls, schools, churches, fire stations, shops, houses and parks, all with real interiors.
+- **Organic cities** with ring roads, radial avenues and a central plaza, plus police HQs, hospitals, malls, schools, churches, fire stations, shops, houses and parks, all with real interiors.
 - **Survivors** who flee, form squads behind armed leaders, rally to holdouts, barricade the doors, and queue at gate checkpoints where guards check for hidden bites.
 - **Zombies** that hunt by sound: Screamers summon hordes, Brutes smash barricades, Sprinters run you down, and feeding zombies pin their victims.
 - **Weather:** rain muffles sound and slows people outdoors; fog shortens how far everyone can see.
+- **Rival factions** you can unleash: Cults that convert survivors and raise shrines, Aliens that drag people to their hives, and Robots that strip the city to build more robots.
 - **God tools:** drop supply crates, start new outbreaks, or call in airstrikes.
 - **Day and night:** zombies are faster after dark and people shelter indoors.
 - **Crowds** that jostle, slow down in a crush, and steer away from danger.
