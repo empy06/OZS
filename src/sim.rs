@@ -35,6 +35,8 @@ pub const RALLY_CAP: u16 = 200;
 /// query. Bounds the cost inside packed holdouts and hordes.
 pub const SEP_CONTACTS: u32 = 6;
 pub const SENSE_BUDGET: u32 = 96;
+/// Agents heading for a gate are stopped for inspection within this many tiles of it.
+pub const CHECK_ZONE: u16 = 8;
 
 /// Per-tick (30 Hz) speeds in world units, and behaviour odds.
 pub struct Params {
@@ -87,6 +89,20 @@ pub struct Params {
     pub siege_damage: i32,
     /// Hammering and bashing noise radius.
     pub hammer_noise: f32,
+    /// Odds a bitten human hides it.
+    pub conceal_chance: f32,
+    /// Odds a checkpoint spots an infected who hides it / who doesn't.
+    pub detect_concealed: f32,
+    pub detect_visible: f32,
+    pub inspect_ticks: u8,
+    pub guards_per_gate: u32,
+    pub guard_ammo: u8,
+    /// Length of a full day/night cycle in ticks (7200 = 4 minutes at 1x).
+    pub day_ticks: u64,
+    /// Extra zombie speed at full night (0.25 = +25%).
+    pub night_zombie_boost: f32,
+    /// Extra noise reach at full night.
+    pub night_noise_boost: f32,
 }
 
 impl Default for Params {
@@ -130,6 +146,15 @@ impl Default for Params {
             bash_damage: 6,
             siege_damage: 1,
             hammer_noise: 45.0,
+            conceal_chance: 0.5,
+            detect_concealed: 0.6,
+            detect_visible: 0.95,
+            inspect_ticks: 45,
+            guards_per_gate: 4,
+            guard_ammo: 20,
+            day_ticks: 7200,
+            night_zombie_boost: 0.25,
+            night_noise_boost: 0.5,
         }
     }
 }
@@ -152,6 +177,17 @@ pub struct Holdout {
     /// Per door: a small flow field over the building leading to that doorway,
     /// built the first time a fortifier needs it.
     paths: Vec<Option<FlowField>>,
+}
+
+/// A manned checkpoint just inside a gate.
+pub struct Checkpoint {
+    pub name: String,
+    /// Gate centre and the guards' post (world units).
+    pub gate: (f32, f32),
+    pub post: (f32, f32),
+    pub guards: u32,
+    pub inspected: u32,
+    pub caught: u32,
 }
 
 /// The hydrated city: tile walkability, flow fields, decals and the spatial grid.
@@ -185,6 +221,10 @@ pub struct Live {
     pub rally_dirty: bool,
     /// Damaged barricades / fortified doors: local tile → (hit points left, tile underneath).
     pub damage: HashMap<u32, (i32, u8)>,
+    /// One per gate, same order as the city's gates.
+    pub checkpoints: Vec<Checkpoint>,
+    /// Shelter field: descend toward the nearest indoor floor (used at night).
+    pub shelter: FlowField,
 }
 
 impl Live {
@@ -234,6 +274,35 @@ impl Live {
         }
         let mut rally = FlowField::new(s, s);
         rally.build(&walk, rally_sources.iter().copied(), RALLY_CAP, false);
+        let indoor: Vec<u32> = (0..s * s)
+            .filter(|&li| bld[li] != 0 && matches!(tiles[li], tile::FLOOR | tile::FLOOR_CIVIC))
+            .map(|li| li as u32)
+            .collect();
+        let mut shelter = FlowField::new(s, s);
+        shelter.build(&walk, indoor, 48, false);
+        let (ccx, ccy) = c.center_units();
+        let checkpoints = c
+            .gates
+            .iter()
+            .map(|g| {
+                let (dx, dy) = (ccx - g.center.0, ccy - g.center.1);
+                let (ix, iy, side) = if dx.abs() > dy.abs() {
+                    if dx > 0.0 { (1.0, 0.0, "WEST") } else { (-1.0, 0.0, "EAST") }
+                } else if dy > 0.0 {
+                    (0.0, 1.0, "NORTH")
+                } else {
+                    (0.0, -1.0, "SOUTH")
+                };
+                Checkpoint {
+                    name: format!("{} {} GATE", c.name, side),
+                    gate: g.center,
+                    post: (g.center.0 + ix * 5.0 * TILE, g.center.1 + iy * 5.0 * TILE),
+                    guards: 0,
+                    inspected: 0,
+                    caught: 0,
+                }
+            })
+            .collect();
         let mut gate_of = vec![255u8; s * s];
         let mut gate_tiles = Vec::new();
         for (gi, g) in c.gates.iter().enumerate() {
@@ -268,6 +337,8 @@ impl Live {
             rally_sources,
             rally_dirty: false,
             damage: HashMap::new(),
+            checkpoints,
+            shelter,
         }
     }
 
@@ -291,6 +362,12 @@ impl Live {
         self.rally_dirty = true;
     }
 
+    /// Inside a building, on its floor.
+    #[inline]
+    pub fn indoor(&self, li: usize) -> bool {
+        self.bld[li] != 0 && matches!(self.tiles[li], tile::FLOOR | tile::FLOOR_CIVIC)
+    }
+
     #[inline]
     pub fn holdout_at(&self, li: usize) -> Option<usize> {
         match self.bld[li] { 0 => None, b => self.holdout_of.get(&b).copied() }
@@ -310,7 +387,7 @@ impl Live {
         tx < 0 || ty < 0 || tx >= s || ty >= s || self.walk[(ty * s + tx) as usize] == 0
     }
     #[inline]
-    fn free(&self, x: f32, y: f32) -> bool {
+    pub(crate) fn free(&self, x: f32, y: f32) -> bool {
         !(self.solid(x - 1.6, y - 1.6) || self.solid(x + 1.5, y - 1.6) || self.solid(x - 1.6, y + 1.5) || self.solid(x + 1.5, y + 1.5))
     }
     /// Move with wall sliding. Returns which axes were blocked (bit 0 = x, bit 1 = y);
@@ -394,6 +471,8 @@ pub struct Sim {
     pub noise_count: [u64; 4],
     pending_events: Vec<String>,
     compact_scratch: Vec<u32>,
+    /// Checkpoint guards per city (dormant cities keep the number; the live city has agents).
+    pub guards: Vec<f32>,
     pub events: Vec<Event>,
     pub timing: Timing,
     /// When false every district runs at full rate (for comparison benchmarks).
@@ -449,6 +528,7 @@ impl Sim {
             noise_count: [0; 4],
             pending_events: Vec::new(),
             compact_scratch: Vec::new(),
+            guards: Vec::new(),
             events: Vec::new(),
             timing: Timing::default(),
             lod_enabled: true,
@@ -458,8 +538,39 @@ impl Sim {
             exits: Vec::new(),
             lists: (0..state::COUNT).map(|_| Vec::with_capacity(POOL)).collect(),
         };
+        sim.guards = sim.world.cities.iter().map(|c| (c.gates.len() as u32 * sim.params.guards_per_gate) as f32).collect();
         sim.hydrate(0);
         sim
+    }
+
+    /// 0 = full day, 1 = full night, ramping through dusk and dawn.
+    pub fn night(&self) -> f32 {
+        let f = (self.tick % self.params.day_ticks) as f32 / self.params.day_ticks as f32;
+        if f < 0.45 { 0.0 } else if f < 0.55 { (f - 0.45) / 0.1 } else if f < 0.9 { 1.0 } else { 1.0 - (f - 0.9) / 0.1 }
+    }
+
+    /// "DAY 1 08:00". The cycle starts at 08:00.
+    pub fn clock(&self) -> String {
+        let d = self.params.day_ticks;
+        let mins = ((self.tick % d) as f64 / d as f64 * 1440.0 + 480.0) as u64 % 1440;
+        let day = (self.tick + d / 3) / d + 1;
+        format!("DAY {} {:02}:{:02}", day, mins / 60, mins % 60)
+    }
+
+    /// Put `n` armed guards on checkpoint `k` of the live city.
+    pub fn spawn_guards(&mut self, k: usize, n: u32) {
+        let (px, py) = self.live.checkpoints[k].post;
+        for g in 0..n {
+            let a = g as f32 * 1.7;
+            let (x, y) = (px + a.cos() * 3.0, py + a.sin() * 3.0);
+            let (x, y) = if self.live.free(x, y) { (x, y) } else { (px, py) };
+            let ph = self.rng.below(256) as u8;
+            let i = self.agents.push(x, y, HUMAN, flag::ARMED, 0, 0.0, ph) as usize;
+            self.agents.ammo[i] = self.params.guard_ammo;
+            self.agents.behavior[i] = state::H_GUARD;
+            self.agents.ability[i] = k as u16;
+        }
+        self.live.checkpoints[k].guards += n;
     }
 
     pub fn log(&mut self, text: String) {
@@ -519,6 +630,11 @@ impl Sim {
             self.spawn_in_tiles(&pick, INFECTED, i);
             self.spawn_in_tiles(&pick, ZOMBIE, z);
         }
+        let gates = self.live.checkpoints.len().max(1) as f32;
+        for k in 0..self.live.checkpoints.len() {
+            let n = (self.guards[ci] / gates).round() as u32;
+            self.spawn_guards(k, n);
+        }
         self.recount_live();
         self.live.grid.rebuild(&self.agents.x, &self.agents.y);
     }
@@ -527,6 +643,7 @@ impl Sim {
     /// (barricaded doors, smashed barricades) into the world.
     pub fn dehydrate(&mut self) {
         self.recount_live();
+        self.guards[self.live.city] = self.count_guards().iter().sum::<u32>() as f32;
         self.agents.clear();
         let l = &self.live;
         for ly in 0..l.s {
@@ -554,11 +671,24 @@ impl Sim {
         self.log(format!("{} DORMANT, {} LIVE: {} AGENTS ({:.0} MS)", from, self.world.cities[ci].name, self.agents.len(), ms));
     }
 
+    /// Live guards per checkpoint.
+    fn count_guards(&self) -> Vec<u32> {
+        let mut n = vec![0u32; self.live.checkpoints.len()];
+        for k in 0..self.agents.len() {
+            if self.agents.behavior[k] == state::H_GUARD && self.agents.kind[k] == HUMAN && self.agents.flags[k] & flag::DEAD == 0 {
+                if let Some(c) = n.get_mut(self.agents.ability[k] as usize) { *c += 1; }
+            }
+        }
+        n
+    }
+
     fn recount_live(&mut self) {
         let ci = self.live.city;
         self.buckets[ci].clear();
         for k in 0..self.agents.len() {
             if self.agents.flags[k] & (flag::DEAD | flag::EXITED) != 0 { continue; }
+            // Guards are tracked separately (Sim::guards), not in the district buckets.
+            if self.agents.behavior[k] == state::H_GUARD && self.agents.kind[k] == HUMAN { continue; }
             let d = self.live.district(self.agents.x[k], self.agents.y[k]);
             match self.agents.kind[k] {
                 HUMAN => self.buckets[ci].h[d] += 1.0,
@@ -731,8 +861,9 @@ impl Sim {
             lists[a.behavior[i] as usize].push(i as u32 | if full { 0 } else { SLOW_BIT });
         }
 
+        let night = self.night();
         let Sim { agents, live, rng, params, tracers, flares, lists, pending_noise, pending_events, .. } = self;
-        let mut c = Ctx { a: agents, live, rng, p: params, tracers, flares: &flares[..], noise: pending_noise, events: pending_events, tick };
+        let mut c = Ctx { a: agents, live, rng, p: params, tracers, flares: &flares[..], noise: pending_noise, events: pending_events, tick, night };
         let mut processed = 0;
         for (s, list) in lists.iter().enumerate() {
             processed += list.len();
@@ -758,6 +889,10 @@ impl Sim {
                 state::H_FOLLOW => for &w in list { c.h_follow(w) },
                 state::Z_SIEGE => for &w in list { c.z_siege(w) },
                 state::Z_BASH => for &w in list { c.z_bash(w) },
+                state::H_CONCEAL => for &w in list { c.h_conceal(w) },
+                state::H_QUEUE => for &w in list { c.h_queue(w) },
+                state::H_GUARD => for &w in list { c.h_sentry(w) },
+                state::H_SHELTER => for &w in list { c.h_shelter(w) },
                 _ => unreachable!("unknown behaviour state {s}"),
             }
         }
@@ -772,8 +907,10 @@ impl Sim {
     fn hear_noises(&mut self) {
         if self.pending_noise.is_empty() { return; }
         let mut noises = std::mem::take(&mut self.pending_noise);
+        let reach = 1.0 + self.params.night_noise_boost * self.night();
         let Sim { agents: a, live, rng, params: p, ripples, noise_count, .. } = self;
-        for n in &noises {
+        for n in noises.iter_mut() {
+            n.r *= reach;
             noise_count[n.kind as usize] += 1;
             if n.kind != NoiseKind::Cry {
                 ripples.push(Ripple { x: n.x, y: n.y, r: n.r, t: RIPPLE_TICKS, kind: n.kind });
@@ -837,6 +974,7 @@ impl Sim {
     fn slow_step(&mut self) {
         let dt = (SLOW_EVERY as f64 * DT) as f32;
         self.recount_live();
+        for (k, n) in self.count_guards().into_iter().enumerate() { self.live.checkpoints[k].guards = n; }
         let live_ci = self.live.city;
         for ci in 0..self.buckets.len() {
             if ci == live_ci { continue; }
@@ -867,22 +1005,49 @@ impl Sim {
             let gate = self.world.cities[dest].gates[gi].clone();
             let src = if pk.forward { self.world.edges[pk.edge].a } else { self.world.edges[pk.edge].b };
             let (sname, dname) = (self.world.cities[src].name, self.world.cities[dest].name);
+            let (mut pi, mut pz) = (pk.i, pk.z);
             if dest == live_ci {
-                // Breach: hydrate arrivals as agents just inside the gate.
+                // Arrivals hydrate just inside the gate; people queue for the checkpoint,
+                // and anyone bitten on the road is hiding it.
                 let (gx, gy) = ((gate.tiles[1].0 - self.live.ox), (gate.tiles[1].1 - self.live.oy));
                 let pick = move |r: &mut Rng| (gx + r.below(9) as i32 - 4, gy + r.below(9) as i32 - 4);
+                let first = self.agents.len();
                 self.spawn_in_tiles(&pick, HUMAN, pk.h);
                 self.spawn_in_tiles(&pick, INFECTED, pk.i);
+                let people = self.agents.len();
                 self.spawn_in_tiles(&pick, ZOMBIE, pk.z);
+                for k in first..people {
+                    if self.agents.kind[k] == INFECTED { self.agents.flags[k] |= flag::CONCEALED; }
+                    if self.live.checkpoints[gi].guards > 0 {
+                        self.agents.behavior[k] = state::H_QUEUE;
+                        self.agents.state_t[k] = self.params.inspect_ticks;
+                        self.agents.gate[k] = gi as u8;
+                        self.agents.ability[k] = 1; // inbound
+                    }
+                }
                 self.markers.push(Marker { x: gate.center.0, y: gate.center.1, t: 90 });
             } else {
+                // Dormant checkpoint, in aggregate: spot some infected, shoot most zombies,
+                // lose a guard now and then.
+                if self.guards[dest] >= 1.0 {
+                    let caught = (0..pk.i).filter(|_| self.rng.f32() < self.params.detect_concealed).count() as u32;
+                    let mut killed = 0;
+                    for _ in 0..pk.z {
+                        if self.rng.f32() < 0.75 { killed += 1; } else if self.rng.f32() < 0.3 { self.guards[dest] = (self.guards[dest] - 1.0).max(0.0); }
+                    }
+                    pi -= caught;
+                    pz -= killed;
+                    if caught + killed > 0 {
+                        self.log(format!("{} CHECKPOINT STOPPED {} BITTEN, {} ZOMBIES FROM {}", dname, caught, killed, sname));
+                    }
+                }
                 let b = &mut self.buckets[dest];
                 b.h[gate.district] += pk.h as f32;
-                b.i[gate.district] += pk.i as f32;
-                b.z[gate.district] += pk.z as f32;
+                b.i[gate.district] += pi as f32;
+                b.z[gate.district] += pz as f32;
             }
-            if pk.i + pk.z > 0 {
-                self.log(format!("BREACH {} FROM {}: {} REFUGEES, {} BITTEN, {} ZOMBIES", dname, sname, pk.h, pk.i, pk.z));
+            if pi + pz > 0 {
+                self.log(format!("BREACH {} FROM {}: {} REFUGEES, {} BITTEN, {} ZOMBIES", dname, sname, pk.h, pi, pz));
             }
         }
     }
@@ -927,6 +1092,8 @@ struct Ctx<'a> {
     noise: &'a mut Vec<Noise>,
     events: &'a mut Vec<String>,
     tick: u64,
+    /// 0 day … 1 night.
+    night: f32,
 }
 
 fn pick_variant(r: f32, p: &Params) -> u8 {
@@ -979,6 +1146,7 @@ impl Ctx<'_> {
         let a = &mut *self.a;
         let brute = a.kind[i] == ZOMBIE && a.variant[i] == variant::BRUTE;
         let speed = if brute { speed * 0.8 } else { speed };
+        let speed = if a.kind[i] == ZOMBIE { speed * (1.0 + self.p.night_zombie_boost * self.night) } else { speed };
         let mut blocked = 0;
         if speed > 0.0 {
             let (dx, dy) = (a.heading[i].cos() * speed * step, a.heading[i].sin() * speed * step);
@@ -1055,7 +1223,9 @@ impl Ctx<'_> {
         let (i, _, _) = unpack(w);
         let lt = self.lt(i);
         let td = self.live.threat.dist[lt];
-        if td > THREAT_GATE { return false; }
+        // At night people notice zombies later.
+        let gate = if self.night > 0.5 { THREAT_GATE / 2 } else { THREAT_GATE };
+        if td > gate { return false; }
         if let Some(z) = self.nearest(i, ZOMBIE) {
             self.set(i, state::H_FLEE, 0);
             self.flee_from(w, z);
@@ -1096,6 +1266,8 @@ impl Ctx<'_> {
         if self.h_guard(w) { return; }
         let (i, step, _) = unpack(w);
         if self.tick_timer(i, step) {
+            // Stay in for the night.
+            if self.night > 0.5 && self.live.indoor(self.lt(i)) { self.a.state_t[i] = 255; return; }
             let t = 60 + self.rng.below(120) as u8;
             self.set(i, state::H_WANDER, t);
         }
@@ -1104,6 +1276,11 @@ impl Ctx<'_> {
     fn h_wander(&mut self, w: u32) {
         if self.h_guard(w) { return; }
         let (i, step, _) = unpack(w);
+        if self.night > 0.5 && self.rng.f32() < 0.02 * step {
+            if self.live.indoor(self.lt(i)) { return self.set(i, state::H_IDLE, 255); }
+            self.set(i, state::H_SHELTER, 0);
+            return self.h_shelter(w);
+        }
         self.a.heading[i] += (self.rng.f32() - 0.5) * 0.3;
         self.mv(i, self.p.human_wander, step, false, None);
         if self.tick_timer(i, step) {
@@ -1119,6 +1296,10 @@ impl Ctx<'_> {
     fn h_alert(&mut self, w: u32) {
         if self.h_guard(w) { return; }
         let (i, step, _) = unpack(w);
+        if self.a.flags[i] & flag::CONCEALED != 0 && self.a.kind[i] == INFECTED {
+            self.set(i, state::H_CONCEAL, 0);
+            return self.h_conceal(w);
+        }
         let lt = self.lt(i);
         // An armed survivor may take charge of a squad.
         if self.a.flags[i] & flag::ARMED != 0 && self.a.kind[i] == HUMAN && self.rng.f32() < self.p.lead_chance * step {
@@ -1168,6 +1349,7 @@ impl Ctx<'_> {
         if self.h_guard(w) { return; }
         let (i, step, _) = unpack(w);
         let lt = self.lt(i);
+        if self.stop_for_checkpoint(i, lt) { return; }
         if self.live.gate_of[lt] != 255 {
             self.a.flags[i] |= flag::EXITED;
             self.a.gate[i] = self.live.gate_of[lt];
@@ -1224,6 +1406,7 @@ impl Ctx<'_> {
             a.kind[j] = INFECTED;
             a.timer[j] = self.p.turn_min + self.rng.below(self.p.turn_span as u32) as u16;
             a.hit[j] = 12;
+            if self.rng.f32() < self.p.conceal_chance { a.flags[j] |= flag::CONCEALED; }
             a.behavior[j] = state::H_GRABBED;
             a.state_t[j] = hold;
             a.behavior[i] = state::Z_FEED;
@@ -1332,6 +1515,10 @@ impl Ctx<'_> {
     fn h_grabbed(&mut self, w: u32) {
         let (i, step, _) = unpack(w);
         if self.tick_timer(i, step) {
+            if self.a.flags[i] & flag::CONCEALED != 0 {
+                self.set(i, state::H_CONCEAL, 0);
+                return self.h_conceal(w);
+            }
             self.set(i, state::H_ALERT, 90);
             self.h_alert(w);
         }
@@ -1529,6 +1716,8 @@ impl Ctx<'_> {
         if self.live.rally.dist[lt] <= self.p.rally_reach && self.live.rally.dir[lt] != NONE {
             let d = self.live.rally.dir[lt];
             self.follow(i, d, 0.15);
+        } else if self.stop_for_checkpoint(i, lt) {
+            return;
         } else if self.live.gate_of[lt] != 255 {
             self.a.flags[i] |= flag::EXITED;
             self.a.gate[i] = self.live.gate_of[lt];
@@ -1571,12 +1760,18 @@ impl Ctx<'_> {
         let a = &*self.a;
         let valid = l != NO_AGENT && (l as usize) < a.len() && a.kind[l as usize] != ZOMBIE
             && a.flags[l as usize] & (flag::DEAD | flag::EXITED) == 0
-            && matches!(a.behavior[l as usize], state::H_LEAD | state::H_HOLD | state::H_FORTIFY);
+            && matches!(a.behavior[l as usize], state::H_LEAD | state::H_HOLD | state::H_FORTIFY | state::H_QUEUE);
         if !valid {
             self.a.leader[i] = NO_AGENT;
             return self.set(i, state::H_ALERT, 60);
         }
         let l = l as usize;
+        if self.a.behavior[l] == state::H_QUEUE {
+            // The leader is at a checkpoint: everyone queues on their own.
+            self.a.leader[i] = NO_AGENT;
+            self.set(i, state::H_EVAC, 0);
+            return self.h_evac(w);
+        }
         if self.a.behavior[l] != state::H_LEAD {
             // The leader made it into a holdout: everyone in.
             self.a.leader[i] = NO_AGENT;
@@ -1584,6 +1779,7 @@ impl Ctx<'_> {
             return self.h_rally(w);
         }
         let lt = self.lt(i);
+        if self.stop_for_checkpoint(i, lt) { return; }
         if self.live.gate_of[lt] != 255 {
             self.a.flags[i] |= flag::EXITED;
             self.a.gate[i] = self.live.gate_of[lt];
@@ -1660,6 +1856,122 @@ impl Ctx<'_> {
         self.mv(i, 0.25, step, false, None);
     }
 
+    // ------------------------------------------------------------ checkpoints & night
+
+    /// If this agent is in the inspection zone of a manned gate and hasn't been cleared,
+    /// put it in the queue. Returns true when it did.
+    fn stop_for_checkpoint(&mut self, i: usize, lt: usize) -> bool {
+        if self.a.flags[i] & flag::CLEARED != 0 || self.live.evac.dist[lt] > CHECK_ZONE { return false; }
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        let Some((k, _)) = self
+            .live
+            .checkpoints
+            .iter()
+            .enumerate()
+            .map(|(k, c)| (k, (c.gate.0 - x).powi(2) + (c.gate.1 - y).powi(2)))
+            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+        else { return false };
+        if self.live.checkpoints[k].guards == 0 { return false; }
+        self.set(i, state::H_QUEUE, self.p.inspect_ticks);
+        self.a.gate[i] = k as u8;
+        self.a.ability[i] = 0; // outbound
+        self.a.leader[i] = NO_AGENT;
+        true
+    }
+
+    /// Wait for inspection near the post; a zombie in sight breaks the queue.
+    fn h_queue(&mut self, w: u32) {
+        if self.h_guard(w) { return; }
+        let (i, step, full) = unpack(w);
+        let k = self.a.gate[i] as usize;
+        let Some(cp) = self.live.checkpoints.get(k) else { return self.set(i, state::H_ALERT, 60) };
+        let (px, py) = cp.post;
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        if (px - x).powi(2) + (py - y).powi(2) > 100.0 {
+            self.a.heading[i] = (py - y).atan2(px - x) + (self.rng.f32() - 0.5) * 0.6;
+            self.mv(i, 0.2, step, false, None);
+        }
+        if !self.tick_timer(i, step) { return; }
+        let inbound = self.a.ability[i] == 1;
+        let cp = &mut self.live.checkpoints[k];
+        if cp.guards > 0 {
+            cp.inspected += 1;
+            if self.a.kind[i] == INFECTED {
+                let p = if self.a.flags[i] & flag::CONCEALED != 0 { self.p.detect_concealed } else { self.p.detect_visible };
+                if self.rng.f32() < p {
+                    cp.caught += 1;
+                    let (name, caught) = (cp.name.clone(), cp.caught);
+                    self.a.flags[i] |= flag::DEAD;
+                    self.noise.push(Noise { x: px, y: py, r: self.p.gun_noise, kind: NoiseKind::Gunshot });
+                    if full {
+                        self.tracers.push(Tracer { x0: px, y0: py, x1: x, y1: y, t: 4 });
+                        self.live.splat(self.rng, x, y, 3.0);
+                    }
+                    self.events.push(format!("{name}: CHECKPOINT CAUGHT A BITTEN {} ({caught})", if inbound { "ARRIVAL" } else { "EVACUEE" }));
+                    return;
+                }
+            }
+        }
+        self.a.flags[i] |= flag::CLEARED;
+        if inbound { self.set(i, state::H_WANDER, 120) } else { self.set(i, state::H_EVAC, 0) }
+    }
+
+    /// Checkpoint guard: shoot what comes, stay at the post, slowly resupply.
+    fn h_sentry(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let k = self.a.ability[i] as usize;
+        let Some(cp) = self.live.checkpoints.get(k) else { return self.set(i, state::H_ALERT, 60) };
+        let ((px, py), (gx, gy)) = (cp.post, cp.gate);
+        let lt = self.lt(i);
+        if self.live.threat.dist[lt] <= THREAT_GATE + 4 {
+            if let Some((j, d2)) = self.nearest(i, ZOMBIE) {
+                if self.can_shoot(i, d2) { return self.shoot(w, j); }
+                if d2 < 16.0 { return self.flee_from(w, (j, d2)); }
+            }
+        }
+        if self.a.ammo[i] < self.p.guard_ammo && self.rng.f32() < 0.004 * step { self.a.ammo[i] += 1; }
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        if (px - x).powi(2) + (py - y).powi(2) > 16.0 {
+            self.a.heading[i] = (py - y).atan2(px - x);
+            self.mv(i, 0.4, step, false, None);
+        } else {
+            self.a.facing[i] = facing_from(self.a.facing[i], gx - x, gy - y);
+        }
+    }
+
+    /// Bitten and hiding it: sneak into a holdout if one is reachable, else make for a gate.
+    fn h_conceal(&mut self, w: u32) {
+        if self.h_guard(w) { return; }
+        let (i, step, _) = unpack(w);
+        let lt = self.lt(i);
+        if let Some(h) = self.live.holdout_at(lt) { return self.enter_hold(i, h); }
+        if self.stop_for_checkpoint(i, lt) { return; }
+        if self.live.gate_of[lt] != 255 {
+            self.a.flags[i] |= flag::EXITED;
+            self.a.gate[i] = self.live.gate_of[lt];
+            return;
+        }
+        let d = if self.live.rally.dist[lt] <= self.p.rally_reach && self.live.rally.dir[lt] != NONE {
+            self.live.rally.dir[lt]
+        } else {
+            self.live.evac.dir[lt]
+        };
+        if d != NONE { self.follow(i, d, 0.25); }
+        self.mv(i, self.p.evac_speed * 0.9, step, false, None);
+    }
+
+    /// Night: head indoors along the shelter field, then stay put.
+    fn h_shelter(&mut self, w: u32) {
+        if self.h_guard(w) { return; }
+        let (i, step, _) = unpack(w);
+        let lt = self.lt(i);
+        if self.live.indoor(lt) { return self.set(i, state::H_IDLE, 255); }
+        let d = self.live.shelter.dir[lt];
+        if d == NONE || self.night < 0.3 { return self.set(i, state::H_WANDER, 60); }
+        self.follow(i, d, 0.25);
+        self.mv(i, self.p.human_wander * 1.8, step, false, None);
+    }
+
     /// Brute smashing the barricade / fortified door at its goal tile.
     fn z_bash(&mut self, w: u32) {
         let (i, step, _) = unpack(w);
@@ -1695,7 +2007,9 @@ mod tests {
         let n = sim.agents.len();
         assert!(n > 60_000, "metro should hydrate 60k+ agents, got {n}");
         for _ in 0..60 { sim.step(); }
-        let before: f32 = { let t = sim.city_totals()[0]; t.0 + t.1 + t.2 };
+        // Checkpoint guards are tracked apart from the district buckets.
+        let guards = sim.agents.behavior.iter().filter(|&&b| b == state::H_GUARD).count() as f32;
+        let before: f32 = { let t = sim.city_totals()[0]; t.0 + t.1 + t.2 - guards };
         sim.set_focus(1);
         let metro = sim.buckets[0].totals();
         assert!((metro.0 + metro.1 + metro.2 - before).abs() < 1.0);
@@ -1830,6 +2144,51 @@ mod tests {
         for k in 0..sim.agents.len() {
             if sim.agents.behavior[k] == state::H_FOLLOW { assert_eq!(sim.agents.leader[k] as usize, lead_now); }
         }
+    }
+
+    #[test]
+    fn checkpoint_catches_hidden_bite_and_clears_healthy() {
+        let (mut sim, _, _) = lab();
+        sim.params.detect_concealed = 1.0;
+        let k = 0;
+        sim.spawn_guards(k, 3);
+        let cp = &sim.live.checkpoints[k];
+        let (px, py) = cp.post;
+        let (gx, gy) = cp.gate;
+        // Two evacuees a little further inside than the post, on the same avenue.
+        let n = ((px - gx).powi(2) + (py - gy).powi(2)).sqrt();
+        let (ix, iy) = ((px - gx) / n * 24.0, (py - gy) / n * 24.0);
+        let sick = sim.agents.push(px + ix, py + iy, INFECTED, flag::CONCEALED, 900, 0.0, 1) as usize;
+        sim.agents.behavior[sick] = state::H_EVAC;
+        let well = sim.agents.push(px + ix * 0.7, py + iy * 0.7, HUMAN, 0, 0, 0.0, 2) as usize;
+        sim.agents.behavior[well] = state::H_EVAC;
+        let mut queued = false;
+        for _ in 0..600 {
+            sim.step();
+            queued |= sim.agents.behavior.iter().any(|&b| b == state::H_QUEUE);
+        }
+        let cp = &sim.live.checkpoints[k];
+        assert!(queued, "evacuees queued at the checkpoint");
+        assert_eq!(cp.caught, 1, "the hidden bite was caught");
+        assert_eq!(cp.inspected, 2);
+        assert!(!sim.agents.kind.iter().any(|&k| k == INFECTED), "infected evacuee removed");
+        assert_eq!(sim.agents.len(), 3, "healthy evacuee left town; guards remain");
+    }
+
+    #[test]
+    fn people_head_indoors_at_night() {
+        let (mut sim, x, y) = lab();
+        sim.params.armed_frac = 0.0;
+        for k in 0..40 {
+            let i = sim.agents.push(x + (k % 10) as f32 * 6.0, y + (k / 10) as f32 * 2.0 - 3.0, HUMAN, 0, 0, 0.0, k as u8) as usize;
+            sim.agents.behavior[i] = state::H_WANDER;
+        }
+        let indoor = |s: &Sim| (0..s.agents.len()).filter(|&i| s.live.indoor(s.live.local_tile(s.agents.x[i], s.agents.y[i]))).count();
+        assert_eq!(indoor(&sim), 0);
+        sim.tick = (sim.params.day_ticks as f64 * 0.7) as u64; // 01:00
+        assert!(sim.night() > 0.99);
+        for _ in 0..900 { sim.step(); }
+        assert!(indoor(&sim) >= 30, "{} of 40 indoors", indoor(&sim));
     }
 
     #[test]

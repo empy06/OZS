@@ -144,8 +144,8 @@ impl Renderer {
             Mode::Tiles => self.fill_tiles(sim, lx0, ly0, lw, lh),
             Mode::Regional => self.fill_regional(sim, lx0, ly0, lw, lh),
         }
-        // Upscale + palette lookup.
-        let pal = &PALETTES[self.palette].rgb;
+        // Upscale + palette lookup (night is a palette change).
+        let pal = &crate::palette::with_night(self.palette, sim.night());
         let inv = 1.0 / scale;
         self.colmap.resize(fw, 0);
         for sx in 0..fw {
@@ -160,7 +160,20 @@ impl Renderer {
             }
         }
         if self.labels && cam.zoom >= 0.3 { self.building_labels(sim, cam, fb, fw, fh); }
+        if self.labels && cam.zoom >= 1.0 { self.checkpoint_labels(sim, cam, fb, fw, fh); }
         if cam.mode() != Mode::Sprites { self.city_labels(sim, cam, fb, fw, fh); }
+    }
+
+    fn checkpoint_labels(&self, sim: &Sim, cam: &Camera, fb: &mut [u32], fw: usize, fh: usize) {
+        for cp in &sim.live.checkpoints {
+            let (sx, sy) = cam.to_screen(cp.post.0, cp.post.1, fw, fh);
+            if sx < -200.0 || sy < -40.0 || sx > fw as f32 + 200.0 || sy > fh as f32 + 40.0 { continue; }
+            let text = format!("CHECKPOINT {} GUARDS  {}/{} CAUGHT", cp.guards, cp.caught, cp.inspected);
+            let tw = text_width(&text, 2) as i32;
+            let (x, y) = (sx as i32 - tw / 2, sy as i32 - 40);
+            fill_rect(fb, fw, fh, x - 4, y - 4, tw + 6, 18, 0x1c1b19);
+            draw_text(fb, fw, fh, x, y, &text, 2, if cp.guards > 0 { 0xfacc15 } else { 0xdc2626 });
+        }
     }
 
     /// Names of landmark buildings in view, centred on the building.
@@ -272,7 +285,8 @@ impl Renderer {
                         } else {
                             [0, slot::HUMAN_BODY, slot::HUMAN_HEAD, slot::HUMAN_BODY]
                         };
-                        if a.kind[j] == INFECTED && (tick + ph * 7) % 20 < 3 { map[1] = slot::BLOOD; map[3] = slot::BLOOD; }
+                        // Visible bites pulse red; hidden ones show nothing.
+                        if a.kind[j] == INFECTED && a.flags[j] & flag::CONCEALED == 0 && (tick + ph * 7) % 20 < 3 { map[1] = slot::BLOOD; map[3] = slot::BLOOD; }
                         if a.kind[j] != ZOMBIE && a.hit[j] > 0 && tick & 2 != 0 { map[1] = slot::BLOOD; map[3] = slot::BLOOD; }
                         if b == state::H_GRABBED && tick & 4 != 0 { map[1] = slot::BLOOD; map[3] = slot::BLOOD; }
                         if b == state::Z_SCREAM && tick & 4 != 0 { map[3] = slot::FLASH; }
@@ -489,15 +503,14 @@ pub fn hud_lines(sim: &Sim, cam: &Camera, fps: f32, speed: f32, paused: bool, pa
     let (h, i, z) = totals.iter().fold((0.0, 0.0, 0.0), |a, t| (a.0 + t.0, a.1 + t.1, a.2 + t.2));
     let (th, ti, tz) = sim.graph.in_transit();
     let t = &sim.timing;
-    let secs = sim.tick / 30;
     let hist = sim.agents.state_histogram();
     let states: Vec<String> = crate::agents::state::NAMES.iter().zip(hist).filter(|(_, n)| *n > 0).map(|(n, c)| format!("{n} {c}")).collect();
     vec![
         format!("WORLD {:.0} OK  {:.0} BITTEN  {:.0} ZOMBIES  {} IN TRANSIT", h, i, z, th + ti + tz),
         format!("{} LIVE: {} AGENTS  {} UPDATED THIS TICK", sim.world.cities[sim.live.city].name, sim.agents.len(), t.processed),
         format!("TICK {:.2} MS (GRID {:.2} FIELDS {:.2} AGENTS {:.2} SEP {:.2})", t.total, t.grid, t.fields, t.agents, t.separation),
-        format!("{} VIEW  {}X{} SPRITES  {}  SPEED {}X{}  {:.0} FPS  T+{}:{:02}", cam.mode().name(), sprite_n, sprite_n, PALETTES[palette].name,
-            speed, if paused { " PAUSED" } else { "" }, fps, secs / 60, secs % 60),
+        format!("{} VIEW  {}X{} SPRITES  {}  SPEED {}X{}  {:.0} FPS  {}{}", cam.mode().name(), sprite_n, sprite_n, PALETTES[palette].name,
+            speed, if paused { " PAUSED" } else { "" }, fps, sim.clock(), if sim.night() > 0.5 { " NIGHT" } else { "" }),
         format!("FSM: {}", states.join("  ")),
     ]
 }
