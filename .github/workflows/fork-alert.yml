@@ -1,0 +1,31 @@
+name: fork alert
+
+# GitHub doesn't send notifications when someone forks a repo, so this opens an
+# issue instead. New issues notify the repo owner (GitHub app / email / web bell).
+on:
+  fork:
+  workflow_dispatch: # "Run workflow" sends a test alert
+
+permissions:
+  issues: write
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Open an issue about the fork
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          FORK: ${{ github.event.forkee.full_name }}
+          FORK_URL: ${{ github.event.forkee.html_url }}
+          WHO: ${{ github.event.sender.login }}
+        run: |
+          if [ -z "$FORK" ]; then
+            title="Test: fork alerts are working"
+            body="This is a test from the **fork alert** workflow. Real alerts look like this, naming who forked the repo and linking to their copy. You can close this issue."
+          else
+            title="New fork: $FORK"
+            body=$(printf '@%s forked Open Zombie Sandbox.\n\nTheir copy: %s\n\nClose this issue whenever you like; it is only a notification.' "$WHO" "$FORK_URL")
+          fi
+          gh issue create --repo "$REPO" --title "$title" --body "$body"
