@@ -1,0 +1,68 @@
+# Legend: . empty   o head   H human body   z zombie body   c claw
+# Author facing north. E / S / W are baked by rotation at startup.
+
+[4x4 human.idle]
+. . . .
+. o o .
+H H H H
+. . . .
+
+[4x4 human.stepA]
+. . . .
+. o o .
+H H H .
+. . H .
+
+[4x4 human.stepB]
+. . . .
+. o o .
+. H H H
+. H . .
+
+[4x4 zombie.idle]
+c . . c
+c z z c
+. z z .
+. . . .
+
+[4x4 zombie.reachA]
+c . . .
+c z z c
+. z z .
+. . . .
+
+[4x4 zombie.reachB]
+. . . c
+c z z c
+. z z .
+. . . .
+
+[3x3 human.idle]
+. o .
+H H H
+. . .
+
+[3x3 human.stepA]
+. o .
+H H H
+H . .
+
+[3x3 human.stepB]
+. o .
+H H H
+. . H
+
+[3x3 zombie.idle]
+c . c
+c z c
+. z .
+
+[3x3 zombie.reachA]
+c . .
+c z c
+. z .
+
+[3x3 zombie.reachB]
+. . c
+c z c
+. z .

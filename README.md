@@ -1,0 +1,99 @@
+# Open Zombie Sandbox (OZS)
+
+![The four zoom levels: street-level sprites, 2-bit palette, whole-city tiles, regional heatmap](docs/zoom-levels.png)
+
+A top-down zombie outbreak sim in Rust: four cities with about 140,000 people, 62,000 of them simulated as live agents, plus 4×4 indexed sprites, semantic zoom and highway migration between cities.
+
+```
+cargo run --release --bin viewer          # window (minifb)
+cargo run --release --bin bench           # headless benchmark, 1,800 ticks
+cargo run --release --bin bench -- --ticks 10800 --states
+cargo run --release --bin bench -- --shots out/      # PNG at every zoom level
+cargo run --release --bin bench -- --video ozs.mp4   # scripted fly-through (needs ffmpeg)
+cargo test --release
+```
+
+**Viewer controls.** Drag to pan, scroll to zoom, right-click to drop a flare. Other keys:
+
+| Key | Action |
+|---|---|
+| WASD / arrows | pan |
+| Q E / − = | zoom |
+| 1 2 3 4 | jump to Metro, Harbor, Ridge, Pine |
+| Space | pause |
+| [ ] | speed (0.5× to 16×) |
+| P | 4-bit / 2-bit palette |
+| G | 4×4 / 3×3 sprites |
+| L | LOD on / off |
+
+If a `sprites.txt` exists in the working directory, the viewer loads it in place of the built-in table (`assets/sprites.txt`). Invalid tables are reported line by line, and the viewer falls back to the defaults.
+
+## Architecture (spec steps → modules)
+
+| Step | Module | What it does |
+|---|---|---|
+| 1. SoA + fixed timestep | `agents.rs`, `Sim::advance` | One `Vec` per field, a 131k preallocated pool, dense `u32` indices and swap-remove compaction. The 30 Hz accumulator clamps `dt` and caps steps per frame, and the renderer interpolates with `alpha`. |
+| 2. Uniform grid | `grid.rs` | Rebuilt every tick with a counting sort. Cells are 12 units, the sense radius, so every query reads its own cell plus the 8 around it. |
+| 3. Flow fields + instanced sprites | `flow.rs`, `render.rs` | Three fields per live city. Hunt leads zombies to humans; threat leads humans away from zombies; evac leads to the gates. Each field is an integration pass (BFS) plus a vector pass, rebuilt into a back buffer in 32k-node slices per tick, so it never causes a spike. |
+| 4. LOD + density buckets | `lod.rs`, `Sim::set_view` | Visible districts run at full rate with separation and walk cycles; off-screen districts run every 4th tick with a 4× step. Dormant cities are `f32` buckets per district (H/I/Z) with a mean-field bite/turn/diffusion model. |
+| 5. Macro graph + hydration | `macro_graph.rs`, `Sim::set_focus` | Highways are edges. People leave through gates as convoys, travel, and arrive either into buckets or as new agents (a breach event). Panning to another city dehydrates the old one into buckets and hydrates the new one from buckets (about 15–35 ms). |
+
+**Rendering.** Every mode writes palette slot indices into a low-res buffer, then one upscale pass maps slots to colours. That's why the palette swap is a single table change.
+
+| Mode | Zoom (px per unit) | Resolution | What it draws |
+|---|---|---|---|
+| Sprites | ≥ 1.5 | 1 px per unit | Terrain → decals → zombies → humans → alerts, read from the grid cells in view |
+| Tiles | ≥ 0.2 | 1 px per tile | Occupants by priority; dormant cities as a hashed density dither |
+| Regional | < 0.2 | 1 px per 4×4 tiles | Bayer-dithered heatmap in the same palette slots |
+
+## Behaviour FSM
+
+The life cycle (`kind`) is its own FSM:
+
+```
+HUMAN ──bite──► INFECTED ──timer──► ZOMBIE        (DEAD / EXITED are terminal flags)
+```
+
+Behaviour (`behavior: Vec<u8>`):
+
+```
+humans:   IDLE ⇄ WANDER        ALERT ──chance──► EVAC ──gate tile──► EXITED
+          any human state ──zombie in sight──► FLEE ──lost──► AVOID / ALERT ──timer──► WANDER
+                          ──threat field ≤ 4─► AVOID
+zombies:  WANDER ⇄ HUNT (hunt field has a direction)     LURED (flare within 240 units)
+          any zombie state ──human in sight──► CHASE ──lost──► HUNT / WANDER
+```
+
+**How a tick runs:**
+1. A dispatch pass applies the LOD stride and timers and steps the life cycle.
+2. It sorts the agents due this tick into one list per state.
+3. Each state runs as its own loop.
+
+Transitions are Mealy-style: the new state acts in the same tick, so nobody is processed twice. Each state's guard reads one byte of a flow field before running a grid query. A human queries only if the threat field puts a zombie within 8 tiles; a zombie queries only if the hunt field puts a healthy human within 10 tiles.
+
+## Benchmarks
+
+Measured on a 2-core 2.1 GHz Xeon container, single-threaded, with 62k agents in Metro, a 1280×720 view, seed 1 and 12 starting zombies. Runs repeat within about 2%.
+
+| Run | Before (if/else priority chain) | After (explicit FSM) |
+|---|---|---|
+| Full 6-minute outbreak, mean tick | 5.79 ms | **4.86 ms** (−16%) |
+| p99 tick | 9.0 ms | **7.1 ms** |
+| Early game (0–60 s, mostly wandering) | 4.42 ms | 4.50–4.59 ms (about the same) |
+| Late game (45k zombies, no humans left) | 7.16–7.23 ms | **4.20 ms** (−42%) |
+| LOD off, first 60 s | 18.1 ms | 17.8 ms |
+
+**LOD itself** gives 4.5 ms per tick (on) versus 17.6 ms (off), almost all of it from separation running only where sprites are visible.
+
+**Where the FSM gain comes from.** It comes from the zombie-state guard, not from grouping states into lists. With the guard switched off (`--no-zombie-gate`), the late game cost 10.5–12 ms. That run also formed hordes twice as dense (650 vs 311 agents per grid query), so dense zombie piles are the real cost driver. The FSM makes the guard natural, because each state knows which query it needs.
+
+## Known limits / next steps
+
+- **Off-screen hordes stack up**, since separation runs only on visible districts. Capping query work per cell, or adding cheap separation on the LOD stride, would bound the worst case.
+- **The dormant mean-field model is only roughly calibrated against the live sim.** An outbreak runs somewhat faster in buckets than in agents.
+- **Facings are 4-way**, baked by rotation. 8-way would need hand-drawn diagonal frames.
+- **No threading yet.** The per-state lists are the natural unit to split across cores: read the grid, write the agent's own slots, and queue cross-agent effects such as bites and kills.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE).

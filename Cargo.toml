@@ -1,0 +1,30 @@
+[package]
+name = "ozs"
+version = "0.1.0"
+edition = "2021"
+description = "Open Zombie Sandbox: a multi-city top-down zombie outbreak sim with SoA agents, flow fields, LOD and indexed 4x4 sprites."
+license = "MIT"
+repository = "https://github.com/empy06/OZS"
+
+[dependencies]
+minifb = { version = "0.28", optional = true }
+png = "0.17"
+
+[features]
+default = ["viewer"]
+viewer = ["dep:minifb"]
+
+[[bin]]
+name = "viewer"
+required-features = ["viewer"]
+
+[[bin]]
+name = "bench"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[profile.dev]
+opt-level = 2

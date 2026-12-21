@@ -1,0 +1,198 @@
+//! Headless runner: benchmark the tick, write PNG snapshots at each zoom level, or record
+//! a scripted fly-through video (needs `ffmpeg` on PATH).
+//!
+//!   cargo run --release --bin bench -- --ticks 1800
+//!   cargo run --release --bin bench -- --ticks 900 --no-lod
+//!   cargo run --release --bin bench -- --shots out/
+//!   cargo run --release --bin bench -- --video ozs.mp4
+
+use ozs::render::{draw_hud, hud_lines, Camera, Mode, Renderer, TILE_ZOOM};
+use ozs::sim::Sim;
+use ozs::sprites::SpriteBank;
+use std::io::Write;
+use std::time::Instant;
+
+const FW: usize = 1280;
+const FH: usize = 720;
+
+fn arg(args: &[String], name: &str) -> Option<String> {
+    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let seed: u64 = arg(&args, "--seed").and_then(|s| s.parse().ok()).unwrap_or(1);
+    let t = Instant::now();
+    let mut sim = Sim::new(seed);
+    println!("world + hydrate METRO: {} agents in {:.0} ms", sim.agents.len(), t.elapsed().as_secs_f64() * 1000.0);
+
+    if let Some(path) = arg(&args, "--video") {
+        video(&mut sim, &path);
+        return;
+    }
+
+    let ticks: usize = arg(&args, "--ticks").and_then(|s| s.parse().ok()).unwrap_or(1800);
+    sim.lod_enabled = !args.iter().any(|a| a == "--no-lod");
+    sim.params.zombie_gate = !args.iter().any(|a| a == "--no-zombie-gate");
+    let (cx, cy) = sim.world.cities[0].center_units();
+    let cam = Camera { cx, cy, zoom: 3.0 };
+    sim.set_view(Some(cam.view_rect(FW, FH)));
+
+    let mut totals = Vec::with_capacity(ticks);
+    let mut sums = [0.0f64; 5];
+    let mut processed = 0usize;
+    let mut window = 0.0f64;
+    let wall = Instant::now();
+    for k in 0..ticks {
+        sim.step();
+        let tm = sim.timing;
+        totals.push(tm.total);
+        sums[0] += tm.grid;
+        sums[1] += tm.fields;
+        sums[2] += tm.agents;
+        sums[3] += tm.separation;
+        sums[4] += tm.slow;
+        processed += tm.processed;
+        window += tm.total;
+        if (k + 1) % 1800 == 0 {
+            println!("window t+{:>3}s..{:>3}s  mean tick {:.3} ms  zombies live {}", (k + 1 - 1800) / 30, (k + 1) / 30, window / 1800.0,
+                sim.agents.kind.iter().filter(|&&k| k == 2).count());
+            window = 0.0;
+        }
+        if (k + 1) % 600 == 0 {
+            let c = sim.city_totals();
+            let line: Vec<String> = sim.world.cities.iter().zip(&c).map(|(ct, t)| format!("{} {:.0}/{:.0}/{:.0}", ct.name, t.0, t.1, t.2)).collect();
+            println!("t+{:>3}s  live {:>6}  {}  transit {:?}", (k + 1) / 30, sim.agents.len(), line.join("  "), sim.graph.in_transit());
+            if args.iter().any(|a| a == "--states") {
+                let h = sim.agents.state_histogram();
+                let s: Vec<String> = ozs::agents::state::NAMES.iter().zip(h).filter(|(_, n)| *n > 0).map(|(n, c)| format!("{n} {c}")).collect();
+                println!("         states: {}", s.join(", "));
+            }
+        }
+    }
+    let secs = wall.elapsed().as_secs_f64();
+    totals.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let n = ticks as f64;
+    let pct = |p: f64| totals[((totals.len() as f64 - 1.0) * p) as usize];
+    println!("\nLOD {}  ·  {} ticks in {:.2} s  ({:.0} ticks/s, {:.1}x real time at 30 Hz)", if sim.lod_enabled { "on" } else { "off" }, ticks, secs, n / secs, n / secs / 30.0);
+    println!("tick ms: mean {:.3}  p50 {:.3}  p99 {:.3}  max {:.3}", totals.iter().sum::<f64>() / n, pct(0.5), pct(0.99), pct(1.0));
+    println!("per system (mean ms): grid {:.3}  fields {:.3}  agents {:.3}  separation {:.3}  slow {:.3}", sums[0] / n, sums[1] / n, sums[2] / n, sums[3] / n, sums[4] / n);
+    if args.iter().any(|a| a == "--crowd") {
+        let g = &sim.live.grid;
+        let (mut tot, mut n) = (0usize, 0usize);
+        for k in 0..sim.agents.len() {
+            if sim.agents.kind[k] != 2 { continue; }
+            let mut c = 0;
+            g.for_neighbors(sim.agents.x[k], sim.agents.y[k], |_| c += 1);
+            tot += c;
+            n += 1;
+        }
+        println!("crowding: zombies see {:.1} agents per 3x3 grid query on average", tot as f64 / n.max(1) as f64);
+    }
+    println!("agents updated per tick: {:.0} of {} live", processed as f64 / n, sim.agents.len());
+
+    if let Some(dir) = arg(&args, "--shots") {
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut r = Renderer::new(&sim.world, SpriteBank::default_bank());
+        let mut fb = vec![0u32; FW * FH];
+        let (wx, wy) = sim.world.units();
+        let shots = [
+            ("1-sprites.png", Camera { cx, cy, zoom: 4.0 }, 0, 4),
+            ("2-sprites-2bit.png", Camera { cx, cy, zoom: 4.0 }, 1, 4),
+            ("3-sprites-3x3.png", Camera { cx, cy, zoom: 4.0 }, 0, 3),
+            ("4-tiles.png", Camera { cx, cy, zoom: 0.42 }, 0, 4),
+            ("5-regional.png", Camera { cx: wx * 0.5, cy: wy * 0.5, zoom: 0.155 }, 0, 4),
+        ];
+        for (name, cam, pal, n) in shots {
+            r.palette = pal;
+            r.sprite_n = n;
+            let t = Instant::now();
+            r.render(&sim, &cam, &mut fb, FW, FH);
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            let ev: Vec<String> = sim.events.iter().rev().take(3).rev().map(|e| e.text.clone()).collect();
+            draw_hud(&mut fb, FW, FH, &hud_lines(&sim, &cam, 60.0, 1.0, false, pal, n), &ev);
+            write_png(&format!("{dir}/{name}"), &fb);
+            println!("{name}: {} render {:.2} ms", cam.mode().name(), ms);
+        }
+    }
+}
+
+fn write_png(path: &str, fb: &[u32]) {
+    let f = std::fs::File::create(path).unwrap();
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(f), FW as u32, FH as u32);
+    enc.set_color(png::ColorType::Rgb);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut w = enc.write_header().unwrap();
+    w.write_image_data(&rgb(fb)).unwrap();
+}
+
+fn rgb(fb: &[u32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(fb.len() * 3);
+    for &p in fb { out.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]); }
+    out
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+fn ease(t: f32) -> f32 { let t = t.clamp(0.0, 1.0); t * t * (3.0 - 2.0 * t) }
+
+/// Scripted fly-through: street level in Metro → whole city → all four cities on fast
+/// forward → dive into Harbor (which hydrates on arrival) → street level there.
+fn video(sim: &mut Sim, path: &str) {
+    let mut ff = std::process::Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", &format!("{FW}x{FH}"), "-r", "30", "-i", "-",
+            "-c:v", "libx264", "-preset", "medium", "-tune", "animation", "-crf", "31", "-pix_fmt", "yuv420p", "-movflags", "+faststart", path])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("ffmpeg on PATH");
+    let mut stdin = ff.stdin.take().unwrap();
+    let mut r = Renderer::new(&sim.world, SpriteBank::default_bank());
+    let mut fb = vec![0u32; FW * FH];
+    let metro = sim.world.cities[0].center_units();
+    let (wx, wy) = sim.world.units();
+    let world_c = (wx * 0.5, wy * 0.5);
+    let harbor_c = sim.world.cities[1].center_units();
+    let hgate = sim.world.cities[1].gates[0].center; // Harbor's west gate (from Metro)
+    let harbor_street = (hgate.0 + 120.0, hgate.1);
+    // (seconds, ticks per frame)
+    // Pre-roll 90 s so the outbreak front is on screen from the first frame.
+    sim.set_view(Some(Camera { cx: metro.0, cy: metro.1, zoom: 4.0 }.view_rect(FW, FH)));
+    for _ in 0..2700 { sim.step(); }
+    let segs: [(f32, u32); 6] = [(9.0, 1), (7.0, 2), (12.0, 14), (6.0, 2), (8.0, 1), (5.0, 1)];
+    let total: f32 = segs.iter().map(|s| s.0).sum();
+    let frames = (total * 30.0) as usize;
+    let mut t_render = 0.0;
+    for f in 0..frames {
+        let t = f as f32 / 30.0;
+        let (mut acc, mut seg, mut u) = (0.0, 0, 0.0);
+        for (k, s) in segs.iter().enumerate() {
+            if t < acc + s.0 || k == segs.len() - 1 { seg = k; u = ((t - acc) / s.0).min(1.0); break; }
+            acc += s.0;
+        }
+        let cam = match seg {
+            0 => Camera { cx: metro.0 + u * 30.0, cy: metro.1, zoom: 4.0 },
+            1 => { let e = ease(u); Camera { cx: metro.0 + 30.0, cy: metro.1, zoom: (4.0f32.ln() + (0.38f32.ln() - 4.0f32.ln()) * e).exp() } }
+            2 => { let e = ease(u.min(0.25) * 4.0); Camera { cx: lerp(metro.0 + 30.0, world_c.0, e), cy: lerp(metro.1, world_c.1, e), zoom: (0.38f32.ln() + (0.155f32.ln() - 0.38f32.ln()) * e).exp() } }
+            3 => { let e = ease(u); Camera { cx: lerp(world_c.0, harbor_c.0, e), cy: lerp(world_c.1, harbor_c.1, e), zoom: (0.155f32.ln() + (0.5f32.ln() - 0.155f32.ln()) * e).exp() } }
+            4 => { let e = ease(u); Camera { cx: lerp(harbor_c.0, harbor_street.0, e), cy: lerp(harbor_c.1, harbor_street.1, e), zoom: (0.5f32.ln() + (3.5f32.ln() - 0.5f32.ln()) * e).exp() } }
+            _ => Camera { cx: harbor_street.0, cy: harbor_street.1, zoom: 3.5 },
+        };
+        if seg == 0 && f == 120 {
+            sim.drop_flare(metro.0 + 70.0, metro.1 - 40.0);
+        }
+        if cam.zoom >= TILE_ZOOM {
+            if let Some(ci) = sim.world.city_at_unit(cam.cx, cam.cy) { sim.set_focus(ci); }
+        }
+        sim.set_view(if cam.mode() == Mode::Sprites { Some(cam.view_rect(FW, FH)) } else { None });
+        for _ in 0..segs[seg].1 { sim.step(); }
+        sim.alpha = 0.0;
+        let tr = Instant::now();
+        r.render(sim, &cam, &mut fb, FW, FH);
+        t_render += tr.elapsed().as_secs_f64();
+        let ev: Vec<String> = sim.events.iter().rev().take(4).rev().map(|e| e.text.clone()).collect();
+        draw_hud(&mut fb, FW, FH, &hud_lines(sim, &cam, 30.0, segs[seg].1 as f32, false, 0, 4), &ev);
+        stdin.write_all(&rgb(&fb)).unwrap();
+    }
+    drop(stdin);
+    ff.wait().unwrap();
+    println!("video: {frames} frames, mean render {:.2} ms/frame, sim ended at t+{}s, {}", t_render * 1000.0 / frames as f64, sim.tick / 30, path);
+}
