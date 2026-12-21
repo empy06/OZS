@@ -667,6 +667,12 @@ impl Live {
         true
     }
     fn splat(&mut self, rng: &mut Rng, x: f32, y: f32, r: f32) {
+        self.spray(rng, x, y, r, decal::BLOOD, decal::BLOOD, 0.0);
+    }
+
+    /// Scatter decals around (x, y): each fleck is `alt` with probability `alt_share`, else
+    /// `main`. With `alt_share` 0 no extra random numbers are drawn, so blood stays identical.
+    fn spray(&mut self, rng: &mut Rng, x: f32, y: f32, r: f32, main: u8, alt: u8, alt_share: f32) {
         let w = self.s * 4;
         let (ux0, uy0) = (self.ox as f32 * TILE, self.oy as f32 * TILE);
         for _ in 0..(r * 3.0) as usize {
@@ -674,26 +680,20 @@ impl Live {
             let py = y + (rng.f32() - 0.5) * r;
             if self.solid(px, py) { continue; }
             let (lx, ly) = ((px - ux0) as usize, (py - uy0) as usize);
-            if lx < w && ly < w { self.decals[ly * w + lx] = decal::BLOOD; }
+            if lx < w && ly < w {
+                self.decals[ly * w + lx] = if alt_share > 0.0 && rng.f32() < alt_share { alt } else { main };
+            }
         }
     }
 
-    /// Robots don't bleed: a dark oil slick with flecks of scrap metal instead.
-    fn wreck(&mut self, rng: &mut Rng, x: f32, y: f32, r: f32) {
-        let w = self.s * 4;
-        let (ux0, uy0) = (self.ox as f32 * TILE, self.oy as f32 * TILE);
-        for _ in 0..(r * 3.0) as usize {
-            let px = x + (rng.f32() - 0.5) * r;
-            let py = y + (rng.f32() - 0.5) * r;
-            if self.solid(px, py) { continue; }
-            let (lx, ly) = ((px - ux0) as usize, (py - uy0) as usize);
-            if lx < w && ly < w { self.decals[ly * w + lx] = if rng.f32() < 0.3 { decal::SCRAP } else { decal::OIL }; }
-        }
-    }
-
-    /// The mark left where an agent of `kind` is killed or hit.
+    /// The mark left where an agent of `kind` is killed or hit: robots don't bleed (a dark
+    /// oil slick with flecks of scrap metal), aliens bleed acid green, everyone else red.
     fn remains(&mut self, rng: &mut Rng, x: f32, y: f32, r: f32, kind: u8) {
-        if kind == ROBOT { self.wreck(rng, x, y, r) } else { self.splat(rng, x, y, r) }
+        match kind {
+            ROBOT => self.spray(rng, x, y, r, decal::OIL, decal::SCRAP, 0.3),
+            ALIEN => self.spray(rng, x, y, r, decal::ACID, decal::ACID, 0.0),
+            _ => self.splat(rng, x, y, r),
+        }
     }
 }
 
@@ -702,6 +702,7 @@ pub mod decal {
     pub const BLOOD: u8 = 1;
     pub const OIL: u8 = 2;
     pub const SCRAP: u8 = 3;
+    pub const ACID: u8 = 4;
 }
 
 pub struct Tracer { pub x0: f32, pub y0: f32, pub x1: f32, pub y1: f32, pub t: u8 }
@@ -4147,43 +4148,43 @@ mod tests {
         }
     }
 
-    /// Decals within `r` world units of (x, y): (blood, oil + scrap).
-    fn decals_near(sim: &Sim, x: f32, y: f32, r: i32) -> (usize, usize) {
+    /// Decals within `r` world units of (x, y): (blood, oil + scrap, acid).
+    fn decals_near(sim: &Sim, x: f32, y: f32, r: i32) -> (usize, usize, usize) {
         let w = sim.live.s * 4;
         let (ux0, uy0) = (sim.live.ox as f32 * TILE, sim.live.oy as f32 * TILE);
         let (cx, cy) = ((x - ux0) as i32, (y - uy0) as i32);
-        let (mut blood, mut metal) = (0, 0);
+        let (mut blood, mut metal, mut acid) = (0, 0, 0);
         for dy in -r..=r {
             for dx in -r..=r {
                 let (lx, ly) = ((cx + dx) as usize, (cy + dy) as usize);
                 match sim.live.decals[ly * w + lx] {
                     decal::BLOOD => blood += 1,
                     decal::OIL | decal::SCRAP => metal += 1,
+                    decal::ACID => acid += 1,
                     _ => {}
                 }
             }
         }
-        (blood, metal)
+        (blood, metal, acid)
     }
 
     #[test]
-    fn robots_leave_oil_and_scrap_not_blood() {
-        for (kind, bleeds) in [(ROBOT, false), (CULTIST, true)] {
+    fn robots_leak_oil_and_aliens_bleed_acid() {
+        for (kind, want) in [(ROBOT, "metal"), (CULTIST, "blood"), (ALIEN, "acid")] {
             let (mut sim, x, y) = lab();
             sim.params.danger_weight = 0.0;
             let z = sim.agents.push(x, y, ZOMBIE, 0, 0, 0.0, 0) as usize;
             sim.agents.behavior[z] = state::Z_CHASE;
             let v = sim.agents.push(x + 1.0, y, kind, 0, 0, 0.0, 0) as usize;
-            sim.agents.behavior[v] = if kind == ROBOT { state::R_SCOUT } else { state::C_PATROL };
+            sim.agents.behavior[v] = match kind { ROBOT => state::R_SCOUT, ALIEN => state::A_LURK, _ => state::C_PATROL };
             sim.agents.cool[v] = 200; // can't strike back, so the only death is the victim's
             for _ in 0..3 { sim.step(); }
             assert!(sim.agents.kind.contains(&ZOMBIE), "the zombie should survive");
             assert!(sim.agents.kind.iter().all(|&k| k != kind), "the zombie should have killed it");
-            let (blood, metal) = decals_near(&sim, x, y, 6);
-            if bleeds {
-                assert!(blood > 0 && metal == 0, "cultist: blood {blood}, oil/scrap {metal}");
-            } else {
-                assert!(blood == 0 && metal > 0, "robot: blood {blood}, oil/scrap {metal}");
+            let (blood, metal, acid) = decals_near(&sim, x, y, 6);
+            let got = [("blood", blood), ("metal", metal), ("acid", acid)];
+            for (name, n) in got {
+                assert_eq!(n > 0, name == want, "{want} victim left blood {blood}, oil/scrap {metal}, acid {acid}");
             }
         }
     }
