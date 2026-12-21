@@ -245,7 +245,7 @@ Five factions share one hostility table (`agents::faction`), and by default ever
 
 None of these three spawn on their own. Use K, V and B in the viewer, or `Sim::spawn_cultists` / `spawn_aliens` / `spawn_robots`.
 
-Cities are now organic rather than a grid: an irregular outline with a ring road, radial avenues meeting at a central plaza, and side streets in between. The same populations live in less walkable space, so crowds are denser. That costs tick time: 8.0 ms mean against 4.7 ms on the grid cities, mostly in separation. Frame rate at 4× speed drops from 56–61 fps to 36–40.
+Cities are now organic rather than a grid: an irregular outline with a ring road, radial avenues meeting at a central plaza, and side streets in between. `SprawlConfig::footprint` (default 1.55) sets how far each city sprawls across its square. At 1.0 only 38% of a square was walkable (the grid used 84%), so the same populations were packed 2.2× tighter and a tick cost 8.0 ms. At 1.55 cities are 66% walkable with countryside corners, and a tick is back to 4.7–4.9 ms (grid: 4.6–4.8). At 4× speed every view runs at 58–63 fps.
 
 These came from the PlayG fork (TICKET-1628).
 
