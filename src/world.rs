@@ -4,6 +4,7 @@
 //! All city road lines sit on a shared global lattice (48 + 16k) so highways meet roads cleanly.
 
 use crate::buildings::Building;
+pub use crate::citygen::SprawlConfig;
 use crate::rng::Rng;
 
 pub const TILE: f32 = 4.0;

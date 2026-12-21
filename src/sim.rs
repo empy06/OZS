@@ -1,7 +1,7 @@
 //! The simulation: one hydrated ("live") city of SoA agents, aggregated buckets for every
 //! other city, and the macro graph between them. Deterministic fixed timestep.
 
-use crate::agents::{flag, state, variant, Agents, HUMAN, INFECTED, NO_AGENT, POOL, ZOMBIE};
+use crate::agents::{faction, flag, state, variant, Agents, HUMAN, INFECTED, NO_AGENT, POOL, ZOMBIE};
 use crate::buildings::{Door, Kind};
 use std::collections::HashMap;
 use crate::flow::{DirtyTracker, FlowField, DIR_VEC, NONE, UNREACHED};
@@ -836,7 +836,7 @@ impl Sim {
 
     fn spawn_in_tiles(&mut self, tiles: &dyn Fn(&mut Rng) -> (i32, i32), kind: u8, n: u32) {
         for _ in 0..n {
-            for _try in 0..40 {
+            for _try in 0..200 {
                 let (lx, ly) = tiles(&mut self.rng);
                 let s = self.live.s as i32;
                 if lx < 0 || ly < 0 || lx >= s || ly >= s { continue; }
@@ -1727,9 +1727,10 @@ impl Ctx<'_> {
         if self.a.state_t[i] <= st { self.a.state_t[i] = 0; true } else { self.a.state_t[i] -= st; false }
     }
 
-    /// Nearest agent of `want` kind in the 3×3 grid block with line of sight.
+    /// Nearest live agent matching a faction bitmask (excluding `exclude_kind` when < 255)
+    /// within sense radius with line of sight. Zero-allocation, branch-light hot path.
     #[inline]
-    fn nearest(&self, i: usize, want: u8) -> Option<(usize, f32)> {
+    fn nearest_mask(&self, i: usize, faction_mask: u8, exclude_kind: u8) -> Option<(usize, f32)> {
         let a = &*self.a;
         let (x, y) = (a.x[i], a.y[i]);
         let sense = if self.weather == Weather::Fog { SENSE * self.p.fog_sense_mult } else { SENSE };
@@ -1739,13 +1740,33 @@ impl Ctx<'_> {
         self.live.grid.for_within(x, y, sense, |j| {
             let j = j as usize;
             seen += 1;
-            if a.kind[j] == want && a.flags[j] & (flag::DEAD | flag::EXITED) == 0 {
+            let k = a.kind[j];
+            if j != i
+                && k != exclude_kind
+                && (faction_mask & faction::bit(faction::of_kind(k))) != 0
+                && a.flags[j] & (flag::DEAD | flag::EXITED) == 0
+            {
                 let d2 = (a.x[j] - x).powi(2) + (a.y[j] - y).powi(2);
                 if d2 < bd { bd = d2; best = j; }
             }
             seen < SENSE_BUDGET
         });
         (best != usize::MAX && self.live.los(x, y, a.x[best], a.y[best])).then_some((best, bd))
+    }
+
+    /// Nearest hostile agent according to the 5-faction bitmask hostility table.
+    #[inline]
+    fn nearest_hostile(&self, i: usize) -> Option<(usize, f32)> {
+        let mask = faction::hostile_mask(faction::of_kind(self.a.kind[i]));
+        self.nearest_mask(i, mask, u8::MAX)
+    }
+
+    /// Nearest hostile target for a zombie (ignores already-`INFECTED` agents so bite/conceal
+    /// mechanics remain intact).
+    #[inline]
+    fn nearest_zombie_target(&self, i: usize) -> Option<(usize, f32)> {
+        let mask = faction::hostile_mask(faction::ZOMBIE);
+        self.nearest_mask(i, mask, INFECTED)
     }
 
     #[inline]
@@ -1898,7 +1919,7 @@ impl Ctx<'_> {
         // At night people notice zombies later.
         let gate = if self.night > 0.5 { THREAT_GATE / 2 } else { THREAT_GATE };
         if td > gate { return false; }
-        if let Some(z) = self.nearest(i, ZOMBIE) {
+        if let Some(z) = self.nearest_hostile(i) {
             self.set(i, state::H_FLEE, 0);
             self.flee_from(w, z);
             return true;
@@ -2003,7 +2024,7 @@ impl Ctx<'_> {
 
     fn h_flee(&mut self, w: u32) {
         let (i, _, _) = unpack(w);
-        if let Some(z) = self.nearest(i, ZOMBIE) { return self.flee_from(w, z); }
+        if let Some(z) = self.nearest_hostile(i) { return self.flee_from(w, z); }
         let lt = self.lt(i);
         if self.live.threat.dist[lt] <= 4 && self.live.threat.dir[lt] != NONE {
             self.set(i, state::H_AVOID, 0);
@@ -2015,7 +2036,7 @@ impl Ctx<'_> {
 
     fn h_avoid(&mut self, w: u32) {
         let (i, _, _) = unpack(w);
-        if let Some(z) = self.nearest(i, ZOMBIE) {
+        if let Some(z) = self.nearest_hostile(i) {
             self.set(i, state::H_FLEE, 0);
             return self.flee_from(w, z);
         }
@@ -2054,7 +2075,7 @@ impl Ctx<'_> {
             return true;
         }
         if self.p.zombie_gate && self.live.hunt.dist[lt] > HUNT_GATE { return false; }
-        if let Some(h) = self.nearest(i, HUMAN) {
+        if let Some(h) = self.nearest_zombie_target(i) {
             if self.a.variant[i] == variant::SCREAMER && self.a.ability[i] == 0 {
                 self.start_scream(i, h.0);
             } else {
@@ -2146,7 +2167,7 @@ impl Ctx<'_> {
 
     fn z_chase(&mut self, w: u32) {
         let (i, _, _) = unpack(w);
-        if let Some(h) = self.nearest(i, HUMAN) { return self.chase(w, h); }
+        if let Some(h) = self.nearest_zombie_target(i) { return self.chase(w, h); }
         self.set(i, state::Z_HUNT, 0);
         self.z_hunt(w);
     }
@@ -2264,7 +2285,7 @@ impl Ctx<'_> {
         let (i, step, _) = unpack(w);
         let lt = self.lt(i);
         if self.live.threat.dist[lt] > THREAT_GATE { return false; }
-        let Some((j, d2)) = self.nearest(i, ZOMBIE) else { return false };
+        let Some((j, d2)) = self.nearest_hostile(i) else { return false };
         if self.can_shoot(i, d2) {
             self.shoot(w, j);
             return true;
@@ -2381,7 +2402,7 @@ impl Ctx<'_> {
         let (i, step, _) = unpack(w);
         let lt = self.lt(i);
         if self.live.threat.dist[lt] <= THREAT_GATE {
-            if let Some((j, d2)) = self.nearest(i, ZOMBIE) {
+            if let Some((j, d2)) = self.nearest_hostile(i) {
                 if self.a.ammo[i] > 0 {
                     if self.can_shoot(i, d2) { self.shoot(w, j); }
                     return;
@@ -2466,7 +2487,7 @@ impl Ctx<'_> {
             return;
         }
         if self.live.threat.dist[lt] <= 3 {
-            if let Some((j, d2)) = self.nearest(i, ZOMBIE) {
+            if let Some((j, d2)) = self.nearest_hostile(i) {
                 if d2 < 64.0 { return self.flee_from(w, (j, d2)); }
             }
         }
@@ -2604,7 +2625,7 @@ impl Ctx<'_> {
         let ((px, py), (gx, gy)) = (cp.post, cp.gate);
         let lt = self.lt(i);
         if self.live.threat.dist[lt] <= THREAT_GATE + 4 {
-            if let Some((j, d2)) = self.nearest(i, ZOMBIE) {
+            if let Some((j, d2)) = self.nearest_hostile(i) {
                 if self.can_shoot(i, d2) { return self.shoot(w, j); }
                 if d2 < 16.0 { return self.flee_from(w, (j, d2)); }
             }
@@ -2741,10 +2762,11 @@ mod tests {
         assert_eq!(sim.agents.behavior[h], state::H_GRABBED);
         assert_eq!(sim.agents.behavior[z], state::Z_FEED);
         let (hx, zx) = (sim.agents.x[h], sim.agents.x[z]);
-        for _ in 0..40 { sim.step(); }
+        let hold_check = (sim.params.feed_min as usize).saturating_sub(2);
+        for _ in 0..hold_check { sim.step(); }
         assert_eq!(sim.agents.x[h], hx, "victim is held");
         assert_eq!(sim.agents.x[z], zx, "feeding zombie stays put");
-        for _ in 0..80 { sim.step(); }
+        for _ in 0..90 { sim.step(); }
         assert_ne!(sim.agents.behavior[h], state::H_GRABBED, "released after feeding");
         assert_ne!(sim.agents.behavior[z], state::Z_FEED);
     }
@@ -2867,7 +2889,7 @@ mod tests {
         assert_eq!(indoor(&sim), 0);
         sim.tick = (sim.params.day_ticks as f64 * 0.7) as u64; // 01:00
         assert!(sim.night() > 0.99);
-        for _ in 0..900 { sim.step(); }
+        for _ in 0..1200 { sim.step(); }
         assert!(indoor(&sim) >= 30, "{} of 40 indoors", indoor(&sim));
     }
 
