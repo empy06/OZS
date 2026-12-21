@@ -175,6 +175,10 @@ pub struct Params {
     pub cult_convert_ticks: u16,
     pub cult_shrine_threshold: usize,
     pub max_shrines: usize,
+    /// Congregation cap: the cult stops converting at `cult_base_cap + cult_cap_per_shrine ×
+    /// shrines` live cultists, so it grows by raising shrines instead of snowballing.
+    pub cult_base_cap: usize,
+    pub cult_cap_per_shrine: usize,
     /// Aliens (Xenomorph-style capture + Hives) tuning knobs.
     pub alien_speed: f32,
     pub alien_carry_speed: f32,
@@ -285,9 +289,11 @@ impl Default for Params {
             cult_speed: 0.50,
             cult_replan_ticks: 45,
             cult_convert_range: 6.0,
-            cult_convert_ticks: 26,
+            cult_convert_ticks: 60,
             cult_shrine_threshold: 4,
             max_shrines: 8,
+            cult_base_cap: 50,
+            cult_cap_per_shrine: 40,
             alien_speed: 0.86,
             alien_carry_speed: 0.58,
             alien_capture_range: 4.5,
@@ -1801,9 +1807,11 @@ impl Sim {
 
         let night = self.night();
         let weather = self.weather;
+        let cult_cap = self.params.cult_base_cap + self.params.cult_cap_per_shrine * self.live.shrines.len();
+        let cult_room = self.agents.kind.iter().filter(|&&k| k == CULTIST).count() < cult_cap;
         let Sim { agents, live, rng, params, tracers, flares, lists, pending_noise, pending_events, pending_deploys, .. } = self;
         pending_deploys.clear();
-        let mut c = Ctx { a: agents, live, rng, p: params, tracers, flares: &flares[..], noise: pending_noise, events: pending_events, deploys: pending_deploys, tick, night, weather };
+        let mut c = Ctx { a: agents, live, rng, p: params, tracers, flares: &flares[..], noise: pending_noise, events: pending_events, deploys: pending_deploys, tick, night, weather, cult_room };
         let mut processed = 0;
         for (s, list) in lists.iter().enumerate() {
             processed += list.len();
@@ -2210,6 +2218,8 @@ struct Ctx<'a> {
     /// 0 day … 1 night.
     night: f32,
     weather: Weather,
+    /// False once the cult has reached its congregation cap this tick: no new conversions.
+    cult_room: bool,
 }
 
 /// Walking pace in a grid cell holding `n` agents (see COMFORT / CRUSH).
@@ -3833,8 +3843,9 @@ impl Ctx<'_> {
             self.a.ability[i] = self.p.cult_replan_ticks;
             return;
         }
-        // Look for a convertible Civilian not already captured by an Alien.
-        let victim = {
+        // Look for a convertible Civilian not already captured by an Alien (only while the
+        // congregation is below its cap).
+        let victim = if !self.cult_room { None } else {
             let a = &*self.a;
             let (x, y) = (a.x[i], a.y[i]);
             let sense = if self.weather == Weather::Fog { SENSE * self.p.fog_sense_mult } else { SENSE };
@@ -3963,6 +3974,11 @@ impl Ctx<'_> {
             && self.a.flags[tp as usize] & (flag::DEAD | flag::EXITED) == 0
             && self.a.behavior[tp as usize] != state::H_CAPTURED;
         if !valid {
+            self.a.partner[i] = NO_AGENT;
+            self.cult_replan(i);
+            return;
+        }
+        if !self.cult_room {
             self.a.partner[i] = NO_AGENT;
             self.cult_replan(i);
             return;
@@ -5120,6 +5136,37 @@ mod tests {
         assert!(veh.is_some(), "one zombie swipe must not destroy an armoured vehicle");
         let hp = sim.live.chassis[ci].hp;
         assert!(hp < max && hp > 0, "the swipe should dent the chassis: {hp}/{max}");
+    }
+
+
+    #[test]
+    fn cult_stops_converting_at_its_congregation_cap() {
+        // Same scene twice: 2 cultists among 30 idle people. Uncapped they convert; with the
+        // cap equal to their own number they must not convert anyone.
+        let peak_with_cap = |cap: usize| {
+            let (mut sim, x, y) = lab();
+            sim.params.danger_weight = 0.0;
+            sim.params.cult_base_cap = cap;
+            sim.params.cult_cap_per_shrine = 0;
+            sim.live.shrines.clear();
+            for k in 0..30 {
+                let h = sim.agents.push(x + (k % 10) as f32 * 3.0, y + (k / 10) as f32 * 3.0 - 3.0, HUMAN, 0, 0, 0.0, 0) as usize;
+                sim.agents.behavior[h] = state::H_IDLE;
+                sim.agents.state_t[h] = 255;
+            }
+            for k in 0..2 {
+                let c = sim.agents.push(x + k as f32 * 12.0, y + 1.0, CULTIST, 0, 0, 0.0, 0) as usize;
+                sim.agents.behavior[c] = state::C_PATROL;
+            }
+            let mut peak = 0;
+            for _ in 0..900 {
+                sim.step();
+                peak = peak.max(sim.agents.kind.iter().filter(|&&k| k == CULTIST).count());
+            }
+            peak
+        };
+        assert!(peak_with_cap(1000) > 2, "uncapped, the cult should convert someone");
+        assert_eq!(peak_with_cap(2), 2, "at its cap the cult must not convert anyone");
     }
 
 }

@@ -37,6 +37,7 @@ cargo test --release
 | K | spawn 5 cultists at the cursor |
 | V | spawn 5 aliens at the cursor |
 | B | spawn 5 robots at the cursor |
+| M | spawn an Army squad (4 infantry, 1 vehicle) at the cursor |
 
 If a `sprites.txt` exists in the working directory, the viewer loads it in place of the built-in table (`assets/sprites.txt`). Invalid tables are reported line by line, and the viewer falls back to the defaults.
 
@@ -237,13 +238,14 @@ These came from a fork (PlayG); merged in with no change to tick cost (5.4–5.8
 
 ## Factions and organic cities
 
-Five factions share one hostility table (`agents::faction`), and by default every faction is hostile to every other one. Survivors flee from and shoot at any hostile, not only zombies. Zombies kill non-human hostiles outright instead of infecting them.
+Six factions share one hostility table (`agents::faction`): civilians, zombies, cults, aliens, robots and the Army. By default every faction is hostile to every other one. Survivors flee from and shoot at any hostile, not only zombies. Zombies kill non-human hostiles outright instead of infecting them, except armoured vehicles, whose chassis takes the damage.
 
-- **Cults** (hybrid bounded GOAP + FSM): patrol, approach and convert humans, gather into congregations that raise Shrines, and retreat or fight when outnumbered.
+- **Cults** (hybrid bounded GOAP + FSM): patrol, approach and convert humans, gather into congregations that raise Shrines, and retreat or fight when outnumbered. Cultists blend into crowds while disguised, and chanting breaks the disguise. The congregation is capped at `cult_base_cap + cult_cap_per_shrine × shrines` (50 + 40 each, up to 8 shrines). Uncapped, the starter cult converted about 55k of Metro's 62k people in 3 minutes and wiped out the outbreak. With the cap it peaks around 370 and then fades as the zombies take over.
 - **Aliens:** lurk and ambush, capture humans and carry them to Hives, which incubate the hosts into new Aliens.
 - **Robots:** scout, harvest scenery for materials, return them to Factories that build more Robots, and shoot hostiles in range.
+- **Army:** infantry and armoured vehicles. Vehicles have chassis HP (`Live::chassis`) and return to their Outpost to repair and resupply.
 
-None of these three spawn on their own. Use K, V and B in the viewer, or `Sim::spawn_cultists` / `spawn_aliens` / `spawn_robots`.
+**Starter bases.** Every game seeds an Army outpost (12 infantry, 2 vehicles), an alien hive, a robot factory and a hidden cult shrine in separate quadrants of Metro (`Params::seed_same_city_bases`). More can be spawned with K, V, B and M in the viewer, or with `Sim::spawn_cultists` / `spawn_aliens` / `spawn_robots` / `spawn_army`.
 
 Cities are now organic rather than a grid: an irregular outline with a ring road, radial avenues meeting at a central plaza, and side streets in between. `SprawlConfig::footprint` (default 1.55) sets how far each city sprawls across its square. At 1.0 only 38% of a square was walkable (the grid used 84%), so the same populations were packed 2.2× tighter and a tick cost 8.0 ms. At 1.55 cities are 66% walkable with countryside corners, and a tick is back to 4.7–4.9 ms (grid: 4.6–4.8). At 4× speed every view runs at 58–63 fps.
 

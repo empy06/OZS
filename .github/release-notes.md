@@ -28,6 +28,7 @@ A console window opens next to the game; it shows any error messages.
 | K | Spawn 5 cultists at the mouse |
 | V | Spawn 5 aliens at the mouse |
 | B | Spawn 5 robots at the mouse |
+| M | Spawn an Army squad (4 soldiers, 1 armoured vehicle) at the mouse |
 | Esc | Quit |
 
 ## What's in it
@@ -36,7 +37,7 @@ A console window opens next to the game; it shows any error messages.
 - **Survivors** who flee, form squads behind armed leaders, rally to holdouts, barricade the doors, and queue at gate checkpoints where guards check for hidden bites.
 - **Zombies** that hunt by sound: Screamers summon hordes, Brutes smash barricades, Sprinters run you down, and feeding zombies pin their victims.
 - **Weather:** rain muffles sound and slows people outdoors; fog shortens how far everyone can see.
-- **Rival factions** you can unleash: Cults that convert survivors and raise shrines, Aliens that drag people to their hives, and Robots that strip the city to build more robots.
+- **Rival factions** with bases in Metro from the start: the Army with armoured vehicles, Cults that blend into crowds to convert survivors, Aliens that drag people to their hives, and Robots that strip the city to build more robots.
 - **God tools:** drop supply crates, start new outbreaks, or call in airstrikes.
 - **Day and night:** zombies are faster after dark and people shelter indoors.
 - **Crowds** that jostle, slow down in a crush, and steer away from danger.
