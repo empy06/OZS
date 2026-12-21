@@ -69,10 +69,15 @@ fn main() {
 
     let (cx, cy) = sim.world.cities[0].center_units();
     if args.iter().any(|a| a == "--factions") {
-        let sc = sim.spawn_cultists(cx - 24.0, cy - 16.0, 30);
-        let sa = sim.spawn_aliens(cx + 24.0, cy - 16.0, 20);
-        let sr = sim.spawn_robots(cx, cy + 24.0, 20);
-        println!("spawned factions: {sc} cultists, {sa} aliens, {sr} robots");
+        let (sx, sy) = sim.live.shrines.first().map(|b| (b.x, b.y)).unwrap_or((cx - 24.0, cy - 16.0));
+        let (hx, hy) = sim.live.hives.first().map(|b| (b.x, b.y)).unwrap_or((cx + 24.0, cy - 16.0));
+        let (fx, fy) = sim.live.factories.first().map(|b| (b.x, b.y)).unwrap_or((cx - 24.0, cy + 24.0));
+        let (ox, oy) = sim.live.outposts.first().map(|b| (b.x, b.y)).unwrap_or((cx + 24.0, cy + 24.0));
+        let sc = sim.spawn_cultists(sx, sy, 12);
+        let sa = sim.spawn_aliens(hx, hy, 8);
+        let sr = sim.spawn_robots(fx, fy, 8);
+        let sm = sim.spawn_army(ox, oy, 6, 1);
+        println!("spawned extra factions near bases: {sc} cultists, {sa} aliens, {sr} robots, {sm} army");
     }
     let cam = Camera { cx, cy, zoom: 3.0 };
     sim.set_view(Some(cam.view_rect(FW, FH)));
@@ -141,7 +146,11 @@ fn main() {
         if (k + 1) % 600 == 0 {
             let c = sim.city_totals();
             let line: Vec<String> = sim.world.cities.iter().zip(&c).map(|(ct, t)| format!("{} {:.0}/{:.0}/{:.0}", ct.name, t.0, t.1, t.2)).collect();
-            println!("t+{:>3}s  live {:>6}  {}  transit {:?}", (k + 1) / 30, sim.agents.len(), line.join("  "), sim.graph.in_transit());
+            let fc = sim.faction_counts();
+            println!(
+                "t+{:>3}s  live {:>6}  {}  factions(C/A/R/M)={}/{}/{}/{}  transit {:?}",
+                (k + 1) / 30, sim.agents.len(), line.join("  "), fc[2], fc[3], fc[4], fc[5], sim.graph.in_transit()
+            );
             if args.iter().any(|a| a == "--states") {
                 let h = sim.agents.state_histogram();
                 let s: Vec<String> = ozs::agents::state::NAMES.iter().zip(h).filter(|(_, n)| *n > 0).map(|(n, c)| format!("{n} {c}")).collect();
@@ -161,10 +170,11 @@ fn main() {
     let vc = sim.agents.variant_counts();
     println!("weather: {}  ·  variants (normal/screamer/brute/sprinter): {}/{}/{}/{}  ·  supply pickups: {}", sim.weather.name(), vc[0], vc[1], vc[2], vc[3], sim.supply_pickups);
     let fc = sim.faction_counts();
-    if fc[2] + fc[3] + fc[4] + sim.live.shrines.len() + sim.live.hives.len() + sim.live.factories.len() > 0 {
+    let veh_alive = sim.live.chassis.iter().filter(|c| c.alive).count();
+    if fc[2] + fc[3] + fc[4] + fc[5] + sim.live.shrines.len() + sim.live.hives.len() + sim.live.factories.len() + sim.live.outposts.len() > 0 {
         println!(
-            "factions: civ {}  zombie {}  cult {} (shrines {})  alien {} (hives {})  robot {} (factories {})",
-            fc[0], fc[1], fc[2], sim.live.shrines.len(), fc[3], sim.live.hives.len(), fc[4], sim.live.factories.len()
+            "factions: civ {}  zombie {}  cult {} (shrines {})  alien {} (hives {})  robot {} (factories {})  army {} (outposts {}, vehicles {})",
+            fc[0], fc[1], fc[2], sim.live.shrines.len(), fc[3], sim.live.hives.len(), fc[4], sim.live.factories.len(), fc[5], sim.live.outposts.len(), veh_alive
         );
     }
     if let Some(p) = json_path {

@@ -237,3 +237,37 @@ z z z
 . . c
 z z z
 z z .
+
+# Army infantry: helmeted soldier with shouldered silhouette.
+[4x4 army.idle]
+. o o .
+. H H .
+H H H H
+. H H .
+
+[4x4 army.stepA]
+. o o .
+H H H .
+. H H H
+. . H .
+
+[4x4 army.stepB]
+. o o .
+. H H H
+H H H .
+. H . .
+
+[3x3 army.idle]
+. o .
+H H H
+H . H
+
+[3x3 army.stepA]
+. o .
+H H H
+. . H
+
+[3x3 army.stepB]
+. o .
+H H H
+H . .
