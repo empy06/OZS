@@ -306,7 +306,25 @@ pub mod state {
     pub const WL_SCAVENGE: u8 = 78;
     pub const WL_FLANK: u8 = 79;
     pub const WL_FLEE: u8 = 80;
-    pub const COUNT: usize = 81;
+    /// Sentient Traffic / Rogue Cars (FSM: road-lane bias + panic ramming).
+    pub const RT_CRUISE: u8 = 81;
+    pub const RT_PANIC_RAM: u8 = 82;
+    pub const RT_ABANDONED: u8 = 83;
+    /// Pigeons (FSM: roof/sky swarms startled by gunfire/explosions).
+    pub const PG_ROOST: u8 = 84;
+    pub const PG_FLOCK: u8 = 85;
+    pub const PG_STARTLED: u8 = 86;
+    /// Time-Loop Tourist Bus (GOAP + FSM: routes landmarks & drops tourists).
+    pub const TB_ROUTE: u8 = 87;
+    pub const TB_DROPOFF: u8 = 88;
+    pub const TB_LOOP_RESET: u8 = 89;
+    /// Clowns / Mime Syndicate (GOAP + FSM: mime boxes & vehicle hijacking).
+    pub const MM_SNEAK: u8 = 90;
+    pub const MM_BOX: u8 = 91;
+    pub const MM_HIJACK: u8 = 92;
+    pub const MM_DRIVE: u8 = 93;
+    pub const MM_FLEE: u8 = 94;
+    pub const COUNT: usize = 95;
     pub const NAMES: [&str; COUNT] = [
         "IDLE", "WANDER", "ALERT", "FLEE", "AVOID", "EVAC", "Z-WANDER", "HUNT", "LURED", "CHASE",
         "GRABBED", "INVESTIGATE", "SCREAM", "FEED", "RALLY", "HOLD", "FORTIFY", "LEAD", "FOLLOW", "SIEGE", "BASH",
@@ -325,6 +343,10 @@ pub mod state {
         "SC-SCOUT", "SC-LOOT", "SC-HOARD", "SC-FLEE",
         "RP-HOLD", "RP-PUSH", "RP-REFORM",
         "WL-ROAM", "WL-SCAV", "WL-FLANK", "WL-FLEE",
+        "RT-CRUISE", "RT-RAM", "RT-ABAND",
+        "PG-ROOST", "PG-FLOCK", "PG-STARTL",
+        "TB-ROUTE", "TB-DROP", "TB-RESET",
+        "MM-SNEAK", "MM-BOX", "MM-HIJACK", "MM-DRIVE", "MM-FLEE",
     ];
 }
 
@@ -437,6 +459,10 @@ impl Agents {
             SCAVENGER => state::SC_SCOUT,
             RIOT_POLICE => state::RP_HOLD,
             WILDLIFE => state::WL_ROAM,
+            ROGUE_TRAFFIC => state::RT_CRUISE,
+            PIGEONS => state::PG_ROOST,
+            TOURIST_BUS => state::TB_ROUTE,
+            MIMES => state::MM_SNEAK,
             _ => state::H_WANDER,
         };
         let init_ammo = match kind {
@@ -449,6 +475,8 @@ impl Agents {
             SCAVENGER => 3,
             RIOT_POLICE => 5,
             WILDLIFE => 2,
+            PIGEONS => 1,
+            MIMES => 3,
             _ if flags & flag::ARMED != 0 => 6,
             _ => 0,
         };

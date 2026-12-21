@@ -52,6 +52,8 @@ pub mod tile {
     pub const QUARANTINE: u8 = 25;
     /// Scavenger safehouse stash (walkable, destructible).
     pub const SAFEHOUSE: u8 = 26;
+    /// Temporary invisible-wall flow-field blocker placed by Mimes (solid, destructible).
+    pub const MIME_BOX: u8 = 27;
 }
 
 /// Per-tile property bitflags for destructibility, harvesting, road surface,
@@ -81,6 +83,7 @@ pub const fn default_tile_flags(t: u8) -> u8 {
         tile::FIRE => tile_flag::DESTRUCTIBLE,
         tile::QUARANTINE => tile_flag::DESTRUCTIBLE | tile_flag::STRUCTURE,
         tile::SAFEHOUSE => tile_flag::DESTRUCTIBLE | tile_flag::STRUCTURE,
+        tile::MIME_BOX => tile_flag::DESTRUCTIBLE | tile_flag::STRUCTURE,
         _ => 0,
     }
 }
@@ -90,7 +93,7 @@ pub const fn default_tile_flags(t: u8) -> u8 {
 pub fn walkable(t: u8) -> bool {
     !matches!(
         t,
-        tile::LAND | tile::WALL | tile::BARRICADE | tile::HIGHWAY_H | tile::HIGHWAY_V | tile::TREE | tile::FURNITURE | tile::FORT | tile::QUARANTINE
+        tile::LAND | tile::WALL | tile::BARRICADE | tile::HIGHWAY_H | tile::HIGHWAY_V | tile::TREE | tile::FURNITURE | tile::FORT | tile::QUARANTINE | tile::MIME_BOX
     )
 }
 

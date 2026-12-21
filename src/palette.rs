@@ -55,7 +55,16 @@ pub mod slot {
     pub const FIRE_TILE: u8 = 47;
     pub const QUARANTINE_TILE: u8 = 48;
     pub const SAFEHOUSE_TILE: u8 = 49;
-    pub const COUNT: usize = 50;
+    pub const ROGUE_CAR: u8 = 50;
+    pub const ROGUE_TRIM: u8 = 51;
+    pub const PIGEON_BODY: u8 = 52;
+    pub const PIGEON_WING: u8 = 53;
+    pub const BUS_BODY: u8 = 54;
+    pub const BUS_WINDOW: u8 = 55;
+    pub const MIME_BODY: u8 = 56;
+    pub const MIME_STRIPE: u8 = 57;
+    pub const MIME_BOX_TILE: u8 = 58;
+    pub const COUNT: usize = 59;
 }
 
 pub struct Palette {
@@ -117,6 +126,15 @@ pub const URBAN_TRIAGE: Palette = Palette {
         0xf97316, // fire tile (vivid orange)
         0xfacc15, // quarantine barrier (caution yellow)
         0x57534e, // safehouse tile (crates / concrete)
+        0xdc2626, // rogue car hull (vivid red)
+        0xfef08a, // rogue car headlight/stripe
+        0x94a3b8, // pigeon body (slate blue-grey)
+        0xe2e8f0, // pigeon wingtip (pale grey-white)
+        0xe11d48, // tourist bus hull (crimson-rose)
+        0x38bdf8, // tourist bus window (bright sky)
+        0x18181b, // mime body (crisp black)
+        0xf8fafc, // mime stripe (bright white)
+        0xbae6fd, // mime box tile (faint shimmering invisible wall)
     ],
 };
 
@@ -130,6 +148,7 @@ pub const TWO_BIT: Palette = Palette {
         T[2], T[0], T[3], T[0], T[2], T[0], T[1], T[3], T[2], T[2], T[2], T[0], T[3], T[2],
         T[3], T[0], T[2], T[0], T[3], T[2], T[0], T[3],
         T[0], T[3], T[2], T[1], T[3], T[0], T[3], T[0], T[0], T[2], T[2],
+        T[3], T[0], T[1], T[0], T[2], T[0], T[3], T[0], T[1],
     ],
 };
 
@@ -151,8 +170,8 @@ pub fn with_night(p: usize, night: f32) -> [u32; slot::COUNT] {
     if night <= 0.0 { return base; }
     if p == 1 {
         if night < 0.5 { return base; }
-        //            empty land  asph  side  floor wall  barr  hbody hhead zbody zclaw blood flare flash civic park  cop   cbody cacc  abody aclaw rbody reye  harv  hive  fact  shrn  army  aacc  aveh  opst  tbody ttip  bbody bcore myc   sbody scap  sewer hzbd  hzvs  scbd  schd  rpbd  rpsh  wlbd  wley  fire  quar  safe
-        let map = [2usize, 2, 2, 2, 2, 3, 3, 0, 0, 1, 1, 3, 0, 0, 2, 2, 0, 1, 0, 1, 0, 1, 0, 2, 3, 3, 3, 1, 0, 1, 3, 3, 0, 1, 0, 3, 1, 0, 3, 0, 0, 1, 0, 2, 0, 2, 0, 0, 1, 2];
+        //            empty land  asph  side  floor wall  barr  hbody hhead zbody zclaw blood flare flash civic park  cop   cbody cacc  abody aclaw rbody reye  harv  hive  fact  shrn  army  aacc  aveh  opst  tbody ttip  bbody bcore myc   sbody scap  sewer hzbd  hzvs  scbd  schd  rpbd  rpsh  wlbd  wley  fire  quar  safe  rcar  rtrm  pgbd  pgwg  busb  busw  mmbd  mmst  mmbx
+        let map = [2usize, 2, 2, 2, 2, 3, 3, 0, 0, 1, 1, 3, 0, 0, 2, 2, 0, 1, 0, 1, 0, 1, 0, 2, 3, 3, 3, 1, 0, 1, 3, 3, 0, 1, 0, 3, 1, 0, 3, 0, 0, 1, 0, 2, 0, 2, 0, 0, 1, 2, 1, 0, 1, 0, 1, 0, 3, 0, 1];
         let mut out = base;
         for (k, m) in map.iter().enumerate() { out[k] = T[*m]; }
         return out;
@@ -162,9 +181,9 @@ pub fn with_night(p: usize, night: f32) -> [u32; slot::COUNT] {
     for (k, c) in out.iter_mut().enumerate() {
         let t = match k as u8 {
             slot::LAND | slot::ASPHALT | slot::SIDEWALK | slot::FLOOR | slot::CIVIC | slot::PARK | slot::HARVESTED => 0.7,
-            slot::WALL | slot::BARRICADE | slot::HIVE_TILE | slot::FACTORY_TILE | slot::SHRINE_TILE | slot::OUTPOST_TILE | slot::SEWER_TILE | slot::MYCELIUM_TILE | slot::QUARANTINE_TILE | slot::SAFEHOUSE_TILE => 0.6,
-            slot::HUMAN_BODY | slot::COP_BODY | slot::ZOMBIE_BODY | slot::CULT_BODY | slot::ALIEN_BODY | slot::ROBOT_BODY | slot::ARMY_BODY | slot::ARMY_VEH | slot::TENTACLE_BODY | slot::BLOB_BODY | slot::SPORE_BODY | slot::HAZMAT_BODY | slot::SCAV_BODY | slot::RIOT_BODY | slot::WILDLIFE_BODY => 0.3,
-            slot::HUMAN_HEAD | slot::ARMY_ACCENT | slot::SCAV_HOOD | slot::RIOT_SHIELD => 0.15,
+            slot::WALL | slot::BARRICADE | slot::HIVE_TILE | slot::FACTORY_TILE | slot::SHRINE_TILE | slot::OUTPOST_TILE | slot::SEWER_TILE | slot::MYCELIUM_TILE | slot::QUARANTINE_TILE | slot::SAFEHOUSE_TILE | slot::MIME_BOX_TILE => 0.6,
+            slot::HUMAN_BODY | slot::COP_BODY | slot::ZOMBIE_BODY | slot::CULT_BODY | slot::ALIEN_BODY | slot::ROBOT_BODY | slot::ARMY_BODY | slot::ARMY_VEH | slot::TENTACLE_BODY | slot::BLOB_BODY | slot::SPORE_BODY | slot::HAZMAT_BODY | slot::SCAV_BODY | slot::RIOT_BODY | slot::WILDLIFE_BODY | slot::ROGUE_CAR | slot::PIGEON_BODY | slot::BUS_BODY | slot::MIME_BODY => 0.3,
+            slot::HUMAN_HEAD | slot::ARMY_ACCENT | slot::SCAV_HOOD | slot::RIOT_SHIELD | slot::PIGEON_WING | slot::MIME_STRIPE => 0.15,
             _ => 0.0,
         };
         *c = mix(*c, dark, t * night);

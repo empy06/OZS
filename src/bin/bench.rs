@@ -8,7 +8,7 @@
 
 use ozs::agents::{flag, HUMAN, INFECTED, ZOMBIE};
 use ozs::render::{draw_hud, hud_lines, Camera, Mode, Renderer, TILE_ZOOM};
-use ozs::sim::{Sim, Weather};
+use ozs::sim::{FactionConfig, Sim, Weather};
 use ozs::sprites::SpriteBank;
 use std::io::Write;
 use std::time::Instant;
@@ -20,12 +20,67 @@ fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
 }
 
+fn parse_faction_config(args: &[String]) -> Option<FactionConfig> {
+    let preset = arg(args, "--preset");
+    let enable = arg(args, "--enable");
+    let disable = arg(args, "--disable");
+    let weight = arg(args, "--weight");
+    if preset.is_none() && enable.is_none() && disable.is_none() && weight.is_none() {
+        return None;
+    }
+    let mut cfg = if let Some(name) = preset {
+        FactionConfig::from_preset_name(&name)
+            .unwrap_or_else(|| panic!("unknown --preset '{name}' (expected outbreak|5way|chaos)"))
+    } else {
+        FactionConfig::default()
+    };
+    if let Some(list) = enable {
+        for part in list.split(',') {
+            let f = FactionConfig::faction_id_by_name(part)
+                .unwrap_or_else(|| panic!("unknown faction '{part}' in --enable"));
+            cfg.set_enabled(f, true);
+        }
+    }
+    if let Some(list) = disable {
+        for part in list.split(',') {
+            let f = FactionConfig::faction_id_by_name(part)
+                .unwrap_or_else(|| panic!("unknown faction '{part}' in --disable"));
+            cfg.set_enabled(f, false);
+        }
+    }
+    if let Some(list) = weight {
+        for pair in list.split(',') {
+            let (name, val) = pair.split_once('=')
+                .unwrap_or_else(|| panic!("invalid --weight '{pair}' (expected FACTION=FLOAT)"));
+            let f = FactionConfig::faction_id_by_name(name)
+                .unwrap_or_else(|| panic!("unknown faction '{name}' in --weight"));
+            let w: f32 = val.parse()
+                .unwrap_or_else(|_| panic!("invalid weight '{val}' for faction '{name}'"));
+            cfg.set_weight(f, w);
+        }
+    }
+    Some(cfg)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let seed: u64 = arg(&args, "--seed").and_then(|s| s.parse().ok()).unwrap_or(1);
+    let chaos_hostility = args.iter().any(|a| a == "--chaos");
+    let faction_cfg = parse_faction_config(&args);
     let t = Instant::now();
-    let mut sim = Sim::new(seed);
-    println!("world + hydrate METRO: {} agents in {:.0} ms", sim.agents.len(), t.elapsed().as_secs_f64() * 1000.0);
+    let mut sim = if let Some(cfg) = faction_cfg {
+        Sim::new_with_config(seed, cfg, chaos_hostility)
+    } else {
+        let mut s = Sim::new(seed);
+        if chaos_hostility { s.set_all_vs_all_chaos(true); }
+        s
+    };
+    println!(
+        "world + hydrate METRO ({}): {} agents in {:.0} ms",
+        sim.params.factions.preset_label(),
+        sim.agents.len(),
+        t.elapsed().as_secs_f64() * 1000.0
+    );
 
     if let Some(path) = arg(&args, "--video") {
         video(&mut sim, &path);
@@ -68,8 +123,7 @@ fn main() {
     let danger_overlay = args.iter().any(|a| a == "--danger-overlay");
 
     let (cx, cy) = sim.world.cities[0].center_units();
-    if args.iter().any(|a| a == "--chaos") {
-        sim.set_all_vs_all_chaos(true);
+    if chaos_hostility {
         println!("hostility: ALL-VS-ALL CHAOS enabled");
     }
     if args.iter().any(|a| a == "--factions") {
@@ -89,7 +143,11 @@ fn main() {
         let srp = sim.spawn_riot_police(cx, cy - 20.0, 6);
         let swl = sim.spawn_wildlife(cx + 40.0, cy + 28.0, 8);
         let sfi = sim.ignite_fire(cx - 12.0, cy - 36.0, 1);
-        println!("spawned extra factions near bases: {sc} cultists, {sa} aliens, {sr} robots, {sm} army, {st} tentacle, {sb} blob, {smy} myc tiles, {shz} hazmat, {ssc} scav, {srp} riot, {swl} wildlife, {sfi} fires");
+        let srt = sim.spawn_rogue_traffic(cx - 32.0, cy + 16.0, 4);
+        let spg = sim.spawn_pigeons(cx + 10.0, cy - 10.0, 16);
+        let stb = sim.spawn_tourist_bus(cx + 24.0, cy + 8.0, 1);
+        let smm = sim.spawn_mimes(cx - 16.0, cy + 24.0, 6);
+        println!("spawned extra factions near bases: {sc} cultists, {sa} aliens, {sr} robots, {sm} army, {st} tentacle, {sb} blob, {smy} myc tiles, {shz} hazmat, {ssc} scav, {srp} riot, {swl} wildlife, {sfi} fires, {srt} rogue, {spg} pigeons, {stb} bus, {smm} mimes");
     }
     let cam = Camera { cx, cy, zoom: 3.0 };
     sim.set_view(Some(cam.view_rect(FW, FH)));
@@ -187,11 +245,13 @@ fn main() {
     println!("weather: {}  ·  variants (normal/screamer/brute/sprinter): {}/{}/{}/{}  ·  supply pickups: {}", sim.weather.name(), vc[0], vc[1], vc[2], vc[3], sim.supply_pickups);
     let fc = sim.faction_counts();
     let veh_alive = sim.live.chassis.iter().filter(|c| c.alive).count();
-    if fc[2] + fc[3] + fc[4] + fc[5] + sim.live.shrines.len() + sim.live.hives.len() + sim.live.factories.len() + sim.live.outposts.len() > 0 {
+    let extra_sum: usize = fc[2..].iter().sum();
+    if extra_sum + sim.live.shrines.len() + sim.live.hives.len() + sim.live.factories.len() + sim.live.outposts.len() > 0 {
         println!(
-            "factions: civ {}  zombie {}  cult {} (shrines {})  alien {} (hives {})  robot {} (factories {})  army {} (outposts {}, vehicles {})  tent {}  blob {}  myc {} (tiles {})  hazmat {} (fires {}, quar {})  scav {} (safe {})  riot {} (crush {})  wildlife {}",
+            "factions: civ {}  zombie {}  cult {} (shrines {})  alien {} (hives {})  robot {} (factories {})  army {} (outposts {}, vehicles {})  tent {}  blob {}  myc {} (tiles {})  hazmat {} (fires {}, quar {})  scav {} (safe {})  riot {} (crush {})  wildlife {}  rogue {}  pigeons {}  bus {} (drops {})  mimes {} (boxes {}, hijacks {})",
             fc[0], fc[1], fc[2], sim.live.shrines.len(), fc[3], sim.live.hives.len(), fc[4], sim.live.factories.len(), fc[5], sim.live.outposts.len(), veh_alive, fc[6], fc[7], fc[16], sim.live.mycelium_tiles,
-            fc[8], sim.live.fires.len(), sim.live.quarantines.len(), fc[9], sim.live.safehouses.len(), fc[10], sim.live.riot_crush_events, fc[11]
+            fc[8], sim.live.fires.len(), sim.live.quarantines.len(), fc[9], sim.live.safehouses.len(), fc[10], sim.live.riot_crush_events, fc[11],
+            fc[12], fc[13], fc[14], sim.live.tourist_dropoffs, fc[15], sim.live.mime_boxes.len(), sim.live.mime_hijacks
         );
         println!(
             "early-match survival: cult {}->{} (min {})  alien {}->{}  robot {}->{}  army {}->{}",

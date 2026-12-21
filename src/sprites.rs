@@ -29,11 +29,15 @@ pub const KIND_HAZMAT: usize = 11;
 pub const KIND_SCAVENGER: usize = 12;
 pub const KIND_RIOT: usize = 13;
 pub const KIND_WILDLIFE: usize = 14;
-pub const KINDS: [&str; 15] = [
+pub const KIND_ROGUE_CAR: usize = 15;
+pub const KIND_PIGEON: usize = 16;
+pub const KIND_BUS: usize = 17;
+pub const KIND_MIME: usize = 18;
+pub const KINDS: [&str; 19] = [
     "human", "zombie", "screamer", "brute", "cultist", "alien", "robot", "army", "vehicle", "blob", "spore",
-    "hazmat", "scavenger", "riot", "wildlife",
+    "hazmat", "scavenger", "riot", "wildlife", "rogue_car", "pigeon", "bus", "mime",
 ];
-pub const FRAMES: [[&str; 3]; 15] = [
+pub const FRAMES: [[&str; 3]; 19] = [
     ["idle", "stepA", "stepB"],
     ["idle", "reachA", "reachB"],
     ["idle", "reachA", "reachB"],
@@ -49,6 +53,10 @@ pub const FRAMES: [[&str; 3]; 15] = [
     ["idle", "stepA", "stepB"],
     ["idle", "stepA", "stepB"],
     ["idle", "reachA", "reachB"],
+    ["idle", "stepA", "stepB"],
+    ["idle", "reachA", "reachB"],
+    ["idle", "stepA", "stepB"],
+    ["idle", "stepA", "stepB"],
 ];
 pub const FACINGS: usize = 4; // N, E, S, W
 
@@ -86,10 +94,10 @@ impl SpriteBank {
 fn symbol(kind: usize, ch: char) -> Option<u8> {
     match (kind, ch) {
         (_, '.') => Some(Slot::Empty as u8),
-        (KIND_HUMAN | KIND_CULTIST | KIND_ARMY | KIND_VEHICLE | KIND_HAZMAT | KIND_SCAVENGER | KIND_RIOT, 'H') => Some(Slot::Body as u8),
-        (KIND_HUMAN | KIND_CULTIST | KIND_ARMY | KIND_VEHICLE | KIND_HAZMAT | KIND_SCAVENGER | KIND_RIOT, 'o') => Some(Slot::Head as u8),
-        (KIND_ZOMBIE | KIND_SCREAMER | KIND_BRUTE | KIND_ALIEN | KIND_ROBOT | KIND_BLOB | KIND_SPORE | KIND_WILDLIFE, 'z') => Some(Slot::Body as u8),
-        (KIND_ZOMBIE | KIND_SCREAMER | KIND_BRUTE | KIND_ALIEN | KIND_ROBOT | KIND_VEHICLE | KIND_BLOB | KIND_SPORE | KIND_RIOT | KIND_WILDLIFE, 'c') => Some(Slot::Claw as u8),
+        (KIND_HUMAN | KIND_CULTIST | KIND_ARMY | KIND_VEHICLE | KIND_HAZMAT | KIND_SCAVENGER | KIND_RIOT | KIND_ROGUE_CAR | KIND_BUS | KIND_MIME, 'H') => Some(Slot::Body as u8),
+        (KIND_HUMAN | KIND_CULTIST | KIND_ARMY | KIND_VEHICLE | KIND_HAZMAT | KIND_SCAVENGER | KIND_RIOT | KIND_ROGUE_CAR | KIND_BUS | KIND_MIME, 'o') => Some(Slot::Head as u8),
+        (KIND_ZOMBIE | KIND_SCREAMER | KIND_BRUTE | KIND_ALIEN | KIND_ROBOT | KIND_BLOB | KIND_SPORE | KIND_WILDLIFE | KIND_PIGEON, 'z') => Some(Slot::Body as u8),
+        (KIND_ZOMBIE | KIND_SCREAMER | KIND_BRUTE | KIND_ALIEN | KIND_ROBOT | KIND_VEHICLE | KIND_BLOB | KIND_SPORE | KIND_RIOT | KIND_WILDLIFE | KIND_ROGUE_CAR | KIND_PIGEON | KIND_BUS | KIND_MIME, 'c') => Some(Slot::Claw as u8),
         _ => None,
     }
 }
@@ -277,6 +285,21 @@ mod tests {
     fn phase3_faction_sprites_parse_and_rotate() {
         let b = SpriteBank::default_bank();
         for kind in [KIND_HAZMAT, KIND_SCAVENGER, KIND_RIOT, KIND_WILDLIFE] {
+            for frame in 0..3 {
+                let g4 = b.s4.get(kind, frame, 0);
+                assert_eq!(g4.len(), 16);
+                let mut rot = g4.to_vec();
+                for _ in 0..4 { rot = rotate_cw(&rot, 4); }
+                assert_eq!(rot, g4);
+                assert_eq!(b.s3.get(kind, frame, 0).len(), 9);
+            }
+        }
+    }
+
+    #[test]
+    fn phase4_faction_sprites_parse_and_rotate() {
+        let b = SpriteBank::default_bank();
+        for kind in [KIND_ROGUE_CAR, KIND_PIGEON, KIND_BUS, KIND_MIME] {
             for frame in 0..3 {
                 let g4 = b.s4.get(kind, frame, 0);
                 assert_eq!(g4.len(), 16);
