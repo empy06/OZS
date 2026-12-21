@@ -306,3 +306,71 @@ H o H
 . H .
 c o c
 H H H
+
+# Blob Monster: pulsing gelatinous mass with glowing core (c).
+[4x4 blob.idle]
+. z z .
+z c c z
+z c c z
+. z z .
+
+[4x4 blob.reachA]
+z z . .
+z c z z
+z z c z
+. z z .
+
+[4x4 blob.reachB]
+. . z z
+z z c z
+z c z z
+. z z .
+
+[3x3 blob.idle]
+. z .
+z c z
+. z .
+
+[3x3 blob.reachA]
+z z .
+z c z
+. z .
+
+[3x3 blob.reachB]
+. z z
+z c z
+z . .
+
+# Mycelium Spore-Walker: fungal cap (c) over hunched shambling husk (z).
+[4x4 spore.idle]
+. c c .
+c c c c
+. z z .
+. z z .
+
+[4x4 spore.reachA]
+c c . .
+c c c .
+. z z .
+z . z .
+
+[4x4 spore.reachB]
+. . c c
+. c c c
+. z z .
+. z . z
+
+[3x3 spore.idle]
+c c c
+. z .
+z . z
+
+[3x3 spore.reachA]
+c c .
+. z .
+z z .
+
+[3x3 spore.reachB]
+. c c
+. z .
+. z z

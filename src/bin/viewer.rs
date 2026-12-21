@@ -110,6 +110,19 @@ fn main() {
             let (wx, wy) = cam.to_world(mx, my, fw, fh);
             sim.spawn_army(wx, wy, 4, 1);
         }
+        if win.is_key_pressed(Key::T, KeyRepeat::No) {
+            let (wx, wy) = cam.to_world(mx, my, fw, fh);
+            sim.spawn_tentacle(wx, wy);
+        }
+        if win.is_key_pressed(Key::O, KeyRepeat::No) {
+            let (wx, wy) = cam.to_world(mx, my, fw, fh);
+            let mass = sim.params.blob_init_mass;
+            sim.spawn_blob(wx, wy, mass);
+        }
+        if win.is_key_pressed(Key::N, KeyRepeat::No) {
+            let (wx, wy) = cam.to_world(mx, my, fw, fh);
+            sim.seed_mycelium(wx, wy, 2);
+        }
         if win.is_key_pressed(Key::R, KeyRepeat::No) { sim.cycle_weather(); }
         if win.is_key_pressed(Key::H, KeyRepeat::No) { r.show_danger = !r.show_danger; }
 

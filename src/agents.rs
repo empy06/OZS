@@ -240,7 +240,23 @@ pub mod state {
     pub const M_RTB: u8 = 49;
     pub const M_ENGAGE: u8 = 50;
     pub const M_DEPLOY: u8 = 51;
-    pub const COUNT: usize = 52;
+    /// Tentacles (sewer/crack-anchored multi-segment chain FSM).
+    pub const T_DORMANT: u8 = 52;
+    pub const T_SENSE: u8 = 53;
+    pub const T_ERUPT: u8 = 54;
+    pub const T_SWEEP: u8 = 55;
+    pub const T_DRAG: u8 = 56;
+    pub const T_RETRACT: u8 = 57;
+    /// Blob Monster (large-entity chassis FSM).
+    pub const B_OOZE: u8 = 58;
+    pub const B_ENGULF: u8 = 59;
+    pub const B_DIGEST: u8 = 60;
+    pub const B_SPLIT: u8 = 61;
+    /// Mycelium / Spore-Walkers (grid-spreading fungus & reanimated corpses).
+    pub const S_SHAMBLE: u8 = 62;
+    pub const S_INFECT: u8 = 63;
+    pub const S_BLOOM: u8 = 64;
+    pub const COUNT: usize = 65;
     pub const NAMES: [&str; COUNT] = [
         "IDLE", "WANDER", "ALERT", "FLEE", "AVOID", "EVAC", "Z-WANDER", "HUNT", "LURED", "CHASE",
         "GRABBED", "INVESTIGATE", "SCREAM", "FEED", "RALLY", "HOLD", "FORTIFY", "LEAD", "FOLLOW", "SIEGE", "BASH",
@@ -252,6 +268,9 @@ pub mod state {
         "C-EVADE", "C-SCATTER",
         "M-PATROL", "M-ADVANCE", "M-SUPPRESS", "M-REGROUP", "M-RTB",
         "M-ENGAGE", "M-DEPLOY",
+        "T-DORMANT", "T-SENSE", "T-ERUPT", "T-SWEEP", "T-DRAG", "T-RETRACT",
+        "B-OOZE", "B-ENGULF", "B-DIGEST", "B-SPLIT",
+        "S-SHAMBLE", "S-INFECT", "S-BLOOM",
     ];
 }
 
@@ -357,12 +376,17 @@ impl Agents {
             ALIEN => state::A_LURK,
             ROBOT => state::R_SCOUT,
             ARMY => state::M_PATROL,
+            TENTACLE => state::T_DORMANT,
+            BLOB => state::B_OOZE,
+            MYCELIUM => state::S_SHAMBLE,
             _ => state::H_WANDER,
         };
         let init_ammo = match kind {
             ARMY => 12,
             ALIEN => 3,
             ROBOT => 4,
+            TENTACLE => 6,
+            MYCELIUM => 2,
             _ if flags & flag::ARMED != 0 => 6,
             _ => 0,
         };

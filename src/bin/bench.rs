@@ -77,7 +77,10 @@ fn main() {
         let sa = sim.spawn_aliens(hx, hy, 8);
         let sr = sim.spawn_robots(fx, fy, 8);
         let sm = sim.spawn_army(ox, oy, 6, 1);
-        println!("spawned extra factions near bases: {sc} cultists, {sa} aliens, {sr} robots, {sm} army");
+        let st = sim.spawn_tentacle(cx + 36.0, cy).is_some() as usize;
+        let sb = sim.spawn_blob(cx - 36.0, cy, sim.params.blob_init_mass).is_some() as usize;
+        let smy = sim.seed_mycelium(cx, cy + 36.0, 2);
+        println!("spawned extra factions near bases: {sc} cultists, {sa} aliens, {sr} robots, {sm} army, {st} tentacle, {sb} blob, {smy} myc tiles");
     }
     let cam = Camera { cx, cy, zoom: 3.0 };
     sim.set_view(Some(cam.view_rect(FW, FH)));
@@ -177,8 +180,8 @@ fn main() {
     let veh_alive = sim.live.chassis.iter().filter(|c| c.alive).count();
     if fc[2] + fc[3] + fc[4] + fc[5] + sim.live.shrines.len() + sim.live.hives.len() + sim.live.factories.len() + sim.live.outposts.len() > 0 {
         println!(
-            "factions: civ {}  zombie {}  cult {} (shrines {})  alien {} (hives {})  robot {} (factories {})  army {} (outposts {}, vehicles {})",
-            fc[0], fc[1], fc[2], sim.live.shrines.len(), fc[3], sim.live.hives.len(), fc[4], sim.live.factories.len(), fc[5], sim.live.outposts.len(), veh_alive
+            "factions: civ {}  zombie {}  cult {} (shrines {})  alien {} (hives {})  robot {} (factories {})  army {} (outposts {}, vehicles {})  tent {}  blob {}  myc {} (tiles {})",
+            fc[0], fc[1], fc[2], sim.live.shrines.len(), fc[3], sim.live.hives.len(), fc[4], sim.live.factories.len(), fc[5], sim.live.outposts.len(), veh_alive, fc[6], fc[7], fc[16], sim.live.mycelium_tiles
         );
         println!(
             "early-match survival: cult {}->{} (min {})  alien {}->{}  robot {}->{}  army {}->{}",

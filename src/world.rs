@@ -42,6 +42,10 @@ pub mod tile {
     pub const SHRINE: u8 = 20;
     /// Army Outpost / motor-pool pad (walkable).
     pub const OUTPOST: u8 = 21;
+    /// Sewer manhole / crack anchor for Tentacles (walkable, protected).
+    pub const SEWER: u8 = 22;
+    /// Mycelium fungal carpet (walkable, destructible; slows & panics visitors).
+    pub const MYCELIUM: u8 = 23;
 }
 
 /// Per-tile property bitflags for destructibility, harvesting, road surface,
@@ -66,6 +70,8 @@ pub const fn default_tile_flags(t: u8) -> u8 {
         tile::OUTPOST => tile_flag::ROAD | tile_flag::DESTRUCTIBLE | tile_flag::STRUCTURE,
         tile::HIVE | tile::FACTORY | tile::SHRINE => tile_flag::DESTRUCTIBLE | tile_flag::STRUCTURE,
         tile::GATE => tile_flag::ROAD | tile_flag::PROTECTED,
+        tile::SEWER => tile_flag::ROAD | tile_flag::PROTECTED,
+        tile::MYCELIUM => tile_flag::DESTRUCTIBLE,
         _ => 0,
     }
 }

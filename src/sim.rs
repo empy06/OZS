@@ -1,7 +1,7 @@
 //! The simulation: one hydrated ("live") city of SoA agents, aggregated buckets for every
 //! other city, and the macro graph between them. Deterministic fixed timestep.
 
-use crate::agents::{faction, flag, state, variant, Agents, ALIEN, ARMY, CULTIST, HUMAN, INFECTED, NO_AGENT, POOL, ROBOT, ZOMBIE};
+use crate::agents::{faction, flag, state, variant, Agents, ALIEN, ARMY, BLOB, CULTIST, HUMAN, INFECTED, MYCELIUM, NO_AGENT, POOL, ROBOT, TENTACLE, ZOMBIE};
 use crate::buildings::{Door, Kind};
 use std::collections::HashMap;
 use crate::flow::{DirtyTracker, FlowField, DIR_VEC, NONE, UNREACHED};
@@ -21,6 +21,12 @@ pub const SLOW_EVERY: u64 = 15;
 /// Sense radius; the grid cell equals it so a 3×3 query covers it.
 pub const SENSE: f32 = 12.0;
 pub const SEP_RADIUS: f32 = 2.6;
+/// Maximum fixed-size segment count per Tentacle chain.
+pub const TENTACLE_SEGS: usize = 6;
+/// Update interval for coarse mycelium spreading and corpse reanimation (1s at 30 Hz).
+pub const MYCELIUM_EVERY: u64 = 30;
+/// Cap on tracked biological corpses awaiting potential mycelium reanimation.
+pub const MAX_CORPSES: usize = 256;
 /// Flow-field node visits per field per tick.
 pub const FIELD_BUDGET: usize = 32_000;
 /// Healthy humans only run the local zombie query when the threat field says a zombie
@@ -207,6 +213,33 @@ pub struct Params {
     pub vehicle_ammo: u8,
     pub vehicle_hp: u16,
     pub max_outposts: usize,
+    /// Tentacles (sewer/crack-anchored multi-segment chain FSM).
+    pub tentacle_reach: f32,
+    pub tentacle_sense_range: f32,
+    pub tentacle_grapple_range: f32,
+    pub tentacle_vibration_thresh: f32,
+    pub tentacle_sense_ticks: u8,
+    pub tentacle_erupt_ticks: u8,
+    pub tentacle_sweep_ticks: u8,
+    pub tentacle_cooldown: u16,
+    pub tentacle_hp: u8,
+    /// Blob Monster (large-entity chassis FSM).
+    pub blob_speed: f32,
+    pub blob_init_mass: f32,
+    pub blob_mass_per_kill: f32,
+    pub blob_split_mass: f32,
+    pub blob_engulf_ticks: u8,
+    pub blob_digest_ticks: u8,
+    pub max_blobs: usize,
+    /// Mycelium / Spore-Walkers (coarse-grid spreading fungus & corpse reanimation).
+    pub mycelium_slow_mult: f32,
+    pub mycelium_panic_deposit: f32,
+    pub mycelium_spread_thresh: f32,
+    pub max_mycelium_tiles: usize,
+    pub corpse_ttl: u16,
+    pub spore_speed: f32,
+    pub spore_hp: u8,
+    pub spore_attack_range: f32,
 }
 
 impl Default for Params {
@@ -315,6 +348,30 @@ impl Default for Params {
             vehicle_ammo: 40,
             vehicle_hp: 18,
             max_outposts: 4,
+            tentacle_reach: 18.0,
+            tentacle_sense_range: 16.0,
+            tentacle_grapple_range: 4.5,
+            tentacle_vibration_thresh: 1.2,
+            tentacle_sense_ticks: 20,
+            tentacle_erupt_ticks: 12,
+            tentacle_sweep_ticks: 75,
+            tentacle_cooldown: 90,
+            tentacle_hp: 6,
+            blob_speed: 0.20,
+            blob_init_mass: 4.0,
+            blob_mass_per_kill: 1.5,
+            blob_split_mass: 10.0,
+            blob_engulf_ticks: 15,
+            blob_digest_ticks: 30,
+            max_blobs: 32,
+            mycelium_slow_mult: 0.55,
+            mycelium_panic_deposit: 1.2,
+            mycelium_spread_thresh: 0.22,
+            max_mycelium_tiles: 2400,
+            corpse_ttl: 600,
+            spore_speed: 0.24,
+            spore_hp: 2,
+            spore_attack_range: 4.5,
         }
     }
 }
@@ -461,6 +518,93 @@ impl Chassis {
     }
 }
 
+/// Fixed-size multi-segment Tentacle chain anchored in a sewer manhole or street crack.
+/// Zero heap allocations per chain.
+#[derive(Clone, Copy, Debug)]
+pub struct TentacleChain {
+    pub anchor_x: f32,
+    pub anchor_y: f32,
+    pub seg_x: [f32; TENTACLE_SEGS],
+    pub seg_y: [f32; TENTACLE_SEGS],
+    /// Normalized extension `[0.0, 1.0]` out of the anchor hole.
+    pub extend: f32,
+    pub sweep_angle: f32,
+    pub sweep_dir: f32,
+    pub alive: bool,
+}
+
+impl TentacleChain {
+    pub fn new(anchor_x: f32, anchor_y: f32, angle: f32) -> Self {
+        Self {
+            anchor_x,
+            anchor_y,
+            seg_x: [anchor_x; TENTACLE_SEGS],
+            seg_y: [anchor_y; TENTACLE_SEGS],
+            extend: 0.0,
+            sweep_angle: angle,
+            sweep_dir: 1.0,
+            alive: true,
+        }
+    }
+
+    /// Recompute segment positions along a whip-like curve (or taut line while dragging).
+    #[inline]
+    pub fn update_chain(&mut self, reach: f32, wave_phase: f32, taut: bool) {
+        let len = (reach * self.extend).max(0.0);
+        let (ca, sa) = (self.sweep_angle.cos(), self.sweep_angle.sin());
+        let (px, py) = (-sa, ca);
+        for k in 0..TENTACLE_SEGS {
+            let t = (k + 1) as f32 / TENTACLE_SEGS as f32;
+            let amp = if taut { 0.0 } else { (wave_phase + t * 2.6).sin() * 2.5 * t * self.extend };
+            self.seg_x[k] = self.anchor_x + ca * len * t + px * amp;
+            self.seg_y[k] = self.anchor_y + sa * len * t + py * amp;
+        }
+    }
+
+    #[inline]
+    pub fn tip(&self) -> (f32, f32) {
+        (self.seg_x[TENTACLE_SEGS - 1], self.seg_y[TENTACLE_SEGS - 1])
+    }
+}
+
+/// Recently deceased biological agent awaiting potential mycelium reanimation.
+#[derive(Clone, Copy, Debug)]
+pub struct Corpse {
+    pub x: f32,
+    pub y: f32,
+    pub ttl: u16,
+}
+
+#[inline]
+fn blob_chassis_from_mass(mass: f32, speed: f32) -> Chassis {
+    let radius = (2.0 + mass * 0.25).clamp(2.2, 6.0);
+    let half_extent = (radius * 0.7).clamp(1.5, 4.0);
+    let sprite_scale = (0.75 + mass * 0.12).clamp(0.8, 2.4);
+    let hp = (mass * 3.0).round().clamp(4.0, 200.0) as u16;
+    let max_hp = (mass * 4.0).round().clamp(6.0, 250.0) as u16;
+    Chassis {
+        hp,
+        max_hp,
+        radius,
+        half_extent,
+        mass,
+        turn_rate: 0.22,
+        speed: 0.0,
+        accel: 0.04,
+        road_speed: speed,
+        offroad_speed: speed,
+        max_speed: speed,
+        cargo: 0,
+        max_cargo: 20,
+        passengers: [NO_AGENT; MAX_PASSENGERS],
+        ram_cool: 0,
+        outpost: 0,
+        sprite_scale,
+        sprite_kind: crate::sprites::KIND_BLOB,
+        alive: true,
+    }
+}
+
 /// The hydrated city: tile walkability, flow fields, decals and the spatial grid.
 pub struct Live {
     pub city: usize,
@@ -524,6 +668,15 @@ pub struct Live {
     pub outposts: Vec<Outpost>,
     /// Shared large-entity chassis slots indexed by `Agents::chassis`.
     pub chassis: Vec<Chassis>,
+    /// Fixed-size multi-segment Tentacle chains anchored in sewer manholes/cracks.
+    pub tentacles: Vec<TentacleChain>,
+    /// Coarse mycelium fungal density grid (same `dw × dw` layout as `danger`).
+    pub mycelium_coarse: Vec<f32>,
+    mycelium_coarse_b: Vec<f32>,
+    /// Count of world tiles currently converted to `tile::MYCELIUM`.
+    pub mycelium_tiles: usize,
+    /// Biological corpses eligible for mycelium reanimation.
+    pub corpses: Vec<Corpse>,
 }
 
 impl Live {
@@ -660,6 +813,11 @@ impl Live {
             shrines: Vec::new(),
             outposts: Vec::new(),
             chassis: Vec::new(),
+            tentacles: Vec::new(),
+            mycelium_coarse: vec![0.0; dw * dw],
+            mycelium_coarse_b: vec![0.0; dw * dw],
+            mycelium_tiles: 0,
+            corpses: Vec::new(),
         }
     }
 
@@ -911,6 +1069,8 @@ pub struct Sim {
     pub noise_count: [u64; 4],
     pending_events: Vec<String>,
     pending_deploys: Vec<(f32, f32, u16)>,
+    pending_blob_splits: Vec<(f32, f32, f32)>,
+    pending_corpses: Vec<(f32, f32)>,
     compact_scratch: Vec<u32>,
     compact_remap: Vec<u32>,
     /// Checkpoint guards per city (dormant cities keep the number; the live city has agents).
@@ -981,6 +1141,8 @@ impl Sim {
             noise_count: [0; 4],
             pending_events: Vec::new(),
             pending_deploys: Vec::new(),
+            pending_blob_splits: Vec::new(),
+            pending_corpses: Vec::new(),
             compact_scratch: Vec::new(),
             compact_remap: Vec::with_capacity(POOL),
             guards: Vec::new(),
@@ -1469,6 +1631,84 @@ impl Sim {
     /// Place Army, Cult, Alien, and Robot starter bases (plus Zombie pockets) in distinct
     /// quadrants/sectors of the same starting city (Metro) with separation buffers so they
     /// don't overlap on tick 0.
+    /// Spawn a sewer-anchored Tentacle chain at `(x, y)` (snapped to the nearest walkable tile).
+    pub fn spawn_tentacle(&mut self, x: f32, y: f32) -> Option<usize> {
+        let (sx, sy) = self.nearest_walkable(x, y)?;
+        if self.agents.len() >= POOL { return None; }
+        let li = self.live.local_tile(sx, sy);
+        self.live.set_tile(li, tile::SEWER);
+        let ang = self.rng.angle();
+        let chain_idx = self.live.tentacles.len();
+        self.live.tentacles.push(TentacleChain::new(sx, sy, ang));
+        let ph = self.rng.below(256) as u8;
+        let idx = self.agents.push(sx, sy, TENTACLE, 0, 0, ang, ph) as usize;
+        self.agents.behavior[idx] = state::T_DORMANT;
+        self.agents.home[idx] = (chain_idx + 1) as u16;
+        self.agents.ammo[idx] = self.params.tentacle_hp;
+        self.agents.goal_x[idx] = sx;
+        self.agents.goal_y[idx] = sy;
+        Some(idx)
+    }
+
+    /// Spawn a Blob Monster backed by a reusable [`Chassis`] sized to `mass`.
+    pub fn spawn_blob(&mut self, x: f32, y: f32, mass: f32) -> Option<usize> {
+        let (sx, sy) = self.nearest_walkable(x, y)?;
+        if self.agents.len() >= POOL { return None; }
+        let blob_count = (0..self.agents.len())
+            .filter(|&i| self.agents.kind[i] == BLOB && self.agents.flags[i] & (flag::DEAD | flag::EXITED) == 0)
+            .count();
+        if blob_count >= self.params.max_blobs { return None; }
+        let ci = self.live.chassis.len();
+        if ci >= u16::MAX as usize { return None; }
+        self.live.chassis.push(blob_chassis_from_mass(mass.max(1.5), self.params.blob_speed));
+        let h = self.rng.angle();
+        let ph = self.rng.below(256) as u8;
+        let idx = self.agents.push(sx, sy, BLOB, 0, 0, h, ph) as usize;
+        self.agents.chassis[idx] = ci as u16;
+        self.agents.behavior[idx] = state::B_OOZE;
+        self.agents.goal_x[idx] = sx;
+        self.agents.goal_y[idx] = sy;
+        Some(idx)
+    }
+
+    /// Seed a spreading Mycelium patch centered on `(x, y)` and spawn 2 starter spore-walkers.
+    pub fn seed_mycelium(&mut self, x: f32, y: f32, radius_tiles: i32) -> usize {
+        let (tx0, ty0) = ((x * 0.25).floor() as i32, (y * 0.25).floor() as i32);
+        let mut stamped = 0usize;
+        let r2 = radius_tiles * radius_tiles;
+        for dy in -radius_tiles..=radius_tiles {
+            for dx in -radius_tiles..=radius_tiles {
+                if dx * dx + dy * dy > r2 { continue; }
+                let Some(li) = self.live.local_index(tx0 + dx, ty0 + dy) else { continue; };
+                if self.live.walk[li] == 0 { continue; }
+                if self.live.tile_flags[li] & tile_flag::PROTECTED != 0 { continue; }
+                if self.live.tiles[li] != tile::MYCELIUM {
+                    self.live.set_tile(li, tile::MYCELIUM);
+                    self.live.mycelium_tiles += 1;
+                    stamped += 1;
+                }
+            }
+        }
+        let (ox, oy) = (self.live.ox as f32 * TILE, self.live.oy as f32 * TILE);
+        let w = self.live.dw;
+        let cx = (((x - ox) / DANGER_CELL) as i32).clamp(0, w as i32 - 1) as usize;
+        let cy = (((y - oy) / DANGER_CELL) as i32).clamp(0, w as i32 - 1) as usize;
+        self.live.mycelium_coarse[cy * w + cx] = self.live.mycelium_coarse[cy * w + cx].max(0.8);
+        for _ in 0..2 {
+            if self.agents.len() >= POOL { break; }
+            let ox = (self.rng.f32() - 0.5) * 8.0;
+            let oy = (self.rng.f32() - 0.5) * 8.0;
+            if let Some((sx, sy)) = self.nearest_walkable(x + ox, y + oy) {
+                let h = self.rng.angle();
+                let ph = self.rng.below(256) as u8;
+                let idx = self.agents.push(sx, sy, MYCELIUM, 0, 0, h, ph) as usize;
+                self.agents.behavior[idx] = state::S_SHAMBLE;
+                self.agents.ammo[idx] = self.params.spore_hp;
+            }
+        }
+        stamped
+    }
+
     pub fn seed_same_city_bases(&mut self) {
         const BASE_SEP: f32 = 96.0;
         let c = self.world.cities[self.live.city].clone();
@@ -1557,6 +1797,40 @@ impl Sim {
                 let (zx, zy) = ((tx as f32 + 0.5) * TILE, (ty as f32 + 0.5) * TILE);
                 self.spawn_outbreak(zx, zy, 12);
                 placed.push((zx, zy));
+            }
+        }
+
+        // 6. Phase 2 grid-native horrors: 3 sewer Tentacles, 1 Blob Monster, 1 Mycelium patch.
+        for (px, py) in [(ctx - off - 28, cty), (ctx + off + 28, cty), (ctx - off - 28, cty - off - 24)] {
+            if let Some((tx, ty)) = self.find_base_tile(px, py, 24, |t, wx, wy| {
+                let (ux, uy) = ((wx as f32 + 0.5) * TILE, (wy as f32 + 0.5) * TILE);
+                matches!(t, tile::ROAD | tile::DASH_H | tile::DASH_V | tile::SIDEWALK) && far_enough(&placed, ux, uy)
+            }) {
+                let (sx, sy) = ((tx as f32 + 0.5) * TILE, (ty as f32 + 0.5) * TILE);
+                if self.spawn_tentacle(sx, sy).is_some() {
+                    placed.push((sx, sy));
+                }
+            }
+        }
+        if let Some((tx, ty)) = self.find_base_tile(ctx + off + 28, cty + off + 24, 24, |_, wx, wy| {
+            let (ux, uy) = ((wx as f32 + 0.5) * TILE, (wy as f32 + 0.5) * TILE);
+            far_enough(&placed, ux, uy)
+        }) {
+            let (bx, by) = ((tx as f32 + 0.5) * TILE, (ty as f32 + 0.5) * TILE);
+            let m = self.params.blob_init_mass;
+            if self.spawn_blob(bx, by, m).is_some() {
+                placed.push((bx, by));
+                self.log("BLOB MONSTER DETECTED".into());
+            }
+        }
+        if let Some((tx, ty)) = self.find_base_tile(ctx + off + 28, cty - off - 24, 24, |_, wx, wy| {
+            let (ux, uy) = ((wx as f32 + 0.5) * TILE, (wy as f32 + 0.5) * TILE);
+            far_enough(&placed, ux, uy)
+        }) {
+            let (mx, my) = ((tx as f32 + 0.5) * TILE, (ty as f32 + 0.5) * TILE);
+            if self.seed_mycelium(mx, my, 2) > 0 {
+                placed.push((mx, my));
+                self.log("MYCELIUM SPORE BLOOM".into());
             }
         }
         self.live.grid.rebuild(&self.agents.x, &self.agents.y);
@@ -1688,6 +1962,7 @@ impl Sim {
         self.flares.retain(|f| f.t > 0);
 
         self.update_structures();
+        self.update_mycelium();
         self.update_weather();
         self.update_supply_drops();
 
@@ -1740,6 +2015,109 @@ impl Sim {
         }
         if new_aliens > 0 { self.log(format!("HIVE INCUBATED {new_aliens} ALIEN(S)")); }
         if new_robots > 0 { self.log(format!("FACTORY BUILT {new_robots} ROBOT(S)")); }
+    }
+
+    /// Coarse-grid mycelium diffusion, fungal tile spreading, and corpse reanimation.
+    fn update_mycelium(&mut self) {
+        if self.tick % MYCELIUM_EVERY != 0 { return; }
+        let w = self.live.dw;
+        let has_active = self.live.mycelium_tiles > 0
+            || !self.live.corpses.is_empty()
+            || self.live.mycelium_coarse.iter().any(|&v| v > 0.05);
+        if !has_active { return; }
+
+        // 1. Diffuse & grow coarse fungal density (double-buffered).
+        {
+            let (src, dst) = (&self.live.mycelium_coarse, &mut self.live.mycelium_coarse_b);
+            for y in 0..w {
+                for x in 0..w {
+                    let c = y * w + x;
+                    let v = src[c];
+                    let l = if x > 0 { src[c - 1] } else { 0.0 };
+                    let r = if x + 1 < w { src[c + 1] } else { 0.0 };
+                    let u = if y > 0 { src[c - w] } else { 0.0 };
+                    let dn = if y + 1 < w { src[c + w] } else { 0.0 };
+                    let nmax = l.max(r).max(u).max(dn);
+                    let next = if v > 0.05 {
+                        (v * 0.94 + (l + r + u + dn) * 0.04 + 0.025).min(1.0)
+                    } else if nmax > 0.35 {
+                        (nmax * 0.35).min(1.0)
+                    } else {
+                        v * 0.9
+                    };
+                    dst[c] = next;
+                }
+            }
+        }
+        std::mem::swap(&mut self.live.mycelium_coarse, &mut self.live.mycelium_coarse_b);
+
+        // 2. Convert up to 2 walkable tiles per active coarse cell into MYCELIUM.
+        let spread_th = self.params.mycelium_spread_thresh;
+        let max_tiles = self.params.max_mycelium_tiles;
+        let tiles_per_cell = (DANGER_CELL / TILE) as i32;
+        if self.live.mycelium_tiles < max_tiles && tiles_per_cell > 0 {
+            let s = self.live.s as i32;
+            let mut added = 0usize;
+            for cy in 0..w {
+                if self.live.mycelium_tiles >= max_tiles { break; }
+                for cx in 0..w {
+                    if self.live.mycelium_tiles >= max_tiles { break; }
+                    let val = self.live.mycelium_coarse[cy * w + cx];
+                    if val < spread_th { continue; }
+                    let bx = cx as i32 * tiles_per_cell;
+                    let by = cy as i32 * tiles_per_cell;
+                    let mut stamped_here = 0usize;
+                    for _ in 0..4 {
+                        if stamped_here >= 2 || self.live.mycelium_tiles >= max_tiles { break; }
+                        let lx = bx + self.rng.below(tiles_per_cell as u32) as i32;
+                        let ly = by + self.rng.below(tiles_per_cell as u32) as i32;
+                        if lx < 0 || ly < 0 || lx >= s || ly >= s { continue; }
+                        let li = (ly * s + lx) as usize;
+                        if self.live.walk[li] == 0 || self.live.tiles[li] == tile::MYCELIUM { continue; }
+                        if self.live.tile_flags[li] & tile_flag::PROTECTED != 0 { continue; }
+                        self.live.set_tile(li, tile::MYCELIUM);
+                        self.live.mycelium_tiles += 1;
+                        stamped_here += 1;
+                        added += 1;
+                    }
+                    if added >= 64 { break; }
+                }
+            }
+        }
+
+        // 3. Decay corpses and reanimate those resting on mycelium into spore-walkers.
+        let (ox, oy) = (self.live.ox as f32 * TILE, self.live.oy as f32 * TILE);
+        let inv = 1.0 / DANGER_CELL;
+        let m = w as i32 - 1;
+        let mut reanimated = 0usize;
+        let mut idx = 0usize;
+        while idx < self.live.corpses.len() {
+            let corpse = self.live.corpses[idx];
+            if corpse.ttl <= MYCELIUM_EVERY as u16 {
+                self.live.corpses.swap_remove(idx);
+                continue;
+            }
+            let cx = (((corpse.x - ox) * inv) as i32).clamp(0, m) as usize;
+            let cy = (((corpse.y - oy) * inv) as i32).clamp(0, m) as usize;
+            let li = self.live.local_tile(corpse.x, corpse.y);
+            let on_myc = self.live.tiles[li] == tile::MYCELIUM || self.live.mycelium_coarse[cy * w + cx] >= 0.25;
+            if on_myc && self.agents.len() < POOL {
+                self.live.corpses.swap_remove(idx);
+                let h = self.rng.angle();
+                let ph = self.rng.below(256) as u8;
+                let ni = self.agents.push(corpse.x, corpse.y, MYCELIUM, 0, 0, h, ph) as usize;
+                self.agents.behavior[ni] = state::S_SHAMBLE;
+                self.agents.ammo[ni] = self.params.spore_hp;
+                self.agents.flash[ni] = 6;
+                reanimated += 1;
+                continue;
+            }
+            self.live.corpses[idx].ttl -= MYCELIUM_EVERY as u16;
+            idx += 1;
+        }
+        if reanimated > 0 {
+            self.log(format!("MYCELIUM REANIMATED {reanimated} SPORE-WALKER(S)"));
+        }
     }
 
     fn update_weather(&mut self) {
@@ -1914,9 +2292,11 @@ impl Sim {
 
         let night = self.night();
         let weather = self.weather;
-        let Sim { agents, live, rng, params, tracers, flares, lists, pending_noise, pending_events, pending_deploys, .. } = self;
+        let Sim { agents, live, rng, params, tracers, flares, lists, pending_noise, pending_events, pending_deploys, pending_blob_splits, pending_corpses, .. } = self;
         pending_deploys.clear();
-        let mut c = Ctx { a: agents, live, rng, p: params, tracers, flares: &flares[..], noise: pending_noise, events: pending_events, deploys: pending_deploys, tick, night, weather };
+        pending_blob_splits.clear();
+        pending_corpses.clear();
+        let mut c = Ctx { a: agents, live, rng, p: params, tracers, flares: &flares[..], noise: pending_noise, events: pending_events, deploys: pending_deploys, blob_splits: pending_blob_splits, corpses_out: pending_corpses, tick, night, weather };
         let mut processed = 0;
         for (s, list) in lists.iter().enumerate() {
             processed += list.len();
@@ -1973,6 +2353,19 @@ impl Sim {
                 state::M_RTB => for &w in list { c.m_rtb(w) },
                 state::M_ENGAGE => for &w in list { c.m_engage(w) },
                 state::M_DEPLOY => for &w in list { c.m_deploy(w) },
+                state::T_DORMANT => for &w in list { c.t_dormant(w) },
+                state::T_SENSE => for &w in list { c.t_sense(w) },
+                state::T_ERUPT => for &w in list { c.t_erupt(w) },
+                state::T_SWEEP => for &w in list { c.t_sweep(w) },
+                state::T_DRAG => for &w in list { c.t_drag(w) },
+                state::T_RETRACT => for &w in list { c.t_retract(w) },
+                state::B_OOZE => for &w in list { c.b_ooze(w) },
+                state::B_ENGULF => for &w in list { c.b_engulf(w) },
+                state::B_DIGEST => for &w in list { c.b_digest(w) },
+                state::B_SPLIT => for &w in list { c.b_split(w) },
+                state::S_SHAMBLE => for &w in list { c.s_shamble(w) },
+                state::S_INFECT => for &w in list { c.s_infect(w) },
+                state::S_BLOOM => for &w in list { c.s_bloom(w) },
                 _ => unreachable!("unknown behaviour state {s}"),
             }
         }
@@ -1991,6 +2384,24 @@ impl Sim {
                 }
             }
             self.pending_deploys = deploys;
+        }
+        if !self.pending_blob_splits.is_empty() {
+            let mut splits = std::mem::take(&mut self.pending_blob_splits);
+            for (bx, by, mass) in splits.drain(..) {
+                self.spawn_blob(bx, by, mass);
+            }
+            self.pending_blob_splits = splits;
+        }
+        if !self.pending_corpses.is_empty() {
+            let mut new_corpses = std::mem::take(&mut self.pending_corpses);
+            let ttl = self.params.corpse_ttl;
+            for (cx, cy) in new_corpses.drain(..) {
+                if self.live.corpses.len() >= MAX_CORPSES {
+                    self.live.corpses.swap_remove(0);
+                }
+                self.live.corpses.push(Corpse { x: cx, y: cy, ttl });
+            }
+            self.pending_corpses = new_corpses;
         }
         if !self.pending_events.is_empty() {
             let mut events = std::mem::take(&mut self.pending_events);
@@ -2022,9 +2433,19 @@ impl Sim {
                 for gx in cx0..=cx1 {
                     for &j in g.cell(gx, gy) {
                         let j = j as usize;
-                        if j >= a.len() || a.kind[j] != ZOMBIE || a.flags[j] & (flag::DEAD | flag::EXITED) != 0 { continue; }
-                        if !matches!(a.behavior[j], state::Z_WANDER | state::Z_HUNT | state::Z_LURED | state::Z_INVESTIGATE | state::Z_SIEGE) { continue; }
+                        if j >= a.len() || a.flags[j] & (flag::DEAD | flag::EXITED) != 0 { continue; }
                         if (a.x[j] - n.x).powi(2) + (a.y[j] - n.y).powi(2) > r2 { continue; }
+                        if a.kind[j] == TENTACLE {
+                            if a.behavior[j] == state::T_DORMANT && a.ability[j] == 0 {
+                                a.behavior[j] = state::T_SENSE;
+                                a.state_t[j] = p.tentacle_sense_ticks;
+                                a.goal_x[j] = n.x;
+                                a.goal_y[j] = n.y;
+                            }
+                            continue;
+                        }
+                        if a.kind[j] != ZOMBIE { continue; }
+                        if !matches!(a.behavior[j], state::Z_WANDER | state::Z_HUNT | state::Z_LURED | state::Z_INVESTIGATE | state::Z_SIEGE) { continue; }
                         a.behavior[j] = state::Z_INVESTIGATE;
                         a.state_t[j] = p.investigate_ticks;
                         a.goal_x[j] = n.x + (rng.f32() - 0.5) * n.r * 0.15;
@@ -2068,6 +2489,10 @@ impl Sim {
                 (ZOMBIE, _) if a.variant[k] == variant::BRUTE => 2.0,
                 (ZOMBIE, state::Z_WANDER) => 0.5,
                 (CULTIST, _) if a.disguise[k] > 0 => 0.0,
+                (TENTACLE, state::T_DORMANT) => 0.0,
+                (TENTACLE, _) => 1.5,
+                (BLOB, _) => 2.0,
+                (MYCELIUM, _) => 0.8,
                 (ZOMBIE | CULTIST | ALIEN | ROBOT, _) => 1.0,
                 (ARMY, _) => 0.0,
                 (_, state::H_FLEE | state::H_AVOID | state::H_GRABBED | state::H_CAPTURED) => 0.4,
@@ -2078,6 +2503,13 @@ impl Sim {
             let cx = (((a.x[k] - ox) * inv) as i32).clamp(0, m) as usize;
             let cy = (((a.y[k] - oy) * inv) as i32).clamp(0, m) as usize;
             live.danger_b[cy * w + cx] += amount;
+        }
+        let myc_panic = self.params.mycelium_panic_deposit;
+        for c in 0..(w * w) {
+            let mv = live.mycelium_coarse[c];
+            if mv > 0.05 {
+                live.danger_b[c] += mv * myc_panic;
+            }
         }
         std::mem::swap(&mut live.danger, &mut live.danger_b);
         // Mask = cells above danger_min, dilated by one cell: a horizontal pass into the
@@ -2117,9 +2549,12 @@ impl Sim {
         let n = a.len();
         let g = &live.grid;
         sep_list.clear();
-        let pinned = |k: usize| matches!(a.behavior[k], state::H_GRABBED | state::Z_FEED | state::H_CAPTURED);
+        let pinned = |k: usize| matches!(a.behavior[k], state::H_GRABBED | state::Z_FEED | state::H_CAPTURED) || a.kind[k] == TENTACLE;
         let inv_mass = |k: usize| -> f32 {
-            if pinned(k) { 0.0 } else if a.kind[k] == ZOMBIE && a.variant[k] == variant::BRUTE { 1.0 / 3.0 } else { 1.0 }
+            if pinned(k) { 0.0 }
+            else if a.kind[k] == BLOB { 1.0 / 6.0 }
+            else if a.kind[k] == ZOMBIE && a.variant[k] == variant::BRUTE { 1.0 / 3.0 }
+            else { 1.0 }
         };
         // On-screen cells feed the positional work list (off-screen crowds are handled by
         // the crush slowdown in `Ctx::mv`).
@@ -2324,6 +2759,8 @@ struct Ctx<'a> {
     noise: &'a mut Vec<Noise>,
     events: &'a mut Vec<String>,
     deploys: &'a mut Vec<(f32, f32, u16)>,
+    blob_splits: &'a mut Vec<(f32, f32, f32)>,
+    corpses_out: &'a mut Vec<(f32, f32)>,
     tick: u64,
     /// 0 day … 1 night.
     night: f32,
@@ -2428,7 +2865,7 @@ impl Ctx<'_> {
                     ch.alive = false;
                 }
             }
-        } else if matches!(self.a.kind[j], ALIEN | ROBOT) {
+        } else if matches!(self.a.kind[j], ALIEN | ROBOT | TENTACLE | MYCELIUM) {
             let d = dmg.min(u8::MAX as u16) as u8;
             if self.a.ammo[j] > d {
                 self.a.ammo[j] -= d;
@@ -2437,9 +2874,34 @@ impl Ctx<'_> {
             }
             self.a.ammo[j] = 0;
         }
+        let dead_kind = self.a.kind[j];
+        let (tx, ty) = (self.a.x[j], self.a.y[j]);
+        if dead_kind == TENTACLE {
+            let hi = self.a.home[j];
+            if hi > 0 {
+                if let Some(ch) = self.live.tentacles.get_mut(hi as usize - 1) {
+                    ch.alive = false;
+                    ch.extend = 0.0;
+                }
+            }
+            let p = self.a.partner[j];
+            if p != NO_AGENT && (p as usize) < self.a.len() && self.a.behavior[p as usize] == state::H_CAPTURED {
+                self.a.partner[p as usize] = NO_AGENT;
+                self.a.behavior[p as usize] = if self.a.kind[p as usize] == CULTIST {
+                    state::C_PATROL
+                } else if self.a.kind[p as usize] == ARMY {
+                    state::M_PATROL
+                } else {
+                    state::H_ALERT
+                };
+                self.a.state_t[p as usize] = 60;
+            }
+            self.a.partner[j] = NO_AGENT;
+        } else if matches!(dead_kind, HUMAN | INFECTED | ZOMBIE | CULTIST | ALIEN | ARMY) {
+            self.corpses_out.push((tx, ty));
+        }
         self.a.flags[j] |= flag::DEAD;
         if full {
-            let (tx, ty) = (self.a.x[j], self.a.y[j]);
             self.live.splat(self.rng, tx, ty, 2.0);
         }
         true
@@ -2465,6 +2927,7 @@ impl Ctx<'_> {
                 && k != exclude_kind
                 && (faction_mask & faction::bit(faction::of_kind(k))) != 0
                 && a.flags[j] & (flag::DEAD | flag::EXITED) == 0
+                && !(k == TENTACLE && a.behavior[j] == state::T_DORMANT)
             {
                 let d2 = (a.x[j] - x).powi(2) + (a.y[j] - y).powi(2);
                 if d2 < bd && (!check_stealth || self.can_acquire_target(i, j, d2)) {
@@ -2518,6 +2981,14 @@ impl Ctx<'_> {
         } else {
             speed
         };
+        let mut speed = speed;
+        let cur_li = self.live.local_tile(a.x[i], a.y[i]);
+        if self.live.tiles[cur_li] == tile::MYCELIUM && !matches!(a.kind[i], MYCELIUM | BLOB | TENTACLE) {
+            speed *= self.p.mycelium_slow_mult;
+            if self.rng.f32() < 0.08 {
+                a.heading[i] += (self.rng.f32() - 0.5) * 1.1;
+            }
+        }
         let fast = fast || sprinter;
         let mut blocked = 0;
         if speed > 0.0 {
@@ -3837,13 +4308,23 @@ impl Ctx<'_> {
         let cp = self.a.partner[i];
         let held = cp != NO_AGENT
             && (cp as usize) < self.a.len()
-            && self.a.kind[cp as usize] == ALIEN
             && self.a.flags[cp as usize] & (flag::DEAD | flag::EXITED) == 0
-            && matches!(self.a.behavior[cp as usize], state::A_CARRY | state::A_DELIVER)
-            && self.a.partner[cp as usize] == i as u32;
+            && self.a.partner[cp as usize] == i as u32
+            && ((self.a.kind[cp as usize] == ALIEN
+                && matches!(self.a.behavior[cp as usize], state::A_CARRY | state::A_DELIVER))
+                || (self.a.kind[cp as usize] == TENTACLE
+                    && matches!(self.a.behavior[cp as usize], state::T_SWEEP | state::T_DRAG)));
         if !held {
             self.a.partner[i] = NO_AGENT;
-            self.a.behavior[i] = if self.a.kind[i] == CULTIST { state::C_PATROL } else { state::H_ALERT };
+            self.a.behavior[i] = match self.a.kind[i] {
+                ZOMBIE => state::Z_WANDER,
+                CULTIST => state::C_PATROL,
+                ALIEN => state::A_LURK,
+                ROBOT => state::R_SCOUT,
+                ARMY => state::M_PATROL,
+                MYCELIUM => state::S_SHAMBLE,
+                _ => state::H_ALERT,
+            };
             self.a.state_t[i] = 90;
         }
     }
@@ -4627,6 +5108,456 @@ impl Ctx<'_> {
             self.mv(i, self.p.army_speed, step, false, None);
         }
     }
+
+    // ------------------------------------------------------------ Phase 2: Tentacles (fixed-size sewer chain FSM)
+
+    #[inline]
+    fn tentacle_chain_idx(&self, i: usize) -> Option<usize> {
+        let h = self.a.home[i];
+        (h > 0 && (h as usize - 1) < self.live.tentacles.len()).then_some(h as usize - 1)
+    }
+
+    fn tentacle_sync_chain(&mut self, i: usize, extend: f32, angle: f32, taut: bool) -> (f32, f32) {
+        let Some(ci) = self.tentacle_chain_idx(i) else { return (self.a.x[i], self.a.y[i]); };
+        let reach = self.p.tentacle_reach;
+        let phase = (self.tick as f32) * 0.14 + self.a.phase[i] as f32 * 0.1;
+        let ch = &mut self.live.tentacles[ci];
+        ch.extend = extend.clamp(0.0, 1.0);
+        ch.sweep_angle = angle;
+        ch.update_chain(reach, phase, taut);
+        ch.tip()
+    }
+
+    fn tentacle_release_partner(&mut self, i: usize) {
+        let p = self.a.partner[i];
+        if p != NO_AGENT && (p as usize) < self.a.len() && self.a.partner[p as usize] == i as u32 {
+            self.a.partner[p as usize] = NO_AGENT;
+            if self.a.behavior[p as usize] == state::H_CAPTURED {
+                self.a.behavior[p as usize] = match self.a.kind[p as usize] {
+                    ZOMBIE => state::Z_WANDER,
+                    CULTIST => state::C_PATROL,
+                    ALIEN => state::A_LURK,
+                    ROBOT => state::R_SCOUT,
+                    ARMY => state::M_PATROL,
+                    MYCELIUM => state::S_SHAMBLE,
+                    _ => state::H_ALERT,
+                };
+                self.a.state_t[p as usize] = 60;
+            }
+        }
+        self.a.partner[i] = NO_AGENT;
+    }
+
+    fn t_dormant(&mut self, w: u32) {
+        let (i, _, _) = unpack(w);
+        self.tentacle_sync_chain(i, 0.0, self.a.heading[i], false);
+        if self.a.ability[i] > 0 { return; }
+        let (ax, ay) = (self.a.x[i], self.a.y[i]);
+        let r = self.p.tentacle_sense_range;
+        let r2 = r * r;
+        let danger = if self.live.danger_near(ax, ay) { self.live.danger_at(ax, ay) } else { 0.0 };
+        let mut vib_target: Option<(f32, f32)> = None;
+        let mut seen = 0usize;
+        self.live.grid.for_within(ax, ay, r, |j| {
+            let j = j as usize;
+            seen += 1;
+            if j != i
+                && j < self.a.len()
+                && self.a.kind[j] != TENTACLE
+                && self.a.flags[j] & (flag::DEAD | flag::EXITED) == 0
+                && (self.a.x[j] - ax).powi(2) + (self.a.y[j] - ay).powi(2) <= r2
+                && (self.a.flags[j] & flag::MOVING != 0 || danger >= self.p.tentacle_vibration_thresh)
+            {
+                vib_target = Some((self.a.x[j], self.a.y[j]));
+                return false;
+            }
+            seen < 24
+        });
+        if let Some((gx, gy)) = vib_target {
+            self.a.goal_x[i] = gx;
+            self.a.goal_y[i] = gy;
+            self.a.behavior[i] = state::T_SENSE;
+            self.a.state_t[i] = self.p.tentacle_sense_ticks;
+            self.a.heading[i] = (gy - ay).atan2(gx - ax);
+        }
+    }
+
+    fn t_sense(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let (ax, ay) = (self.a.x[i], self.a.y[i]);
+        let ang = (self.a.goal_y[i] - ay).atan2(self.a.goal_x[i] - ax);
+        self.a.heading[i] = ang;
+        self.tentacle_sync_chain(i, 0.08, ang, false);
+        if self.tick_timer(i, step) {
+            self.a.behavior[i] = state::T_ERUPT;
+            self.a.state_t[i] = self.p.tentacle_erupt_ticks;
+            self.a.flash[i] = 4;
+            self.noise.push(Noise { x: ax, y: ay, r: 32.0, kind: NoiseKind::Bash });
+        }
+    }
+
+    fn t_erupt(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let (ax, ay) = (self.a.x[i], self.a.y[i]);
+        let ang = (self.a.goal_y[i] - ay).atan2(self.a.goal_x[i] - ax);
+        let total = self.p.tentacle_erupt_ticks.max(1) as f32;
+        let prog = 1.0 - (self.a.state_t[i] as f32 / total);
+        self.a.heading[i] = ang;
+        self.tentacle_sync_chain(i, prog.clamp(0.1, 1.0), ang, false);
+        if self.tick_timer(i, step) {
+            self.a.behavior[i] = state::T_SWEEP;
+            self.a.state_t[i] = self.p.tentacle_sweep_ticks;
+        }
+    }
+
+    fn t_sweep(&mut self, w: u32) {
+        let (i, step, full) = unpack(w);
+        let (ax, ay) = (self.a.x[i], self.a.y[i]);
+        let mut sweep_dir = 1.0f32;
+        if let Some(ci) = self.tentacle_chain_idx(i) {
+            sweep_dir = self.live.tentacles[ci].sweep_dir;
+        }
+        let ang = self.a.heading[i] + sweep_dir * 0.09 * step;
+        self.a.heading[i] = ang;
+        self.a.facing[i] = facing_from(self.a.facing[i], ang.cos(), ang.sin());
+        let (tip_x, tip_y) = self.tentacle_sync_chain(i, 1.0, ang, false);
+
+        let gr = self.p.tentacle_grapple_range;
+        let gr2 = gr * gr;
+        let mask = faction::hostile_mask(faction::TENTACLE);
+        let mut victim = usize::MAX;
+        let mut bd = gr2;
+        let mut seen = 0usize;
+        self.live.grid.for_within(tip_x, tip_y, gr, |j| {
+            let j = j as usize;
+            seen += 1;
+            if j != i
+                && j < self.a.len()
+                && (mask & faction::bit(faction::of_kind(self.a.kind[j]))) != 0
+                && self.a.flags[j] & (flag::DEAD | flag::EXITED) == 0
+                && self.a.kind[j] != BLOB
+                && self.a.behavior[j] != state::H_CAPTURED
+                && self.a.chassis[j] == u16::MAX
+            {
+                let d2 = (self.a.x[j] - tip_x).powi(2) + (self.a.y[j] - tip_y).powi(2);
+                if d2 < bd {
+                    bd = d2;
+                    victim = j;
+                }
+            }
+            seen < 16
+        });
+        if victim != usize::MAX {
+            self.a.partner[i] = victim as u32;
+            self.a.partner[victim] = i as u32;
+            self.a.behavior[victim] = state::H_CAPTURED;
+            self.a.heading[i] = (self.a.y[victim] - ay).atan2(self.a.x[victim] - ax);
+            self.a.behavior[i] = state::T_DRAG;
+            self.a.state_t[i] = 90;
+            if full { self.a.flash[i] = 4; }
+            return;
+        }
+        if self.tick_timer(i, step) {
+            if let Some(ci) = self.tentacle_chain_idx(i) {
+                self.live.tentacles[ci].sweep_dir = -sweep_dir;
+            }
+            self.a.behavior[i] = state::T_RETRACT;
+            self.a.state_t[i] = self.p.tentacle_erupt_ticks;
+        }
+    }
+
+    fn t_drag(&mut self, w: u32) {
+        let (i, step, full) = unpack(w);
+        let p = self.a.partner[i];
+        let valid = p != NO_AGENT
+            && (p as usize) < self.a.len()
+            && self.a.flags[p as usize] & (flag::DEAD | flag::EXITED) == 0
+            && self.a.partner[p as usize] == i as u32;
+        if !valid {
+            self.a.partner[i] = NO_AGENT;
+            self.a.behavior[i] = state::T_RETRACT;
+            self.a.state_t[i] = self.p.tentacle_erupt_ticks;
+            return;
+        }
+        let v = p as usize;
+        let (ax, ay) = (self.a.x[i], self.a.y[i]);
+        let Some(ci) = self.tentacle_chain_idx(i) else {
+            self.tentacle_release_partner(i);
+            self.a.behavior[i] = state::T_RETRACT;
+            self.a.state_t[i] = self.p.tentacle_erupt_ticks;
+            return;
+        };
+        let next_ext = (self.live.tentacles[ci].extend - 0.045 * step).max(0.0);
+        let ang = (self.a.y[v] - ay).atan2(self.a.x[v] - ax);
+        self.a.heading[i] = ang;
+        let (tip_x, tip_y) = self.tentacle_sync_chain(i, next_ext, ang, true);
+        self.a.x[v] = tip_x;
+        self.a.y[v] = tip_y;
+        self.a.behavior[v] = state::H_CAPTURED;
+        if next_ext <= 0.12 {
+            self.tentacle_release_partner(i);
+            self.damage_agent(v, 99, full);
+            self.a.behavior[i] = state::T_RETRACT;
+            self.a.state_t[i] = self.p.tentacle_erupt_ticks;
+            if full { self.live.splat(self.rng, ax, ay, 3.5); }
+            return;
+        }
+        if self.tick_timer(i, step) {
+            self.tentacle_release_partner(i);
+            self.a.behavior[i] = state::T_RETRACT;
+            self.a.state_t[i] = self.p.tentacle_erupt_ticks;
+        }
+    }
+
+    fn t_retract(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let total = self.p.tentacle_erupt_ticks.max(1) as f32;
+        let prog = (self.a.state_t[i] as f32 / total).clamp(0.0, 1.0);
+        self.tentacle_sync_chain(i, prog, self.a.heading[i], false);
+        if self.tick_timer(i, step) {
+            self.tentacle_sync_chain(i, 0.0, self.a.heading[i], false);
+            self.a.behavior[i] = state::T_DORMANT;
+            self.a.ability[i] = self.p.tentacle_cooldown;
+        }
+    }
+
+    // ------------------------------------------------------------ Phase 2: Blob Monster (chassis ooze/engulf/digest/split FSM)
+
+    fn b_ooze(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let ci = self.a.chassis[i] as usize;
+        if ci >= self.live.chassis.len() || !self.live.chassis[ci].alive {
+            self.a.flags[i] |= flag::DEAD;
+            return;
+        }
+        let mass = self.live.chassis[ci].mass;
+        let radius = self.live.chassis[ci].radius;
+        if mass >= self.p.blob_split_mass {
+            self.a.behavior[i] = state::B_SPLIT;
+            return self.b_split(w);
+        }
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        let r_eng = radius + 2.5;
+        let r_eng2 = r_eng * r_eng;
+        let mask = faction::hostile_mask(faction::BLOB);
+        let mut prey = false;
+        let mut seen = 0usize;
+        self.live.grid.for_within(x, y, r_eng, |j| {
+            let j = j as usize;
+            seen += 1;
+            if j != i
+                && j < self.a.len()
+                && (mask & faction::bit(faction::of_kind(self.a.kind[j]))) != 0
+                && self.a.flags[j] & (flag::DEAD | flag::EXITED) == 0
+                && (self.a.x[j] - x).powi(2) + (self.a.y[j] - y).powi(2) <= r_eng2
+            {
+                prey = true;
+                return false;
+            }
+            seen < 16
+        });
+        if prey {
+            self.a.behavior[i] = state::B_ENGULF;
+            self.a.state_t[i] = self.p.blob_engulf_ticks;
+            return self.b_engulf(w);
+        }
+
+        // Ooze toward the highest-density coarse grid cell in a 5×5 neighborhood.
+        let g = &self.live.grid;
+        let (cx, cy) = g.cell_xy(x, y);
+        let x0 = cx.saturating_sub(2);
+        let y0 = cy.saturating_sub(2);
+        let x1 = (cx + 2).min(g.cw - 1);
+        let y1 = (cy + 2).min(g.ch - 1);
+        let mut best_count = 1usize;
+        let mut target_h = self.a.heading[i] + (self.rng.f32() - 0.5) * 0.12;
+        for gy in y0..=y1 {
+            for gx in x0..=x1 {
+                if gx == cx && gy == cy { continue; }
+                let cnt = g.count(gy * g.cw + gx);
+                if cnt > best_count {
+                    best_count = cnt;
+                    let tx = g.ox + (gx as f32 + 0.5) * g.cell;
+                    let ty = g.oy + (gy as f32 + 0.5) * g.cell;
+                    target_h = (ty - y).atan2(tx - x);
+                }
+            }
+        }
+        self.mv_chassis(i, target_h, self.p.blob_speed, step);
+    }
+
+    fn b_engulf(&mut self, w: u32) {
+        let (i, step, full) = unpack(w);
+        let ci = self.a.chassis[i] as usize;
+        if ci >= self.live.chassis.len() || !self.live.chassis[ci].alive {
+            self.a.flags[i] |= flag::DEAD;
+            return;
+        }
+        let (x, y) = (self.a.x[i], self.a.y[i]);
+        let r = self.live.chassis[ci].radius + 2.5;
+        let r2 = r * r;
+        let mask = faction::hostile_mask(faction::BLOB);
+        let mut victims = [usize::MAX; 3];
+        let mut vc = 0usize;
+        let mut seen = 0usize;
+        self.live.grid.for_within(x, y, r, |j| {
+            let j = j as usize;
+            seen += 1;
+            if j != i
+                && j < self.a.len()
+                && (mask & faction::bit(faction::of_kind(self.a.kind[j]))) != 0
+                && self.a.flags[j] & (flag::DEAD | flag::EXITED) == 0
+                && (self.a.x[j] - x).powi(2) + (self.a.y[j] - y).powi(2) <= r2
+                && vc < 3
+            {
+                victims[vc] = j;
+                vc += 1;
+            }
+            vc < 3 && seen < 20
+        });
+        for &v in &victims[..vc] {
+            if self.damage_agent(v, 99, full) {
+                let ch = &mut self.live.chassis[ci];
+                ch.cargo = ch.cargo.saturating_add(1).min(ch.max_cargo);
+            }
+        }
+        if self.live.chassis[ci].cargo > 0 || self.tick_timer(i, step) {
+            if self.live.chassis[ci].cargo > 0 {
+                self.a.behavior[i] = state::B_DIGEST;
+                self.a.state_t[i] = self.p.blob_digest_ticks;
+            } else {
+                self.a.behavior[i] = state::B_OOZE;
+            }
+        }
+    }
+
+    fn b_digest(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        let ci = self.a.chassis[i] as usize;
+        if ci >= self.live.chassis.len() || !self.live.chassis[ci].alive {
+            self.a.flags[i] |= flag::DEAD;
+            return;
+        }
+        if self.tick_timer(i, step) {
+            let split_ready = {
+                let ch = &mut self.live.chassis[ci];
+                let gain = ch.cargo as f32 * self.p.blob_mass_per_kill;
+                ch.cargo = 0;
+                ch.mass += gain;
+                let updated = blob_chassis_from_mass(ch.mass, self.p.blob_speed);
+                ch.radius = updated.radius;
+                ch.half_extent = updated.half_extent;
+                ch.sprite_scale = updated.sprite_scale;
+                ch.max_hp = updated.max_hp;
+                ch.hp = updated.max_hp.min(ch.hp.saturating_add((gain * 2.0) as u16));
+                ch.mass >= self.p.blob_split_mass
+            };
+            if split_ready {
+                self.a.behavior[i] = state::B_SPLIT;
+            } else {
+                self.a.behavior[i] = state::B_OOZE;
+            }
+        }
+    }
+
+    fn b_split(&mut self, w: u32) {
+        let (i, _, full) = unpack(w);
+        let ci = self.a.chassis[i] as usize;
+        if ci >= self.live.chassis.len() || !self.live.chassis[ci].alive {
+            self.a.flags[i] |= flag::DEAD;
+            return;
+        }
+        let child_mass = {
+            let ch = &mut self.live.chassis[ci];
+            let half = (ch.mass * 0.5).max(self.p.blob_init_mass * 0.75);
+            ch.mass = half;
+            let updated = blob_chassis_from_mass(half, self.p.blob_speed);
+            ch.radius = updated.radius;
+            ch.half_extent = updated.half_extent;
+            ch.sprite_scale = updated.sprite_scale;
+            ch.max_hp = updated.max_hp;
+            ch.hp = updated.hp;
+            half
+        };
+        let ang = self.rng.angle();
+        let off = 4.0;
+        self.blob_splits.push((self.a.x[i] + ang.cos() * off, self.a.y[i] + ang.sin() * off, child_mass));
+        if full { self.a.flash[i] = 6; }
+        self.a.behavior[i] = state::B_OOZE;
+    }
+
+    // ------------------------------------------------------------ Phase 2: Mycelium Spore-Walkers
+
+    fn s_shamble(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        if let Some((j, d2)) = self.nearest_hostile(i) {
+            self.a.goal_x[i] = self.a.x[j];
+            self.a.goal_y[i] = self.a.y[j];
+            let h = (self.a.y[j] - self.a.y[i]).atan2(self.a.x[j] - self.a.x[i]);
+            self.a.heading[i] = h;
+            let ar = self.p.spore_attack_range;
+            if d2 <= ar * ar {
+                self.a.behavior[i] = state::S_INFECT;
+                self.a.state_t[i] = 15;
+                return self.s_infect(w);
+            }
+            self.mv(i, self.p.spore_speed * 1.15, step, false, Some((self.a.x[j] - self.a.x[i], self.a.y[j] - self.a.y[i])));
+            return;
+        }
+        // Periodically bloom a fungal patch beneath itself.
+        if self.a.ability[i] == 0 {
+            let li = self.live.local_tile(self.a.x[i], self.a.y[i]);
+            if self.live.tiles[li] != tile::MYCELIUM && self.live.mycelium_tiles < self.p.max_mycelium_tiles {
+                self.a.behavior[i] = state::S_BLOOM;
+                self.a.state_t[i] = 20;
+                return;
+            }
+        }
+        self.a.heading[i] += (self.rng.f32() - 0.5) * 0.25;
+        self.mv(i, self.p.spore_speed, step, false, None);
+    }
+
+    fn s_infect(&mut self, w: u32) {
+        let (i, step, full) = unpack(w);
+        if let Some((j, d2)) = self.nearest_hostile(i) {
+            let ar = self.p.spore_attack_range;
+            if d2 <= ar * ar && self.a.cool[i] == 0 {
+                self.a.cool[i] = 25;
+                let li = self.live.local_tile(self.a.x[j], self.a.y[j]);
+                if self.live.tiles[li] != tile::MYCELIUM && self.live.walk[li] != 0 && self.live.tile_flags[li] & tile_flag::PROTECTED == 0 {
+                    self.live.set_tile(li, tile::MYCELIUM);
+                    self.live.mycelium_tiles += 1;
+                }
+                self.damage_agent(j, 1, full);
+            }
+        }
+        if self.tick_timer(i, step) {
+            self.a.behavior[i] = state::S_SHAMBLE;
+        }
+    }
+
+    fn s_bloom(&mut self, w: u32) {
+        let (i, step, _) = unpack(w);
+        if self.tick_timer(i, step) {
+            let (x, y) = (self.a.x[i], self.a.y[i]);
+            let li = self.live.local_tile(x, y);
+            if self.live.walk[li] != 0
+                && self.live.tiles[li] != tile::MYCELIUM
+                && self.live.tile_flags[li] & tile_flag::PROTECTED == 0
+                && self.live.mycelium_tiles < self.p.max_mycelium_tiles
+            {
+                self.live.set_tile(li, tile::MYCELIUM);
+                self.live.mycelium_tiles += 1;
+            }
+            let (ox, oy) = (self.live.ox as f32 * TILE, self.live.oy as f32 * TILE);
+            let dw = self.live.dw;
+            let cx = (((x - ox) / DANGER_CELL) as i32).clamp(0, dw as i32 - 1) as usize;
+            let cy = (((y - oy) / DANGER_CELL) as i32).clamp(0, dw as i32 - 1) as usize;
+            self.live.mycelium_coarse[cy * dw + cx] = (self.live.mycelium_coarse[cy * dw + cx] + 0.35).min(1.0);
+            self.a.ability[i] = 180;
+            self.a.behavior[i] = state::S_SHAMBLE;
+        }
+    }
 }
 
 #[inline]
@@ -4660,6 +5591,13 @@ mod tests {
         sim.live.hives.clear();
         sim.live.factories.clear();
         sim.live.shrines.clear();
+        sim.live.tentacles.clear();
+        sim.live.corpses.clear();
+        sim.live.mycelium_coarse.fill(0.0);
+        sim.live.mycelium_coarse_b.fill(0.0);
+        sim.live.mycelium_tiles = 0;
+        sim.pending_blob_splits.clear();
+        sim.pending_corpses.clear();
         sim.lod_enabled = false;
         sim.set_view(None);
         sim.params.zombie_gate = false;
@@ -5337,6 +6275,8 @@ mod tests {
             noise: &mut sim.pending_noise,
             events: &mut sim.pending_events,
             deploys: &mut sim.pending_deploys,
+            blob_splits: &mut sim.pending_blob_splits,
+            corpses_out: &mut sim.pending_corpses,
             tick: 0,
             night: 0.0,
             weather: Weather::Clear,
@@ -5477,5 +6417,145 @@ mod tests {
         sim.live.grid.rebuild(&sim.agents.x, &sim.agents.y);
         renderer.render(&sim, &cam, &mut fb, 64, 64);
         assert!(fb.iter().any(|&px| px != 0), "rendered chassis frame must be non-empty");
+    }
+
+    #[test]
+    fn tentacle_fsm_senses_vibration_erupts_grapples_drags_and_retracts() {
+        let (mut sim, x, y) = lab();
+        sim.params.tentacle_sense_ticks = 3;
+        sim.params.tentacle_erupt_ticks = 3;
+        sim.params.tentacle_sweep_ticks = 60;
+        sim.params.tentacle_cooldown = 10;
+        let t = sim.spawn_tentacle(x, y).expect("spawn tentacle");
+        assert_eq!(sim.agents.behavior[t], state::T_DORMANT);
+        assert_eq!(sim.tile_at((x / TILE).floor() as i32, (y / TILE).floor() as i32), tile::SEWER);
+
+        // Place a moving human within sense range so vibration wakes the tentacle.
+        let (tx, ty) = (sim.agents.x[t], sim.agents.y[t]);
+        let h = sim.agents.push(tx + 12.0, ty, HUMAN, flag::MOVING, 0, 0.0, 1) as usize;
+        sim.agents.behavior[h] = state::H_IDLE;
+        sim.agents.state_t[h] = 255;
+
+        let mut saw_sense = false;
+        let mut saw_erupt = false;
+        let mut saw_sweep = false;
+        let mut saw_drag = false;
+        let mut saw_retract = false;
+        // Inject vibration noise to wake it cleanly, then step through the full FSM cycle.
+        sim.pending_noise.push(Noise { x: tx + 10.0, y: ty, r: 24.0, kind: NoiseKind::Gunshot });
+        for _ in 0..140 {
+            sim.step();
+            if let Some(ti) = (0..sim.agents.len()).find(|&i| sim.agents.kind[i] == TENTACLE) {
+                match sim.agents.behavior[ti] {
+                    state::T_SENSE => saw_sense = true,
+                    state::T_ERUPT => saw_erupt = true,
+                    state::T_SWEEP => {
+                        saw_sweep = true;
+                        // Position a victim right at the tip so grapple triggers deterministically.
+                        let ci = sim.agents.home[ti] as usize - 1;
+                        let (tip_x, tip_y) = sim.live.tentacles[ci].tip();
+                        if let Some(hi) = (0..sim.agents.len()).find(|&i| sim.agents.kind[i] == HUMAN && sim.agents.behavior[i] != state::H_CAPTURED) {
+                            sim.agents.x[hi] = tip_x;
+                            sim.agents.y[hi] = tip_y;
+                        }
+                    }
+                    state::T_DRAG => saw_drag = true,
+                    state::T_RETRACT => saw_retract = true,
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_sense, "tentacle must transition to T_SENSE");
+        assert!(saw_erupt, "tentacle must transition to T_ERUPT");
+        assert!(saw_sweep, "tentacle must transition to T_SWEEP");
+        assert!(saw_drag, "tentacle must grapple victim and enter T_DRAG");
+        assert!(saw_retract, "tentacle must retract after dragging victim to hole");
+    }
+
+    #[test]
+    fn blob_oozes_toward_dense_cell_engulfs_digests_and_splits() {
+        let (mut sim, x, y) = lab();
+        sim.params.blob_init_mass = 8.0;
+        sim.params.blob_mass_per_kill = 3.0;
+        sim.params.blob_split_mass = 10.0;
+        sim.params.blob_engulf_ticks = 4;
+        sim.params.blob_digest_ticks = 4;
+        let b = sim.spawn_blob(x, y, sim.params.blob_init_mass).expect("spawn blob");
+        let (bx, by) = (sim.agents.x[b], sim.agents.y[b]);
+        // Cluster prey immediately east so the Blob detects the dense cell, engulfs, digests, and splits.
+        for k in 0..4 {
+            let h = sim.agents.push(bx + 3.0 + (k % 2) as f32 * 0.5, by + (k / 2) as f32 * 0.5, HUMAN, 0, 0, 0.0, k as u8) as usize;
+            sim.agents.behavior[h] = state::H_IDLE;
+            sim.agents.state_t[h] = 255;
+        }
+        let mut saw_digest = false;
+        let mut engulfed_prey = false;
+        for _ in 0..80 {
+            sim.step();
+            let humans_alive = (0..sim.agents.len()).filter(|&i| sim.agents.kind[i] == HUMAN).count();
+            if humans_alive < 4 { engulfed_prey = true; }
+            for i in 0..sim.agents.len() {
+                if sim.agents.kind[i] == BLOB && sim.agents.behavior[i] == state::B_DIGEST {
+                    saw_digest = true;
+                }
+            }
+        }
+        let blob_count = (0..sim.agents.len()).filter(|&i| sim.agents.kind[i] == BLOB).count();
+        assert!(engulfed_prey, "blob must engulf nearby prey");
+        assert!(saw_digest, "blob must digest engulfed prey");
+        assert!(blob_count >= 2, "blob must split above mass threshold (count={blob_count})");
+    }
+
+    #[test]
+    fn mycelium_spreads_slows_adds_panic_and_reanimates_corpses() {
+        let (mut sim, x, y) = lab();
+        let seeded = sim.seed_mycelium(x, y, 1);
+        assert!(seeded >= 1, "seed_mycelium should stamp fungal tiles");
+        let init_tiles = sim.live.mycelium_tiles;
+
+        // Place a fresh human on mycelium and check slowdown under Ctx::mv.
+        let h = sim.agents.push(x, y, HUMAN, 0, 0, 0.0, 1) as usize;
+        sim.agents.behavior[h] = state::H_IDLE;
+        sim.agents.state_t[h] = 255;
+        let (hx0, hy0) = (sim.agents.x[h], sim.agents.y[h]);
+        let mut sim_clean = lab().0;
+        let hc = sim_clean.agents.push(x, y, HUMAN, 0, 0, 0.0, 1) as usize;
+        sim_clean.agents.behavior[hc] = state::H_IDLE;
+        sim_clean.agents.state_t[hc] = 255;
+        // Move both via Ctx::mv with identical heading.
+        {
+            let mut c_myc = Ctx {
+                a: &mut sim.agents, live: &mut sim.live, rng: &mut sim.rng, p: &sim.params,
+                tracers: &mut sim.tracers, flares: &sim.flares, noise: &mut sim.pending_noise,
+                events: &mut sim.pending_events, deploys: &mut sim.pending_deploys,
+                blob_splits: &mut sim.pending_blob_splits, corpses_out: &mut sim.pending_corpses,
+                tick: 0, night: 0.0, weather: Weather::Clear,
+            };
+            c_myc.mv(h, 0.5, 1.0, false, None);
+        }
+        {
+            let mut c_ok = Ctx {
+                a: &mut sim_clean.agents, live: &mut sim_clean.live, rng: &mut sim_clean.rng, p: &sim_clean.params,
+                tracers: &mut sim_clean.tracers, flares: &sim_clean.flares, noise: &mut sim_clean.pending_noise,
+                events: &mut sim_clean.pending_events, deploys: &mut sim_clean.pending_deploys,
+                blob_splits: &mut sim_clean.pending_blob_splits, corpses_out: &mut sim_clean.pending_corpses,
+                tick: 0, night: 0.0, weather: Weather::Clear,
+            };
+            c_ok.mv(hc, 0.5, 1.0, false, None);
+        }
+        let d_myc = ((sim.agents.x[h] - hx0).powi(2) + (sim.agents.y[h] - hy0).powi(2)).sqrt();
+        let d_ok = ((sim_clean.agents.x[hc] - x).powi(2) + (sim_clean.agents.y[hc] - y).powi(2)).sqrt();
+        assert!(d_myc < d_ok, "mycelium must slow movement ({d_myc} vs {d_ok})");
+
+        // Place a corpse on the mycelium patch and run past MYCELIUM_EVERY ticks.
+        sim.live.corpses.push(Corpse { x, y, ttl: sim.params.corpse_ttl });
+        let init_spores = (0..sim.agents.len()).filter(|&i| sim.agents.kind[i] == MYCELIUM).count();
+        for _ in 0..(MYCELIUM_EVERY * 2 + 2) {
+            sim.step();
+        }
+        let end_spores = (0..sim.agents.len()).filter(|&i| sim.agents.kind[i] == MYCELIUM).count();
+        assert!(sim.live.mycelium_tiles > init_tiles, "mycelium should spread over walkable tiles");
+        assert!(sim.live.danger_at(x, y) > 0.0, "mycelium should deposit panic/danger pressure");
+        assert!(end_spores > init_spores, "mycelium should reanimate corpse into a spore-walker ({init_spores} -> {end_spores})");
     }
 }

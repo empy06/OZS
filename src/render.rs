@@ -6,14 +6,15 @@
 //!   cities shown as a dithered density of their district buckets.
 //! - Regional (zoom < 0.2): 4×4-tile cells, ordered-dither heatmap from the same slots.
 
-use crate::agents::{flag, state, variant, ALIEN, ARMY, CULTIST, HUMAN, INFECTED, ROBOT, ZOMBIE};
+use crate::agents::{flag, state, variant, ALIEN, ARMY, BLOB, CULTIST, HUMAN, INFECTED, MYCELIUM, ROBOT, TENTACLE, ZOMBIE};
 use crate::font::{draw_text, fill_rect, text_width};
 use crate::macro_graph::MacroGraph;
 use crate::palette::{slot, PALETTES};
 use crate::rng::hash01;
 use crate::sim::{NoiseKind, Sim, Weather, RIPPLE_TICKS, SLOW_EVERY};
 use crate::sprites::{
-    SpriteBank, KIND_ALIEN, KIND_ARMY, KIND_BRUTE, KIND_CULTIST, KIND_HUMAN, KIND_ROBOT, KIND_SCREAMER, KIND_ZOMBIE,
+    SpriteBank, KIND_ALIEN, KIND_ARMY, KIND_BLOB, KIND_BRUTE, KIND_CULTIST, KIND_HUMAN, KIND_ROBOT, KIND_SCREAMER,
+    KIND_SPORE, KIND_ZOMBIE,
 };
 use crate::world::{tile, World, TILE};
 
@@ -97,6 +98,8 @@ fn tile_slot(t: u8) -> u8 {
         tile::FACTORY => slot::FACTORY_TILE,
         tile::SHRINE => slot::SHRINE_TILE,
         tile::OUTPOST => slot::OUTPOST_TILE,
+        tile::SEWER => slot::SEWER_TILE,
+        tile::MYCELIUM => slot::MYCELIUM_TILE,
         _ => slot::ASPHALT,
     }
 }
@@ -125,6 +128,11 @@ fn tile_pattern(t: u8, sx: i32, sy: i32, tx: i32, ty: i32) -> u8 {
         // Army Outpost: motor-pool pad with corner stripes.
         tile::OUTPOST if (sx == 0 && sy == 0) || (sx == 3 && sy == 3) => slot::ARMY_ACCENT,
         tile::OUTPOST if sx == 0 || sy == 0 => slot::ARMY_VEH,
+        // Sewer manhole: dark iron grate with slotted bars.
+        tile::SEWER if (sx == 1 || sx == 2) && (sy == 1 || sy == 2) => slot::EMPTY,
+        tile::SEWER if sy == 1 && (sx == 0 || sx == 3) => slot::WALL,
+        // Mycelium carpet: mottled dark violet with glowing spore specks.
+        tile::MYCELIUM if ((sx + tx * 3) & 3 == 1) && ((sy + ty * 5) & 3 == 2) => slot::SPORE_CAP,
         _ => tile_slot(t),
     }
 }
@@ -134,7 +142,7 @@ fn rank(s: u8) -> u8 {
     match s {
         slot::HUMAN_BODY | slot::COP_BODY => 1,
         slot::BLOOD => 2,
-        slot::CULT_BODY | slot::ROBOT_BODY | slot::ALIEN_BODY | slot::ARMY_BODY | slot::ARMY_VEH => 3,
+        slot::CULT_BODY | slot::ROBOT_BODY | slot::ALIEN_BODY | slot::ARMY_BODY | slot::ARMY_VEH | slot::SPORE_BODY | slot::BLOB_BODY | slot::TENTACLE_BODY => 3,
         slot::ZOMBIE_BODY => 4,
         _ => 0,
     }
@@ -325,6 +333,7 @@ impl Renderer {
                                         CULTIST => [0, slot::CULT_BODY, slot::CULT_ACCENT, slot::FLARE],
                                         ALIEN => [0, slot::ALIEN_BODY, slot::ALIEN_CLAW, slot::FLASH],
                                         ROBOT => [0, slot::ROBOT_BODY, slot::ROBOT_EYE, slot::FLARE],
+                                        BLOB => [0, slot::BLOB_BODY, slot::BLOB_CORE, slot::BLOB_CORE],
                                         ZOMBIE => [0, slot::ZOMBIE_BODY, slot::ZOMBIE_CLAW, slot::BLOOD],
                                         _ => [0, slot::COP_BODY, slot::HUMAN_HEAD, slot::FLARE],
                                     };
@@ -352,6 +361,7 @@ impl Renderer {
                                 }
                             }
                         }
+                        if akind == TENTACLE { continue; }
                         let kind = match akind {
                             ZOMBIE => match a.variant[j] {
                                 variant::SCREAMER => KIND_SCREAMER,
@@ -362,6 +372,8 @@ impl Renderer {
                             ALIEN => KIND_ALIEN,
                             ROBOT => KIND_ROBOT,
                             ARMY => KIND_ARMY,
+                            BLOB => KIND_BLOB,
+                            MYCELIUM => KIND_SPORE,
                             _ => KIND_HUMAN,
                         };
                         let grid = set.get(kind, frame, a.facing[j] as usize & 3);
@@ -371,6 +383,8 @@ impl Renderer {
                             ALIEN => [0, slot::ALIEN_BODY, slot::ALIEN_BODY, slot::ALIEN_CLAW],
                             ROBOT => [0, slot::ROBOT_BODY, slot::ROBOT_BODY, slot::ROBOT_EYE],
                             ARMY => [0, slot::ARMY_BODY, slot::ARMY_ACCENT, slot::ARMY_BODY],
+                            BLOB => [0, slot::BLOB_BODY, slot::BLOB_CORE, slot::BLOB_CORE],
+                            MYCELIUM => [0, slot::SPORE_BODY, slot::SPORE_BODY, slot::SPORE_CAP],
                             _ => {
                                 let body = if f & flag::ARMED != 0 { slot::COP_BODY } else { slot::HUMAN_BODY };
                                 [0, body, slot::HUMAN_HEAD, body]
@@ -402,6 +416,21 @@ impl Renderer {
                             }
                         }
                     }
+                }
+            }
+        }
+        // Fixed-size multi-segment Tentacle chains.
+        if self.show_agents {
+            for ch in &sim.live.tentacles {
+                if !ch.alive || ch.extend <= 0.02 { continue; }
+                let (mut px, mut py) = (ch.anchor_x - lx0 as f32, ch.anchor_y - ly0 as f32);
+                for k in 0..crate::sim::TENTACLE_SEGS {
+                    let (sx, sy) = (ch.seg_x[k] - lx0 as f32, ch.seg_y[k] - ly0 as f32);
+                    let col = if k == crate::sim::TENTACLE_SEGS - 1 { slot::TENTACLE_TIP } else { slot::TENTACLE_BODY };
+                    self.line(px, py, sx, sy, lw, lh, col);
+                    self.put(sx, sy, lw, lh, col);
+                    px = sx;
+                    py = sy;
                 }
             }
         }
@@ -489,6 +518,9 @@ impl Renderer {
                 ROBOT => slot::ROBOT_BODY,
                 ARMY if a.variant[j] == variant::ARMY_VEHICLE => slot::ARMY_VEH,
                 ARMY => slot::ARMY_BODY,
+                TENTACLE => slot::TENTACLE_TIP,
+                BLOB => slot::BLOB_BODY,
+                MYCELIUM => slot::SPORE_CAP,
                 _ => slot::ZOMBIE_BODY,
             };
             let p = &mut self.low[ly as usize * lw + lx as usize];
@@ -685,6 +717,7 @@ pub fn hud_lines(sim: &Sim, cam: &Camera, fps: f32, speed: f32, paused: bool, pa
     }
     let fc = sim.faction_counts();
     let (cult_n, alien_n, robot_n, army_n) = (fc[2], fc[3], fc[4], fc[5]);
+    let (tent_n, blob_n, myc_n) = (fc[6], fc[7], fc[16]);
     let mut lines = vec![
         format!("WORLD {:.0} OK  {:.0} BITTEN  {:.0} ZOMBIES  {} IN TRANSIT", h, i, z, th + ti + tz),
         format!("{} LIVE: {} AGENTS  {} UPDATED THIS TICK", sim.world.cities[sim.live.city].name, sim.agents.len(), t.processed),
@@ -693,10 +726,10 @@ pub fn hud_lines(sim: &Sim, cam: &Camera, fps: f32, speed: f32, paused: bool, pa
             speed, if paused { " PAUSED" } else { "" }, fps, extras),
         format!("FSM: {}", states.join("  ")),
     ];
-    if cult_n + alien_n + robot_n + army_n + sim.live.shrines.len() + sim.live.hives.len() + sim.live.factories.len() + sim.live.outposts.len() > 0 {
+    if cult_n + alien_n + robot_n + army_n + tent_n + blob_n + myc_n + sim.live.shrines.len() + sim.live.hives.len() + sim.live.factories.len() + sim.live.outposts.len() > 0 {
         lines.push(format!(
-            "FACTIONS: ARMY {army_n} (OP {})  CULT {cult_n} (SH {})  ALIEN {alien_n} (HV {})  ROBOT {robot_n} (FA {})",
-            sim.live.outposts.len(), sim.live.shrines.len(), sim.live.hives.len(), sim.live.factories.len()
+            "FACTIONS: ARMY {army_n} (OP {})  CULT {cult_n} (SH {})  ALIEN {alien_n} (HV {})  ROBOT {robot_n} (FA {})  TENT {tent_n}  BLOB {blob_n}  MYC {myc_n} ({})",
+            sim.live.outposts.len(), sim.live.shrines.len(), sim.live.hives.len(), sim.live.factories.len(), sim.live.mycelium_tiles
         ));
     }
     lines

@@ -23,8 +23,10 @@ pub const KIND_ALIEN: usize = 5;
 pub const KIND_ROBOT: usize = 6;
 pub const KIND_ARMY: usize = 7;
 pub const KIND_VEHICLE: usize = 8;
-pub const KINDS: [&str; 9] = ["human", "zombie", "screamer", "brute", "cultist", "alien", "robot", "army", "vehicle"];
-pub const FRAMES: [[&str; 3]; 9] = [
+pub const KIND_BLOB: usize = 9;
+pub const KIND_SPORE: usize = 10;
+pub const KINDS: [&str; 11] = ["human", "zombie", "screamer", "brute", "cultist", "alien", "robot", "army", "vehicle", "blob", "spore"];
+pub const FRAMES: [[&str; 3]; 11] = [
     ["idle", "stepA", "stepB"],
     ["idle", "reachA", "reachB"],
     ["idle", "reachA", "reachB"],
@@ -34,6 +36,8 @@ pub const FRAMES: [[&str; 3]; 9] = [
     ["idle", "reachA", "reachB"],
     ["idle", "stepA", "stepB"],
     ["idle", "stepA", "stepB"],
+    ["idle", "reachA", "reachB"],
+    ["idle", "reachA", "reachB"],
 ];
 pub const FACINGS: usize = 4; // N, E, S, W
 
@@ -73,8 +77,8 @@ fn symbol(kind: usize, ch: char) -> Option<u8> {
         (_, '.') => Some(Slot::Empty as u8),
         (KIND_HUMAN | KIND_CULTIST | KIND_ARMY | KIND_VEHICLE, 'H') => Some(Slot::Body as u8),
         (KIND_HUMAN | KIND_CULTIST | KIND_ARMY | KIND_VEHICLE, 'o') => Some(Slot::Head as u8),
-        (KIND_ZOMBIE | KIND_SCREAMER | KIND_BRUTE | KIND_ALIEN | KIND_ROBOT, 'z') => Some(Slot::Body as u8),
-        (KIND_ZOMBIE | KIND_SCREAMER | KIND_BRUTE | KIND_ALIEN | KIND_ROBOT | KIND_VEHICLE, 'c') => Some(Slot::Claw as u8),
+        (KIND_ZOMBIE | KIND_SCREAMER | KIND_BRUTE | KIND_ALIEN | KIND_ROBOT | KIND_BLOB | KIND_SPORE, 'z') => Some(Slot::Body as u8),
+        (KIND_ZOMBIE | KIND_SCREAMER | KIND_BRUTE | KIND_ALIEN | KIND_ROBOT | KIND_VEHICLE | KIND_BLOB | KIND_SPORE, 'c') => Some(Slot::Claw as u8),
         _ => None,
     }
 }
@@ -246,7 +250,7 @@ mod tests {
     #[test]
     fn phase2_faction_sprites_parse_and_rotate() {
         let b = SpriteBank::default_bank();
-        for kind in [KIND_CULTIST, KIND_ALIEN, KIND_ROBOT, KIND_ARMY] {
+        for kind in [KIND_CULTIST, KIND_ALIEN, KIND_ROBOT, KIND_ARMY, KIND_BLOB, KIND_SPORE] {
             for frame in 0..3 {
                 let g4 = b.s4.get(kind, frame, 0);
                 assert_eq!(g4.len(), 16);
